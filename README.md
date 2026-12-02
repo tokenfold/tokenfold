@@ -1,0 +1,31 @@
+# tokenfold
+
+Small TypeScript packages for building AI agents. Each package does one thing, has no runtime
+dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and browsers.
+
+| Package | Status | What it does |
+|---|---|---|
+| [`@tokenfold/util`](packages/util) | ready | Errors, canonical JSON, sha256, globs, a semaphore, a bounded queue, clocks |
+| [`@tokenfold/schema`](packages/schema) | ready | JSON Schema validation, typed builders, strict tool mode |
+| `@tokenfold/ai` | planned | Messages, streaming models, fetch-based providers, retry and fallback |
+| `@tokenfold/agent` | planned | The agent loop: tools, gates, budgets, checkpoints, resume |
+| `@tokenfold/harness` | planned | Sessions, compaction, system prompts, tool policy and approvals |
+| `@tokenfold/runtime` | planned | Workspace, shell, script engine and durable-step interfaces |
+| `@tokenfold/skills` | planned | SKILL.md loading, discovery, signed bundles |
+| `@tokenfold/evals` | planned | Eval suites, checks, LLM judges, A/B comparison |
+| `@tokenfold/policy` | planned | Rule-based tool authorization, approvals, a hash-chained decision log |
+| `@tokenfold/telemetry` | planned | Spans, metrics, OTLP export, GenAI conventions |
+| `@tokenfold/mcp` | planned | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
+| `@tokenfold/quickjs` | planned | A QuickJS script engine for code mode |
+
+The design is in [docs/design.md](docs/design.md). Contributor rules are in [AGENTS.md](AGENTS.md).
+
+## Development
+
+```sh
+pnpm install
+pnpm check       # lint, types, portability
+pnpm test        # Node
+pnpm test:bun    # Bun, if installed
+pnpm test:all    # Node 24, Node 26, Bun and Deno in Docker
+```

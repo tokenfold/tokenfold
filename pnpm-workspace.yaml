@@ -1,0 +1,18 @@
+packages:
+  - packages/*
+  - examples/*
+catalogMode: strict
+catalog:
+  typescript: 7.0.2
+  "@types/node": 24.19.4
+  "@biomejs/biome": 2.6.9
+  esbuild: 0.28.2
+# A version must have been published for three days before it is installed, so a compromised
+# release is usually caught and pulled before it reaches this repository.
+minimumReleaseAge: 4320
+# Refuse a version published with weaker provenance than an earlier one of the same package.
+trustPolicy: no-downgrade
+# Fail when a dependency wants to run a build script that is not listed below.
+strictDepBuilds: true
+onlyBuiltDependencies:
+  - esbuild

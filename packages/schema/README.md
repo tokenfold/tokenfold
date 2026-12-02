@@ -1,0 +1,121 @@
+# @tokenfold/schema
+
+JSON Schema validation for tool parameters and other untrusted input. Supports drafts 2020-12 and
+7, including `$ref`, `$dynamicRef` and `unevaluated*`. Schemas compile into plain closures without
+`eval`, so validation runs under a strict Content Security Policy on Node 24+, Deno, Bun, Cloudflare
+Workers and browsers. No dependencies besides `@tokenfold/util`.
+
+```sh
+pnpm add @tokenfold/schema
+```
+
+## Validate
+
+```ts
+import { SchemaCompiler, s } from '@tokenfold/schema';
+
+const compiler = new SchemaCompiler();
+const searchArgs = compiler.compile(
+  s.object({
+    query: s.string({ minLength: 1, maxLength: 200 }),
+    limit: s.optional(s.integer({ minimum: 1, maximum: 50 })),
+  }),
+);
+
+const result = searchArgs.validate(input);
+if (result.ok) {
+  result.value.query; // typed as string
+} else {
+  result.issues; // [{ path: '/limit', keyword: 'maximum', message: 'expected <= 50' }]
+}
+```
+
+A `Validator` has four ways to check a value:
+
+| Method | Returns |
+|---|---|
+| `is(value)` | A boolean that narrows the type. The fast path: no issues are built |
+| `validate(value)` | `{ ok: true, value }` or `{ ok: false, issues }`, with at most `maxIssues` issues |
+| `assert(value)` | The typed value, or throws `ValidationError` |
+| `issues(value)` | The issues, `[]` when valid |
+
+Validators also implement [Standard Schema](https://standardschema.dev), so they plug into any
+library that accepts one.
+
+Validating never throws for any input. A value nested deeply enough to exhaust the stack fails
+with a `depth` issue instead.
+
+## Compiler options
+
+| Option | Default | Effect |
+|---|---|---|
+| `draft` | `'2020-12'` | Draft for schemas whose `$schema` doesn't name one |
+| `formats` | none | Format checks by name. Without them `format` is an annotation, as 2020-12 specifies |
+| `documents` | `{}` | Other schemas by URI, for `$ref`s that leave the schema |
+| `unknownKeywords` | `'ignore'` | `'reject'` throws on keywords the compiler doesn't know, so a typo like `maxLenght` can't silently skip a check |
+| `unresolvedRefs` | `'throw'` | `'reject'` compiles a `$ref` to nothing as `false` instead of throwing |
+| `maxIssues` | `20` | Most issues reported for one value |
+| `maxDepth` | `64` | Deepest schema nesting accepted |
+| `maxPatterns` | `1000` | Compiled `pattern` regular expressions kept |
+
+Create one `SchemaCompiler` per set of options and reuse it; it shares compiled patterns across
+schemas. Patterns from untrusted schemas run as ordinary regular expressions, so bound string
+lengths (`maxLength`) where schemas come from parties you don't trust.
+
+## Formats
+
+```ts
+import { standardFormats } from '@tokenfold/schema/formats';
+
+const compiler = new SchemaCompiler({ formats: standardFormats });
+```
+
+Included: `date`, `time`, `date-time`, `duration`, `hostname`, `email`, `ipv4`, `ipv6`, `uri`,
+`uri-reference`, `uuid`, `regex`, `json-pointer` and `relative-json-pointer`. The internationalized
+formats (`idn-*`, `iri*`) and `uri-template` aren't included. Pass your own check under that name
+to support one.
+
+## Builders
+
+`s` builds plain JSON Schema objects that carry their TypeScript type:
+
+```ts
+import { type Static, s } from '@tokenfold/schema';
+
+const user = s.object({ name: s.string(), tags: s.array(s.string()), age: s.optional(s.integer()) });
+type User = Static<typeof user>; // { name: string; tags: string[]; age?: number }
+```
+
+`s.object` is closed (no other properties) unless you pass `{ open: true }`. The other builders are
+`string`, `number`, `integer`, `boolean`, `null`, `unknown`, `literal`, `enum`, `array`, `tuple`,
+`record`, `optional`, `nullable`, `union`, `recursive` and `unsafe`.
+
+## Strict tool mode
+
+Some model providers sample tool arguments against the schema, but only accept a strict dialect:
+every property required and no extra properties. `StrictSchemaTransform` converts both ways:
+
+```ts
+import { StrictSchemaTransform } from '@tokenfold/schema';
+
+const strict = new StrictSchemaTransform();
+const sent = strict.toStrict(toolSchema);          // optional properties become nullable and required
+const args = strict.fromStrict(sampled, toolSchema); // the nulls standing for omitted properties are removed
+```
+
+`toStrict` throws `StrictSchemaError` for schemas the dialect can't express: tuples, unions of
+objects, open objects and recursive references. Limits it drops, such as `maximum`, are still
+enforced when you validate against the original schema.
+
+## Conformance
+
+Tests run the official [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)
+for drafts 2020-12 and 7: 4,213 tests. Every required test passes except one. That test switches off
+the validation vocabulary through a custom meta-schema, which isn't supported. Optional tests pass
+except for the unsupported formats above and `contentEncoding`/`contentMediaType`, which are
+annotations only.
+
+## Credits
+
+The compiler is adapted from [pi-schema](https://github.com/earendil-works/pi) (MIT). See
+[NOTICE](NOTICE).

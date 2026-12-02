@@ -1,0 +1,44 @@
+// Reports the minified and gzipped size of each public entry point, bundled for a platform-neutral
+// target, and fails when an entry point exceeds its budget. Run with `pnpm size`.
+import { gzipSync } from 'node:zlib';
+import { build } from 'esbuild';
+
+interface Entry {
+  readonly name: string;
+  readonly path: string;
+  /** Gzipped budget in kilobytes. */
+  readonly budgetKb: number;
+}
+
+const entries: readonly Entry[] = [
+  { name: '@tokenfold/util', path: 'packages/util/src/index.ts', budgetKb: 4 },
+  { name: '@tokenfold/schema', path: 'packages/schema/src/index.ts', budgetKb: 14 },
+  { name: '@tokenfold/schema/formats', path: 'packages/schema/src/formats.ts', budgetKb: 3 },
+];
+
+const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} kB`.padStart(9);
+
+let over = false;
+console.log(
+  `${'entry'.padEnd(38)}${'minified'.padStart(9)}${'gzip'.padStart(9)}${'budget'.padStart(9)}`,
+);
+for (const entry of entries) {
+  const result = await build({
+    entryPoints: [entry.path],
+    bundle: true,
+    minify: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    target: 'es2024',
+    logLevel: 'silent',
+  });
+  const code = result.outputFiles[0]!.contents;
+  const gzipped = gzipSync(code).byteLength;
+  const flag = gzipped > entry.budgetKb * 1024 ? '  over budget' : '';
+  if (flag) over = true;
+  console.log(
+    `${entry.name.padEnd(38)}${kb(code.byteLength)}${kb(gzipped)}${kb(entry.budgetKb * 1024)}${flag}`,
+  );
+}
+if (over) process.exitCode = 1;

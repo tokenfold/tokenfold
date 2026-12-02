@@ -1,0 +1,31 @@
+{
+  "name": "tokenfold-workspace",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.5",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "pnpm clean && tsc -b",
+    "check": "pnpm lint && pnpm check-types && pnpm check:portability",
+    "check-types": "tsc -b && tsc -p tsconfig.test.json",
+    "check:portability": "node scripts/check-portability.ts",
+    "test": "node --test 'packages/*/test/*.test.ts'",
+    "test:bun": "bun test packages/*/test",
+    "test:deno": "deno test --allow-read packages/*/test",
+    "test:all": "docker compose run --rm node24 && docker compose run --rm node26 && docker compose run --rm bun && docker compose run --rm deno",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-lines=95 --test-coverage-branches=90 --test-coverage-functions=90 --test-coverage-exclude='**/test/**' --test-coverage-exclude='**/node_modules/**' 'packages/*/test/*.test.ts'",
+    "size": "node scripts/check-size.ts",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "catalog:",
+    "@types/node": "catalog:",
+    "esbuild": "catalog:",
+    "typescript": "catalog:"
+  }
+}

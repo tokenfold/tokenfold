@@ -1,0 +1,362 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { TokenfoldError } from '@tokenfold/util';
+import { dateTime, email, standardFormats, uri, uriReference } from '../src/formats.ts';
+import {
+  type JsonSchema,
+  jsonEqual,
+  SchemaCompiler,
+  SchemaError,
+  type Static,
+  StrictSchemaError,
+  StrictSchemaTransform,
+  s,
+  ValidationError,
+} from '../src/index.ts';
+
+const compiler = new SchemaCompiler();
+
+describe('SchemaCompiler', () => {
+  it('validates its options', () => {
+    assert.throws(() => new SchemaCompiler({ draft: '4' as never }), /draft must be one of/);
+    assert.throws(() => new SchemaCompiler({ maxIssues: 0 }), RangeError);
+    assert.throws(() => new SchemaCompiler({ formats: { x: 'no' as never } }), /formats.x/);
+  });
+
+  it('rejects a schema that is not an object or boolean', () => {
+    assert.throws(() => compiler.compile(42 as never), SchemaError);
+  });
+
+  it('throws SchemaError for a $ref that names nothing, or rejects at that place', () => {
+    const schema = { properties: { a: { $ref: '#/$defs/missing' } } };
+    assert.throws(
+      () => compiler.compile(schema),
+      (e: unknown) => e instanceof SchemaError,
+    );
+    const lenient = new SchemaCompiler({ unresolvedRefs: 'reject' }).compile(schema);
+    assert.equal(lenient.is({}), true);
+    const result = lenient.validate({ a: 1 });
+    assert.equal(result.ok, false);
+    assert.equal(result.ok ? '' : result.issues[0]?.keyword, '$ref');
+  });
+
+  it('rejects unknown keywords when asked, naming where they are', () => {
+    const strict = new SchemaCompiler({ unknownKeywords: 'reject' });
+    const schema = { type: 'object', properties: { name: { type: 'string', maxLenght: 5 } } };
+    assert.doesNotThrow(() => compiler.compile(schema));
+    assert.throws(
+      () => strict.compile(schema),
+      (e: unknown) =>
+        e instanceof SchemaError && e.at === '/properties/name' && /maxLenght/.test(e.message),
+    );
+  });
+
+  it('refuses schemas nested deeper than maxDepth', () => {
+    let schema: JsonSchema = { type: 'string' };
+    for (let i = 0; i < 100; i++) schema = { type: 'array', items: schema };
+    assert.throws(() => compiler.compile(schema), /nested deeper than 64/);
+    assert.doesNotThrow(() => new SchemaCompiler({ maxDepth: 200 }).compile(schema));
+  });
+
+  it('follows $schema to pick the draft', () => {
+    // In draft 7, siblings of $ref are ignored; in 2020-12 they apply.
+    const schema = { $ref: '#/$defs/n', maximum: 1, $defs: { n: { type: 'number' } } };
+    assert.equal(compiler.compile(schema).is(5), false);
+    const draft7 = {
+      ...schema,
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      definitions: schema.$defs,
+    };
+    assert.equal(compiler.compile({ ...draft7, $ref: '#/definitions/n' }).is(5), true);
+  });
+
+  it('resolves $refs to registered documents', () => {
+    const withDocs = new SchemaCompiler({
+      documents: { 'https://example.com/point.json': s.object({ x: s.number(), y: s.number() }) },
+    });
+    const validator = withDocs.compile({
+      type: 'array',
+      items: { $ref: 'https://example.com/point.json' },
+    });
+    assert.equal(validator.is([{ x: 1, y: 2 }]), true);
+    assert.equal(validator.is([{ x: 1 }]), false);
+  });
+
+  it('treats format as an annotation unless formats are given', () => {
+    const schema = { type: 'string', format: 'email' };
+    assert.equal(compiler.compile(schema).is('nope'), true);
+    assert.equal(
+      new SchemaCompiler({ formats: standardFormats }).compile(schema).is('nope'),
+      false,
+    );
+  });
+
+  it('reports an invalid pattern as a SchemaError', () => {
+    assert.throws(() => compiler.compile({ type: 'string', pattern: '(' }), SchemaError);
+  });
+});
+
+describe('Validator', () => {
+  const user = compiler.compile(
+    s.object({
+      name: s.string({ minLength: 1 }),
+      age: s.optional(s.integer({ minimum: 0 })),
+      tags: s.array(s.string(), { maxItems: 2 }),
+    }),
+  );
+
+  it('validates and narrows', () => {
+    const value: unknown = { name: 'Ada', tags: [] };
+    assert.equal(user.is(value), true);
+    if (user.is(value)) {
+      const name: string = value.name;
+      assert.equal(name, 'Ada');
+    }
+    assert.deepEqual(user.validate(value), { ok: true, value });
+  });
+
+  it('reports issues with JSON Pointer paths', () => {
+    const result = user.validate({ name: '', age: -1, tags: ['a', 'b', 'c'], extra: true });
+    assert.equal(result.ok, false);
+    const issues = result.ok ? [] : result.issues.map((i) => `${i.path} ${i.keyword}`);
+    assert.deepEqual(issues.sort(), [
+      '/age minimum',
+      '/extra additionalProperties',
+      '/name minLength',
+      '/tags maxItems',
+    ]);
+  });
+
+  it('reports a missing required property at its path', () => {
+    assert.deepEqual(user.issues({ tags: [] }), [
+      { path: '/name', keyword: 'required', message: 'missing' },
+    ]);
+    assert.deepEqual(user.issues({ name: 'x', tags: [] }), []);
+  });
+
+  it('asserts with a ValidationError that carries the issues', () => {
+    assert.throws(
+      () => user.assert({ name: 'x' }),
+      (e: unknown) =>
+        e instanceof ValidationError &&
+        e instanceof TokenfoldError &&
+        e.code === 'invalid_value' &&
+        e.issues[0]?.path === '/tags',
+    );
+    assert.deepEqual(user.assert({ name: 'x', tags: [] }), { name: 'x', tags: [] });
+  });
+
+  it('caps the number of issues', () => {
+    const capped = new SchemaCompiler({ maxIssues: 3 }).compile(s.array(s.string()));
+    const issues = capped.issues([1, 2, 3, 4, 5, 6]);
+    assert.equal(issues.length, 3);
+  });
+
+  it('implements Standard Schema v1', () => {
+    const standard = user['~standard'];
+    assert.equal(standard.version, 1);
+    assert.equal(standard.vendor, 'tokenfold');
+    assert.deepEqual(standard.validate({ name: 'x', tags: [] }), {
+      value: { name: 'x', tags: [] },
+    });
+    const failed = standard.validate({ name: 'x', tags: [1] });
+    assert.ok('issues' in failed && failed.issues !== undefined);
+    assert.deepEqual(failed.issues?.[0]?.path, ['tags', '0']);
+  });
+
+  it('never throws for a value nested deeply enough to exhaust the stack', () => {
+    const tree = compiler.compile(
+      s.recursive<{ children: unknown[] }>('Tree', (self) => s.object({ children: s.array(self) })),
+    );
+    let value: { children: unknown[] } = { children: [] };
+    for (let i = 0; i < 100_000; i++) value = { children: [value] };
+    assert.equal(tree.is(value), false);
+    const result = tree.validate(value);
+    assert.equal(result.ok, false);
+    assert.equal(result.ok ? '' : result.issues[0]?.keyword, 'depth');
+  });
+
+  it('checks a tagged union by its tag and blames the selected branch', () => {
+    const event = compiler.compile(
+      s.union(
+        s.object({ type: s.literal('text'), text: s.string() }),
+        s.object({ type: s.literal('image'), url: s.string() }),
+      ),
+    );
+    assert.equal(event.is({ type: 'image', url: 'x' }), true);
+    assert.deepEqual(
+      event
+        .issues({ type: 'image', text: 'x' })
+        .map((i) => i.path)
+        .sort(),
+      ['/text', '/url'],
+    );
+    assert.equal(event.issues({ type: 'video' })[0]?.path, '/type');
+  });
+
+  it('checks multipleOf exactly for decimals', () => {
+    const money = compiler.compile(s.number({ multipleOf: 0.01 }));
+    assert.equal(money.is(0.07), true);
+    assert.equal(money.is(19.99), true);
+    assert.equal(money.is(0.075), false);
+  });
+
+  it('counts string length in code points', () => {
+    const short = compiler.compile(s.string({ maxLength: 2 }));
+    assert.equal(short.is('😀😀'), true);
+    assert.equal(short.is('😀😀😀'), false);
+  });
+
+  it('does not read inherited properties', () => {
+    const closed = compiler.compile(s.object({ a: s.optional(s.string()) }));
+    const value = Object.create({ inherited: 1 }) as Record<string, unknown>;
+    assert.equal(closed.is(value), true);
+  });
+});
+
+describe('builders', () => {
+  it('build plain JSON Schema', () => {
+    const schema = s.object(
+      { id: s.string(), kind: s.enum(['a', 'b']), note: s.optional(s.nullable(s.string())) },
+      { description: 'A thing' },
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(schema)), {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        kind: { enum: ['a', 'b'] },
+        note: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+      required: ['id', 'kind'],
+      additionalProperties: false,
+      description: 'A thing',
+    });
+  });
+
+  it('carry static types', () => {
+    const schema = s.object({
+      id: s.string(),
+      count: s.optional(s.integer()),
+      pair: s.tuple([s.string(), s.boolean()]),
+      meta: s.record(s.number()),
+    });
+    type Value = Static<typeof schema>;
+    const value: Value = { id: 'x', pair: ['a', true], meta: { n: 1 } };
+    // @ts-expect-error count must be a number
+    const wrong: Value = { id: 'x', count: 'one', pair: ['a', true], meta: {} };
+    assert.ok(value && wrong);
+  });
+
+  it('allow open objects', () => {
+    const open = compiler.compile(s.object({ a: s.string() }, { open: true }));
+    assert.equal(open.is({ a: 'x', b: 1 }), true);
+  });
+});
+
+describe('StrictSchemaTransform', () => {
+  const strict = new StrictSchemaTransform();
+
+  it('makes optional properties nullable and required, and closes objects', () => {
+    const schema = s.object({
+      path: s.string({ maxLength: 100 }),
+      limit: s.optional(s.integer({ minimum: 1, maximum: 50 })),
+      filter: s.optional(s.object({ glob: s.string() })),
+    });
+    assert.deepEqual(strict.toStrict(schema), {
+      type: 'object',
+      properties: {
+        path: { type: 'string', maxLength: 100 },
+        limit: { anyOf: [{ type: 'integer' }, { type: 'null' }] },
+        filter: {
+          anyOf: [
+            {
+              type: 'object',
+              properties: { glob: { type: 'string' } },
+              required: ['glob'],
+              additionalProperties: false,
+            },
+            { type: 'null' },
+          ],
+        },
+      },
+      required: ['path', 'limit', 'filter'],
+      additionalProperties: false,
+    });
+  });
+
+  it('inlines local $refs and refuses what strict mode cannot express', () => {
+    const withRef = {
+      type: 'object',
+      properties: { at: { $ref: '#/$defs/point', description: 'Where' } },
+      required: ['at'],
+      $defs: { point: { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] } },
+    };
+    const converted = strict.toStrict(withRef);
+    assert.equal(
+      (converted.properties as Record<string, Record<string, unknown>>).at?.description,
+      'Where',
+    );
+    assert.equal(converted.$defs, undefined);
+    assert.throws(() => strict.toStrict({ type: 'object', oneOf: [] }), StrictSchemaError);
+    assert.throws(() => strict.toStrict({ type: 'string' }), /root is not an object/);
+    assert.throws(
+      () => strict.toStrict({ type: 'object', properties: { a: { $ref: '#' } } }),
+      /recursive \$ref/,
+    );
+    assert.throws(
+      () => strict.toStrict({ type: 'object', additionalProperties: true }),
+      /open to other properties/,
+    );
+  });
+
+  it('removes the nulls that stood for omitted optional properties', () => {
+    const schema = s.object({
+      a: s.string(),
+      b: s.optional(s.string()),
+      c: s.optional(s.nullable(s.string())),
+      items: s.array(s.object({ d: s.optional(s.number()) })),
+    });
+    const sampled = { a: 'x', b: null, c: null, items: [{ d: null }, { d: 2 }] };
+    const restored = strict.fromStrict(sampled, schema);
+    assert.deepEqual(restored, { a: 'x', c: null, items: [{}, { d: 2 }] });
+    assert.equal(compiler.compile(schema).is(restored), true);
+  });
+});
+
+describe('formats', () => {
+  it('check date-time, including leap seconds in UTC only', () => {
+    assert.equal(dateTime('2024-02-29T12:00:00Z'), true);
+    assert.equal(dateTime('2023-02-29T12:00:00Z'), false);
+    assert.equal(dateTime('2016-12-31T23:59:60Z'), true);
+    assert.equal(dateTime('2016-12-31T15:59:60-08:00'), true);
+    assert.equal(dateTime('2016-12-31T22:59:60Z'), false);
+  });
+
+  it('check emails, including quoted local parts and address literals', () => {
+    assert.equal(email('ada@example.com'), true);
+    assert.equal(email('"ada lovelace"@example.com'), true);
+    assert.equal(email('ada@[192.0.2.1]'), true);
+    assert.equal(email('ada@[IPv6:2001:db8::1]'), true);
+    assert.equal(email('ada@@example.com'), false);
+    assert.equal(email('ada.@example.com'), false);
+  });
+
+  it('check URIs by the RFC 3986 grammar', () => {
+    assert.equal(uri('https://example.com/a?b#c'), true);
+    assert.equal(uri('urn:isbn:0451450523'), true);
+    assert.equal(uri('http://999.999.999.999/'), true);
+    assert.equal(uri('/relative'), false);
+    assert.equal(uri('https://example.org/foo bar'), false);
+    assert.equal(uriReference('../relative?x'), true);
+    assert.equal(uriReference('a:b/c'), true);
+    assert.equal(uriReference('//a@b@c'), false);
+  });
+});
+
+describe('jsonEqual', () => {
+  it('compares JSON values structurally, ignoring key order', () => {
+    assert.equal(jsonEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] }), true);
+    assert.equal(jsonEqual({ a: 1, b: 2 }, { b: 2, a: 1 }), true);
+    assert.equal(jsonEqual([1, 2], [2, 1]), false);
+  });
+});

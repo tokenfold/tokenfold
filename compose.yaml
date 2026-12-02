@@ -1,0 +1,36 @@
+# Runs the test suite on every supported runtime at a pinned version, without installing them on
+# the host. Run all with `pnpm test:all`, or one with `docker compose run --rm deno`.
+# The repository is mounted read-only. Tests need no dependencies, and workspace packages
+# resolve through the host's node_modules symlinks, so run `pnpm install` on the host first.
+
+x-test: &test
+  working_dir: /repo
+  volumes:
+    - .:/repo:ro
+  network_mode: none
+  read_only: true
+  tmpfs:
+    - /tmp
+
+services:
+  node24:
+    <<: *test
+    image: node:24-slim
+    command: ["sh", "-c", "node --test 'packages/*/test/*.test.ts'"]
+
+  node26:
+    <<: *test
+    image: node:26-slim
+    command: ["sh", "-c", "node --test 'packages/*/test/*.test.ts'"]
+
+  bun:
+    <<: *test
+    image: oven/bun:1.4.5-slim
+    command: ["sh", "-c", "bun test packages/*/test"]
+
+  deno:
+    <<: *test
+    image: denoland/deno:2.9.8
+    environment:
+      DENO_DIR: /tmp/deno
+    command: ["sh", "-c", "deno test --allow-read packages/*/test"]

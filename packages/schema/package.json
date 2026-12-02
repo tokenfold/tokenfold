@@ -1,0 +1,35 @@
+{
+  "name": "@tokenfold/schema",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "JSON Schema validation (2020-12 and draft-7) compiled to closures without eval, typed builders, strict tool mode and Standard Schema support.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./formats": "./src/formats.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./formats": {
+        "types": "./dist/formats.d.ts",
+        "default": "./dist/formats.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/util": "workspace:*"
+  }
+}
