@@ -52,12 +52,40 @@ this off.
 
 ## Other providers
 
-| Import | Class | For |
-|---|---|---|
-| `@tokenfold/ai/openai` | `OpenAIChatModel` | OpenAI Chat Completions, with storage off and prompt-cache keys on |
-| `@tokenfold/ai/openai` | `ChatCompletionsModel` | Any OpenAI-compatible server: OpenRouter, vLLM, Ollama, Groq and others |
+| Import | Class | Credentials | Notes |
+|---|---|---|---|
+| `@tokenfold/ai/anthropic` | `AnthropicModel` | `apiKey` | Messages API. Signed and redacted thinking round-trips in order. Cache breakpoints on the system prompt, the last tool and the newest user turn (`cacheRetention`) |
+| `@tokenfold/ai/google` | `GeminiModel` | `apiKey` | Gemini API. Thought signatures go back unchanged to the same model. `thinkingLevel` on Gemini 3, `thinkingBudget` on 2.5 |
+| `@tokenfold/ai/bedrock` | `BedrockModel` | `credentials` (SigV4) or `apiKey` | Converse stream over AWS event-stream framing. Claude thinking and cache points. `SigV4Signer` and `EventStreamDecoder` are exported |
+| `@tokenfold/ai/openai` | `OpenAIChatModel` | `apiKey` | OpenAI Chat Completions, with storage off and prompt-cache keys on |
+| `@tokenfold/ai/openai` | `ChatCompletionsModel` | `apiKey` (optional) | Any OpenAI-compatible server: OpenRouter, vLLM, Ollama, Groq and others |
 
-Anthropic, Google and Bedrock adapters are next.
+```ts
+import { BedrockModel } from '@tokenfold/ai/bedrock';
+
+const bedrock = new BedrockModel({
+  model: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+  region: 'us-west-2',
+  credentials: async () => ({ accessKeyId, secretAccessKey, sessionToken }), // called before each request
+});
+```
+
+Bedrock signs with WebCrypto, so it runs on every runtime without the AWS SDK.
+
+## Strict tool sampling
+
+Tools marked `strict: 'prefer'` or `'require'` are sampled against their schema by providers that
+support it. The schema must first be rewritten into the provider's strict dialect, so pass a
+transform:
+
+```ts
+import { StrictSchemaTransform } from '@tokenfold/schema';
+
+const model = new AnthropicModel({ apiKey, model: 'claude-opus-5-5', strictTools: new StrictSchemaTransform() });
+```
+
+The model removes the nulls that stood for omitted optional arguments before returning a call.
+Without a transform, `prefer` tools go as ordinary tools and `require` tools fail the request.
 
 ## Streaming
 
@@ -104,7 +132,7 @@ provider's `Retry-After`.
 | `RateLimitError` | 429, with `retryAfterMs` when the provider gave one | yes |
 | `ContextOverflowError` | The request doesn't fit the context window | no; compact and resend |
 | `ModelTimeoutError` | No first event, or the stream went quiet | yes |
-| `ProviderError` | Anything else; check `retryable` | depends |
+| `ProviderError` | Anything else; check `retryable`. `code: 'quota_exhausted'` means credits ran out | depends |
 
 Error messages carry the provider and the HTTP status. They never include a response body, which
 could echo the prompt or a key.

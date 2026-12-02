@@ -5,6 +5,7 @@ import {
   checkBaseUrl,
   type ProviderRequest,
 } from '../base-model.ts';
+import { wireCallId } from '../call-ids.ts';
 import {
   ContextOverflowError,
   InvalidResponseError,
@@ -18,6 +19,7 @@ import {
   sanitizeText,
   toolCalls as toolCallsOf,
 } from '../messages.ts';
+import { StrictToolPlan } from '../strict-tools.ts';
 import type {
   AssistantMessage,
   ImagePart,
@@ -67,7 +69,6 @@ const EFFORT: Readonly<Record<ReasoningLevel, string>> = {
 };
 const MAX_CALLS = 128;
 const MAX_CALL_CHARS = 1_000_000;
-const VALID_CALL_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const CUT_OFF = 'The reply was cut off by the output limit before this call was complete.';
 
 /**
@@ -79,6 +80,8 @@ export class ChatCompletionsModel extends BaseModel {
   protected readonly baseUrl: string;
   protected readonly compat: Required<ChatCompletionsCompat>;
   readonly #apiKey: string | undefined;
+  /** The strict plan of each request in flight, for restoring strict calls' arguments. */
+  readonly #plans = new WeakMap<ModelRequest, StrictToolPlan>();
 
   constructor(options: ChatCompletionsOptions) {
     super(options);
@@ -120,6 +123,8 @@ export class ChatCompletionsModel extends BaseModel {
     const messages = forModel(request.messages, this.id);
     const maxTokens = request.maxOutputTokens ?? this.info.maxOutputTokens;
     const tools = request.tools ?? [];
+    const strict = new StrictToolPlan(this.provider, tools, this.strictTools);
+    this.#plans.set(request, strict);
     const body: JsonObject = {
       model: this.id,
       messages: wireMessages(request.system, messages, this.info.vision !== false),
@@ -141,8 +146,8 @@ export class ChatCompletionsModel extends BaseModel {
               function: {
                 name: tool.name,
                 description: tool.description,
-                parameters: tool.parameters,
-                ...(tool.strict ? { strict: true } : {}),
+                parameters: strict.schema(tool),
+                ...(strict.isStrict(tool.name) ? { strict: true } : {}),
               },
             })),
           }
@@ -249,6 +254,7 @@ export class ChatCompletionsModel extends BaseModel {
       throw new ContextOverflowError(this.provider);
     }
     const stopReason = mapStop(finish, calls.size > 0);
+    const plan = this.#plans.get(request);
     const cut = stopReason === 'length';
     const toolCalls: ToolCallPart[] = [...calls.entries()]
       .sort(([a], [b]) => a - b)
@@ -256,7 +262,17 @@ export class ChatCompletionsModel extends BaseModel {
         const parsed = cut
           ? { arguments: {}, argumentsError: CUT_OFF }
           : parseToolArguments(call.arguments);
-        return { type: 'tool_call', id: call.id ?? `call_${i}`, name: call.name, ...parsed };
+        const args =
+          parsed.argumentsError === undefined && plan !== undefined
+            ? plan.restore(call.name, parsed.arguments, this.strictTools)
+            : parsed.arguments;
+        return {
+          type: 'tool_call',
+          id: call.id ?? `call_${i}`,
+          name: call.name,
+          ...parsed,
+          arguments: args,
+        };
       });
     const content: Part[] = [
       ...parts.map(
@@ -383,17 +399,6 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** Call ids the API accepts: at most 40 of `[A-Za-z0-9_-]`. Others map to a stable hash. */
-function wireCallId(id: string): string {
-  if (VALID_CALL_ID.test(id)) return id;
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < id.length; i++) {
-    hash ^= id.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return `call_${hash.toString(36)}_${id.length}`;
-}
-
 function imagePart(image: ImagePart): JsonObject {
   return { type: 'image_url', image_url: { url: `data:${image.mimeType};base64,${image.data}` } };
 }
@@ -443,7 +448,7 @@ export function wireMessages(
       const images = message.content.filter((p): p is ImagePart => p.type === 'image');
       if (text.trim() === '')
         text = images.length > 0 ? `[${images.length} image(s) follow]` : '[no output]';
-      out.push({ role: 'tool', tool_call_id: wireCallId(message.callId), content: text });
+      out.push({ role: 'tool', tool_call_id: wireCallId(message.callId, 40), content: text });
       if (vision) pendingImages.push(...images);
     } else {
       const text = messageText(message);
@@ -462,7 +467,7 @@ export function wireMessages(
         ...(calls.length > 0
           ? {
               tool_calls: calls.map((call) => ({
-                id: wireCallId(call.id),
+                id: wireCallId(call.id, 40),
                 type: 'function',
                 function: { name: call.name, arguments: JSON.stringify(call.arguments) },
               })),

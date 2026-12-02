@@ -2,7 +2,7 @@
   "name": "@tokenfold/ai",
   "version": "0.1.0",
   "license": "MIT",
-  "description": "Provider-neutral messages and streaming models, fetch-based providers (Cloudflare Workers AI and AI Gateway, OpenAI-compatible), retry, timeouts, fallback and cost.",
+  "description": "Provider-neutral messages and streaming models, fetch-based providers (Cloudflare Workers AI and AI Gateway, Anthropic, Google Gemini, Amazon Bedrock, OpenAI-compatible), retry, timeouts, fallback and cost.",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -10,7 +10,10 @@
     "./openai": "./src/providers/openai.ts",
     "./cloudflare": "./src/providers/cloudflare.ts",
     "./sse": "./src/sse.ts",
-    "./testing": "./src/testing.ts"
+    "./testing": "./src/testing.ts",
+    "./anthropic": "./src/providers/anthropic.ts",
+    "./google": "./src/providers/google.ts",
+    "./bedrock": "./src/providers/bedrock.ts"
   },
   "publishConfig": {
     "exports": {
@@ -33,6 +36,18 @@
       "./testing": {
         "types": "./dist/testing.d.ts",
         "default": "./dist/testing.js"
+      },
+      "./anthropic": {
+        "types": "./dist/providers/anthropic.d.ts",
+        "default": "./dist/providers/anthropic.js"
+      },
+      "./google": {
+        "types": "./dist/providers/google.d.ts",
+        "default": "./dist/providers/google.js"
+      },
+      "./bedrock": {
+        "types": "./dist/providers/bedrock.d.ts",
+        "default": "./dist/providers/bedrock.js"
       }
     }
   },
@@ -45,5 +60,8 @@
   },
   "dependencies": {
     "@tokenfold/util": "workspace:*"
+  },
+  "devDependencies": {
+    "@tokenfold/schema": "workspace:*"
   }
 }

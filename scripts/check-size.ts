@@ -21,6 +21,9 @@ const entries: readonly Entry[] = [
     budgetKb: 8,
   },
   { name: '@tokenfold/ai/openai', path: 'packages/ai/src/providers/openai.ts', budgetKb: 7 },
+  { name: '@tokenfold/ai/anthropic', path: 'packages/ai/src/providers/anthropic.ts', budgetKb: 9 },
+  { name: '@tokenfold/ai/google', path: 'packages/ai/src/providers/google.ts', budgetKb: 9 },
+  { name: '@tokenfold/ai/bedrock', path: 'packages/ai/src/providers/bedrock.ts', budgetKb: 11 },
 ];
 
 const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} kB`.padStart(9);

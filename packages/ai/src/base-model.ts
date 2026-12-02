@@ -6,6 +6,7 @@ import {
   RateLimitError,
 } from './errors.ts';
 import { SseDecoder } from './sse.ts';
+import type { StrictToolTransform } from './strict-tools.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
 
 export interface BaseModelOptions {
@@ -21,6 +22,12 @@ export interface BaseModelOptions {
   onPayload?: (payload: JsonObject) => JsonObject | undefined | Promise<JsonObject | undefined>;
   /** Largest streamed event accepted. Defaults to 4 MiB. */
   maxEventBytes?: number;
+  /**
+   * Converts tool schemas for providers' strict sampling (`ToolSpec.strict`). Pass
+   * `new StrictSchemaTransform()` from `@tokenfold/schema`. Without it, `strict: 'prefer'` tools go
+   * as ordinary tools and `strict: 'require'` tools fail the request.
+   */
+  strictTools?: StrictToolTransform;
 }
 
 /** What a provider sends: where, with which headers, and the JSON body. */
@@ -30,11 +37,14 @@ export interface ProviderRequest {
   readonly body: JsonObject;
 }
 
-const FORBIDDEN_HEADERS = /^(authorization|cookie|proxy-authorization|x-api-key)$/i;
+const FORBIDDEN_HEADERS =
+  /^(authorization|cookie|proxy-authorization|x-api-key|x-goog-api-key|x-amz-security-token)$/i;
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
 const MAX_ERROR_BODY = 16 * 1024;
+const EXHAUSTED =
+  /insufficient_quota|quota (exceeded|exhausted)|credit balance|billing|out of credits/i;
 const OVERFLOW =
-  /context.{0,20}(length|window|limit)|too many tokens|maximum context|prompt is too long|input is too long|exceeds? .{0,30}(context|token limit)/i;
+  /context.{0,20}(length|window|limit)|too many (input )?tokens|maximum context|prompt is too long|input is too long|exceeds? .{0,30}(context|token limit)/i;
 
 /**
  * Shared provider machinery: option checks, request building, abort, bounded streaming and HTTP
@@ -45,6 +55,7 @@ export abstract class BaseModel implements Model {
   readonly info: ModelInfo;
   abstract readonly provider: string;
   protected readonly sse: SseDecoder;
+  protected readonly strictTools: StrictToolTransform | undefined;
   readonly #fetch: typeof fetch;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #onPayload: BaseModelOptions['onPayload'];
@@ -60,6 +71,7 @@ export abstract class BaseModel implements Model {
     }
     this.#headers = { ...options.headers };
     this.#onPayload = options.onPayload;
+    this.strictTools = options.strictTools;
     this.sse = new SseDecoder(
       options.maxEventBytes === undefined ? {} : { maxEventBytes: options.maxEventBytes },
     );
@@ -73,13 +85,15 @@ export abstract class BaseModel implements Model {
     for (const [name, value] of Object.entries(this.#headers)) {
       if (!built.headers.has(name)) built.headers.set(name, value);
     }
-    const body = (await this.#onPayload?.(built.body)) ?? built.body;
+    const body = JSON.stringify((await this.#onPayload?.(built.body)) ?? built.body);
+    const headers = await this.finalize(built.url, built.headers, body);
+    request.signal.throwIfAborted();
     let response: Response;
     try {
       response = await this.#fetch(built.url, {
         method: 'POST',
-        headers: built.headers,
-        body: JSON.stringify(body),
+        headers,
+        body,
         signal: request.signal,
       });
     } catch (cause) {
@@ -104,6 +118,14 @@ export abstract class BaseModel implements Model {
   /** What to send for a request. */
   protected abstract request(request: ModelRequest): ProviderRequest | Promise<ProviderRequest>;
 
+  /**
+   * The headers to send with the exact body that will be sent. The default returns them as they
+   * are; a provider that signs requests (SigV4) overrides this.
+   */
+  protected finalize(_url: string, headers: Headers, _body: string): Headers | Promise<Headers> {
+    return headers;
+  }
+
   /** Reads the response stream into events, ending with exactly one `done`. */
   protected abstract parse(
     body: ReadableStream<Uint8Array>,
@@ -117,6 +139,15 @@ export abstract class BaseModel implements Model {
     const retryAfterMs = parseRetryAfter(response.headers);
     const options = { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
     if (status === 401 || status === 403) return new AuthenticationError(this.provider, options);
+    if (EXHAUSTED.test(text)) {
+      // A spent quota or credit balance does not recover by retrying.
+      return new ProviderError(
+        this.provider,
+        'quota_exhausted',
+        `${this.provider}: quota or credits exhausted (HTTP ${status}).`,
+        options,
+      );
+    }
     if (status === 429) return new RateLimitError(this.provider, options);
     if ((status === 400 || status === 413 || status === 422) && OVERFLOW.test(text)) {
       return new ContextOverflowError(this.provider, options);

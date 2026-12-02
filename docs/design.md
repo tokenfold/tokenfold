@@ -223,7 +223,8 @@ model output needs it.
 
 ### `@tokenfold/ai`
 
-In progress. The core and the Cloudflare and OpenAI-compatible providers are built. Changes from the
+Built: the core, and providers for Cloudflare, Anthropic, Google Gemini, Bedrock and
+OpenAI-compatible servers. Changes from the
 earlier sketch:
 - Message helpers are functions (`parseMessage`, `userMessage`, `messageText`, `toolCalls`,
   `forModel`, `parseToolArguments`), not a static-only class.
@@ -239,12 +240,15 @@ export function cost(usage: Usage, pricing: Pricing): number;
 export class ProviderError, AuthenticationError, RateLimitError, ContextOverflowError, InvalidResponseError, ModelTimeoutError;
 // '/cloudflare': CloudflareAiModel (AI REST API /ai/v1/chat/completions; gateway cf-aig-* options; x-session-affinity), gatewayHeaders
 // '/openai':     ChatCompletionsModel (any OpenAI-compatible server), OpenAIChatModel
+// '/anthropic':  AnthropicModel (Messages API; ordered signed thinking; cache breakpoints), claudeThinking
+// '/google':     GeminiModel (thought signatures kept as replay data), thinkingConfig, geminiSchema
+// '/bedrock':    BedrockModel (Converse stream), SigV4Signer, EventStreamDecoder
+// strictTools option on every provider: a StrictToolTransform port (StrictSchemaTransform satisfies it)
 // '/sse':        SseDecoder
 // '/testing':    ScriptedModel, textReply, toolCallReply, modelConformance
 ```
 
-Next: `/anthropic` (Messages API), `/google` (Gemini), `/bedrock` (Converse with in-package SigV4),
-and `OpenAIResponsesModel`.
+Not yet built: `OpenAIResponsesModel`, Vertex AI, and Anthropic's message-threads beta.
 
 ### `@tokenfold/agent`
 

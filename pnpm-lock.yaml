@@ -41,6 +41,10 @@ importers:
       '@tokenfold/util':
         specifier: workspace:*
         version: link:../util
+    devDependencies:
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../schema
 
   packages/schema:
     dependencies:

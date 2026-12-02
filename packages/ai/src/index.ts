@@ -5,6 +5,7 @@ export {
   type ProviderRequest,
   parseRetryAfter,
 } from './base-model.ts';
+export { wireCallId } from './call-ids.ts';
 export { complete, cost } from './conversation.ts';
 export {
   FallbackModel,
@@ -31,6 +32,7 @@ export {
   toolCalls,
   userMessage,
 } from './messages.ts';
+export { StrictToolPlan, type StrictToolTransform } from './strict-tools.ts';
 export {
   type AssistantMessage,
   type ImagePart,
