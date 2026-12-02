@@ -80,6 +80,7 @@ the decision log before returning:
 - **Grants:** an approval with `grant: { ttlMs }` approves the same agent, tool and principal for a
   while. `grant: { once: true }` approves only this call.
 - **Shadow mode** (`mode: 'shadow'`) allows every call but records what the policy would have done.
+  It never asks the approver: an escalation is recorded as `shadow:approval_required`.
   A `shadow` candidate policy can be evaluated beside the real one, with its decision recorded for
   comparison.
 

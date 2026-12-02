@@ -418,7 +418,8 @@ How it behaves:
   failure are logged separately. Revocations are rechecked after the wait. A `ttlMs` grant approves
   the same agent, tool and principal for a while.
 - **Shadow mode:** allows every call but records what would have happened, and can evaluate a
-  candidate policy beside the real one.
+  candidate policy beside the real one. It never asks the approver: an escalation is recorded as
+  `shadow:approval_required`.
 - **Decision log:** a hash chain. Each record's hash covers its body, its sequence number and the
   previous hash. A full or failing sink rejects the call instead of dropping history, so nothing
   runs without a record.

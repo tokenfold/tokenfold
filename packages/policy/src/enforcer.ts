@@ -24,7 +24,10 @@ export interface EnforcerOptions {
   readonly approver?: PolicyApprover;
   /** Longest wait for an approval. A timeout is a denial. Defaults to 10 minutes. */
   readonly approvalTimeoutMs?: number;
-  /** `shadow` allows every call but records what the policy would have done. Defaults to `enforce`. */
+  /**
+   * `shadow` allows every call but records what the policy would have done, without ever asking the
+   * approver: an escalation is recorded as `shadow:approval_required`. Defaults to `enforce`.
+   */
   readonly mode?: 'enforce' | 'shadow';
   /** A candidate policy evaluated beside the real one; its decision is recorded for comparison. */
   readonly shadow?: Policy;
@@ -92,6 +95,10 @@ export class Enforcer {
     if (revokedNow !== undefined && decision.outcome !== 'deny') {
       allowed = false;
       code = revokedNow;
+    } else if (decision.outcome === 'escalate' && this.mode === 'shadow') {
+      // Shadow mode observes; it never asks a person to approve a call it will allow anyway.
+      allowed = false;
+      code = 'approval_required';
     } else if (decision.outcome === 'escalate') {
       ({ allowed, code, approval } = await this.#escalate(
         decision,

@@ -478,6 +478,26 @@ describe('Enforcer', () => {
       ['shadow', 'allow', 'deny', 'forbidden'],
     );
   });
+  it('never asks the approver in shadow mode', async () => {
+    let asked = 0;
+    const { enforcer, sink } = await setup({
+      mode: 'shadow',
+      approver: {
+        approve: async () => {
+          asked++;
+          return { approved: false, approver: 'ada', reason: 'no', at: 1 };
+        },
+      },
+    });
+    const result = await enforcer.enforce(payment);
+    assert.equal(asked, 0);
+    assert.deepEqual([result.allowed, result.code], [true, 'shadow:approval_required']);
+    const record = sink.records[0]!;
+    assert.deepEqual(
+      [record.final, record.decision.outcome, record.approval],
+      ['allow', 'escalate', undefined],
+    );
+  });
 });
 
 describe('PolicyReplayer', () => {
