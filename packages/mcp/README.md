@@ -39,7 +39,9 @@ transparently, since the server didn't run the request it rejected.
 | `close()` | Ends the session (also `await using`) |
 
 `StreamableHttpTransport` posts JSON-RPC and reads JSON or server-sent-event replies, bounded by
-`maxMessageBytes` (16 MiB by default). It requires HTTPS except for localhost. On 401 it gives the
+`maxMessageBytes` (16 MiB by default). It requires HTTPS except for localhost. It never follows a
+redirect, so the bearer token can't reach another origin. A redirect fails with `McpHttpError`
+code `redirect`. On 401 it gives the
 `AuthProvider` one chance to refresh, then retries once. Errors carry the HTTP status and never the
 response body. `McpTransport` is a public interface, so a Node app can supply a stdio transport.
 

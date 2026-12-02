@@ -468,7 +468,7 @@ Built. A fetch-only client speaking both MCP eras: the 2026-07-28 revision throu
 as agent tools behind an approval check, OAuth, and a server handler on the official SDK.
 
 ```ts
-export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes? }) }  // HTTPS except localhost; redirects refused; 401 -> one refresh + retry; bounded; body never in errors
+export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes? }) }  // HTTPS except localhost; redirects refused (redirect: 'manual', since Workers rejects 'error'); 401 -> one refresh + retry; bounded; body never in errors
 export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxPages?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); ping(); onToolsChanged(fn); close(); [Symbol.asyncDispose] }
 export class McpToolset { constructor(client, { server, approval /* required, or null */, trustReadOnlyHint?, maxOutputChars?, frame?, naming?, timeoutMs? }); tools(signal?): Promise<Tool[]>; readonly withheld }
 export interface McpToolApproval { check(server, tool, digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }

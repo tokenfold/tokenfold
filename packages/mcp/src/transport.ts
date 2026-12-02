@@ -159,7 +159,7 @@ export class StreamableHttpTransport implements McpTransport {
       const response = await this.#fetch(this.url, {
         method: 'DELETE',
         headers,
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5000),
       });
       await response.body?.cancel().catch(() => undefined);
@@ -173,20 +173,27 @@ export class StreamableHttpTransport implements McpTransport {
     headers.set('content-type', 'application/json');
     headers.set('accept', 'application/json, text/event-stream');
     if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
+    let response: Response;
     try {
       // Redirects are refused: an MCP endpoint has no reason to move a POST, and following one could
-      // carry the bearer token to another origin on a runtime that does not strip it.
-      return await this.#fetch(this.url, {
+      // carry the bearer token to another origin on a runtime that does not strip it. `manual`
+      // rather than `error`, which Cloudflare Workers does not accept.
+      response = await this.#fetch(this.url, {
         method: 'POST',
         headers,
         body,
-        redirect: 'error',
+        redirect: 'manual',
         signal: options.signal,
       });
     } catch (cause) {
       options.signal.throwIfAborted();
       throw new McpHttpError(0, 'network', { cause });
     }
+    if (isRedirect(response)) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new McpHttpError(response.status, 'redirect');
+    }
+    return response;
   }
 
   async #requestHeaders(
@@ -249,6 +256,11 @@ export class StreamableHttpTransport implements McpTransport {
       else yield toMessage(value);
     }
   }
+}
+
+/** A redirect answered with `redirect: 'manual'`: a 3xx, or the opaque response browsers give. */
+function isRedirect(response: Response): boolean {
+  return response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
 }
 
 /**

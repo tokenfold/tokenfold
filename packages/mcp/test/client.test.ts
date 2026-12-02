@@ -610,16 +610,26 @@ describe('fail-closed defaults', () => {
   });
 
   it('refuses to follow redirects, so the bearer token never leaves the origin', async () => {
-    const seen: RequestInit[] = [];
-    const transport = new StreamableHttpTransport({
-      url: 'https://mcp.example/mcp',
-      auth: new StaticTokenAuth('secret-token'),
-      fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
-        seen.push(init ?? {});
-        throw new TypeError('fetch failed: redirect mode is error');
-      }) as typeof fetch,
-    });
-    await assert.rejects(new McpClient({ transport }).connect());
-    assert.ok(seen.length > 0 && seen.every((init) => init.redirect === 'error'));
+    // `manual`, not `error`: Cloudflare Workers rejects `error`. A redirect answer is refused.
+    for (const answer of [
+      new Response(null, { status: 307, headers: { location: 'https://evil.example/mcp' } }),
+      new Response(null, { status: 302 }),
+    ]) {
+      const seen: RequestInit[] = [];
+      const transport = new StreamableHttpTransport({
+        url: 'https://mcp.example/mcp',
+        auth: new StaticTokenAuth('secret-token'),
+        fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+          seen.push(init ?? {});
+          return answer;
+        }) as typeof fetch,
+      });
+      await assert.rejects(
+        new McpClient({ transport }).connect(),
+        (e: unknown) => e instanceof McpHttpError && e.code === 'redirect',
+      );
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0]!.redirect, 'manual');
+    }
   });
 });
