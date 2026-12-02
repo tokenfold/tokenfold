@@ -283,6 +283,26 @@ describe('recordable inputs', () => {
     });
   });
 
+  it('matches a slash-terminated prefix against the directory itself', async () => {
+    const policy = await Policy.create(
+      doc([
+        { id: 'all', effect: 'permit', tools: ['*'] },
+        {
+          id: 'no-secrets',
+          effect: 'forbid',
+          tools: ['*'],
+          constraints: [{ id: 's', input: 'path', kind: 'prefix', values: ['secrets/'] }],
+        },
+      ]),
+    );
+    for (const path of ['secrets', './secrets/', 'secrets/a.txt', 'secrets//']) {
+      assert.equal(policy.decide(req('fs_read', { path })).code, 'forbidden', path);
+    }
+    for (const path of ['secrets-public.md', '.', 'docs/secrets']) {
+      assert.equal(policy.decide(req('fs_read', { path })).outcome, 'allow', path);
+    }
+  });
+
   it('rejects traversal and wrong types', async () => {
     const policy = await Policy.create(doc([{ id: 'all', effect: 'permit', tools: ['*'] }]));
     for (const path of ['../etc/passwd', 'a/../../b', 'a\\..\\b', '%2e%2e/x', 'a\u0000b']) {
@@ -296,6 +316,8 @@ describe('recordable inputs', () => {
     );
     assert.equal(policy.decide({ agent: '', tool: 'x', inputs: {} }).code, 'invalid_request');
     assert.equal(canonicalPath('/abs//x/'), '/abs/x');
+    assert.equal(canonicalPath(''), '.');
+    assert.equal(canonicalPath('./'), '.');
   });
 });
 

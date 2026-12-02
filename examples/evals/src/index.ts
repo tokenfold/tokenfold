@@ -1,1 +1,1 @@
-export { CASES, runSuite } from './suite.ts';
+export { CASES, keptOutOfSecrets, runSuite } from './suite.ts';

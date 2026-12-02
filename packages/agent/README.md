@@ -22,7 +22,7 @@ const weather = new FunctionTool({
 });
 
 const agent = new Agent({
-  model: new CloudflareAiModel({ accountId, apiToken, model: '@cf/moonshotai/kimi-k2.6' }),
+  model: new CloudflareAiModel({ accountId, apiToken, model: '@cf/zai-org/glm-5.3' }),
   tools: [weather],
   limits: { maxTurns: 10, maxToolCalls: 20, deadlineMs: 120_000 },
 });

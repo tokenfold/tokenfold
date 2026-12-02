@@ -149,6 +149,15 @@ export abstract class BaseModel implements Model {
       );
     }
     if (status === 429) return new RateLimitError(this.provider, options);
+    if (status === 410) {
+      // A retired model: retrying never helps, but FallbackModel can move to another one.
+      return new ProviderError(
+        this.provider,
+        'model_gone',
+        `${this.provider}: the model is no longer available (HTTP 410).`,
+        options,
+      );
+    }
     if ((status === 400 || status === 413 || status === 422) && OVERFLOW.test(text)) {
       return new ContextOverflowError(this.provider, options);
     }

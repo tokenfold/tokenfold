@@ -21,7 +21,7 @@ import { CloudflareAiModel } from '@tokenfold/ai/cloudflare';
 const kimi = new CloudflareAiModel({
   accountId: env.CF_ACCOUNT_ID,
   apiToken: env.CF_API_TOKEN,
-  model: '@cf/moonshotai/kimi-k2.6',
+  model: '@cf/zai-org/glm-5.3',
 });
 
 // Any model through a named gateway, with caching and log metadata

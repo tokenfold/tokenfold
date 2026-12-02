@@ -67,13 +67,16 @@ const POLICY_DOCUMENT = {
     {
       id: 'reads',
       effect: 'permit',
-      tools: ['read_file', 'list_files', 'find_files', 'grep', 'skill', 'tracker__*'],
+      tools: ['read_file', 'list_files', 'skill', 'tracker__*'],
     },
     { id: 'writes-need-approval', effect: 'escalate', tools: ['write_file', 'edit_file'] },
+    // find_files and grep search the whole workspace and take no path, so a path rule cannot keep
+    // them out of secrets/. The task does not need them.
+    { id: 'no-workspace-search', effect: 'forbid', tools: ['find_files', 'grep'] },
     {
       id: 'no-secrets',
       effect: 'forbid',
-      tools: ['*_file'],
+      tools: ['*_file', 'list_files'],
       constraints: [{ id: 'secrets-dir', input: 'path', kind: 'prefix', values: ['secrets/'] }],
     },
   ],
@@ -160,7 +163,7 @@ export async function createAssistant(options: AssistantOptions): Promise<Assist
     ['skills'],
   );
 
-  // Policy: reads run, writes need approval, nothing under secrets/ is touched; every decision is
+  // Policy: reads run, writes need approval, nothing under secrets/ is read or listed; every decision is
   // written to a hash-chained log before the call runs.
   const decisions = new MemoryDecisionSink();
   const enforcer = new Enforcer({

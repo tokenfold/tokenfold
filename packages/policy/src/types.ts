@@ -5,7 +5,8 @@ export type InputType = 'string' | 'path' | 'int';
 
 /**
  * A condition on one input. A rule applies only when all its constraints hold (Cedar's `when`).
- * - `prefix`: the value starts with one of `values`.
+ * - `prefix`: the value starts with one of `values`. A value ending in `/` also matches the path it
+ *   names, so `secrets/` matches `secrets` (canonical paths drop the trailing slash).
  * - `deny_glob`: the value matches none of the globs in `values`.
  * - `one_of`: the value is one of `values`.
  * - `min` / `max`: the numeric value is at least / at most `value`.

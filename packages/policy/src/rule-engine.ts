@@ -89,7 +89,11 @@ export class RuleEngine implements PolicyEngine {
     switch (c.kind) {
       case 'prefix':
         if (typeof value !== 'string') return `input ${c.input} must be a string`;
-        return c.values.some((p) => value.startsWith(p));
+        // Canonical paths drop a trailing slash, so `secrets/` also matches the directory itself.
+        return c.values.some(
+          (p) =>
+            value.startsWith(p) || (p.length > 1 && p.endsWith('/') && value === p.slice(0, -1)),
+        );
       case 'deny_glob':
         if (typeof value !== 'string') return `input ${c.input} must be a string`;
         return !matchesAny(denyGlobs ?? [], value);

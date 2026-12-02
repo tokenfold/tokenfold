@@ -18,7 +18,7 @@ const createModel = (): Model =>
     ? new CloudflareAiModel({
         accountId: CF_ACCOUNT_ID,
         apiToken: CF_API_TOKEN,
-        model: CF_MODEL ?? '@cf/moonshotai/kimi-k2.6',
+        model: CF_MODEL ?? '@cf/zai-org/glm-5.3',
       })
     : scriptedModel();
 

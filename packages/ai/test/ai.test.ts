@@ -465,6 +465,14 @@ describe('ChatCompletionsModel', () => {
       run(respond(400, 'bad request')),
       (e: unknown) => e instanceof ProviderError && !e.retryable,
     );
+    await assert.rejects(
+      run(respond(410, '{"errors":[{"message":"Model has been deprecated"}]}')),
+      (e: unknown) =>
+        e instanceof ProviderError &&
+        e.code === 'model_gone' &&
+        !e.retryable &&
+        !/deprecated/.test(e.message),
+    );
   });
 
   it('treats network failures and early stream ends as retryable', async () => {

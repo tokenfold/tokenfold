@@ -51,7 +51,7 @@ const ACCOUNT_ID = /^[0-9a-f]{32}$/;
  * A model on Cloudflare's AI REST API (`/ai/v1/chat/completions`), the one endpoint for Workers AI
  * models and every model AI Gateway routes to.
  *
- * - Workers AI: `model: '@cf/moonshotai/kimi-k2.6'`.
+ * - Workers AI: `model: '@cf/zai-org/glm-5.3'`.
  * - Through AI Gateway: `model: 'anthropic/claude-sonnet-4-5'`, `openai/gpt-5-mini`,
  *   `google-ai-studio/gemini-2.5-flash`, or a dynamic route, `dynamic/support`.
  *

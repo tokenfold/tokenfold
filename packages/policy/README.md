@@ -54,7 +54,7 @@ in Cedar for example.
 
 | Constraint | Holds when |
 |---|---|
-| `prefix` | the input starts with one of `values` |
+| `prefix` | the input starts with one of `values`; `secrets/` also matches `secrets` itself |
 | `deny_glob` | the input matches none of the globs in `values` (`ignoreCase` optional) |
 | `one_of` | the input is one of `values` |
 | `min` / `max` | the numeric input is at least / at most `value` |
@@ -63,7 +63,7 @@ in Cedar for example.
 
 Only inputs declared in `inputs` (per tool glob, typed `string`, `path` or `int`) are evaluated and
 logged. Everything else in a call is dropped, so secrets in arguments don't reach the audit log.
-Paths are made canonical, and a path that escapes with `..`, an encoded `..`, or a control
+Paths are made canonical (an empty path is the root, `.`), and a path that escapes with `..`, an encoded `..`, or a control
 character is denied as `path_traversal`. A constraint on an undeclared input is an
 `evaluation_error`, which is a denial.
 

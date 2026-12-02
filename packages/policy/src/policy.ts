@@ -186,7 +186,8 @@ export class Policy {
 
 /** A canonical path, or undefined when it escapes with `..` or carries control characters. */
 export function canonicalPath(path: string): string | undefined {
-  if (path === '' || /%2e%2e/i.test(path)) return undefined;
+  // An empty path is the root, as workspaces read it.
+  if (/%2e%2e/i.test(path)) return undefined;
   for (const char of path) {
     const code = char.codePointAt(0)!;
     if (code < 0x20 || code === 0x7f) return undefined;
