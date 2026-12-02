@@ -28,7 +28,7 @@ export interface SessionStore {
   writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void>;
 }
 
-export const MAX_SUMMARY_CHARS = 64 * 1024;
+export const MAX_SUMMARY_CHARS: number = 64 * 1024;
 
 /** Keeps a conversation in memory, copying on the way in and out. */
 export class MemorySessionStore implements SessionStore {

@@ -400,37 +400,38 @@ export class JsonReporter implements Reporter {}
 
 ### `@tokenfold/policy`
 
-Cedar's rules without Cedar. Deny by default, any matching forbid wins, escalate for approval, and
-any error is a deny.
+Built. Cedar's semantics without Cedar: deny by default, any matching `forbid` wins, `escalate`
+needs approval even when a `permit` matches, and every error is a denial. Every decision carries an
+outcome, a reason code, the rule ids behind it and the policy digest.
 
 ```ts
-export interface PolicyDocument { schema: 'tokenfold.policy.v1'; version: string; inputs?: InputDeclarations; rules: Rule[]; revoked?: Revocations }
-export interface Rule { id: string; effect: 'permit' | 'forbid' | 'escalate'; agents?: string[]; tools: string[]; constraints?: Constraint[]; onBehalfOf?: string[] }
-export interface DecisionRequest { agent: string; tool: string; inputs: Readonly<Record<string, string | number>>; onBehalfOf?: string; runId?: string; callId?: string }
-export interface Decision { id: string; outcome: 'allow' | 'deny' | 'escalate'; code: string; reasons: string[]; ruleIds: string[]; digest: Digest }
-
-export interface PolicyEngine { evaluate(doc: PolicyDocument, req: DecisionRequest): EngineVerdict }      // Cedar can be plugged in here
-export class RuleEngine implements PolicyEngine {}
-export class Policy {
-  static create(doc: PolicyDocument, o?: { engine?: PolicyEngine }): Promise<Policy>;   // validates, computes the digest, throws when invalid
-  readonly digest: Digest;
-  decide(req: DecisionRequest): Decision;                              // never throws
-  recordable(req: DecisionRequest): DecisionRequest;                   // keeps only declared inputs; checks paths
-}
-export interface PolicyApprover { approve(req: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome> }
-export class DenyAllApprover implements PolicyApprover {}
-
-export interface DecisionSink { append(record: DecisionRecord, signal?: AbortSignal): Promise<void> }    // must be durable before it resolves
-export class MemoryDecisionSink implements DecisionSink { constructor(max: number); readonly records: readonly DecisionRecord[] }
-export class DecisionLog { constructor(sink: DecisionSink); append(body: DecisionBody): Promise<DecisionRecord>; static verify(records: AsyncIterable<DecisionRecord> | Iterable<DecisionRecord>): Promise<ChainCheck> }  // hash chain
-
-export class Enforcer {
-  constructor(o: { policy: Policy; log: DecisionLog; approver?: PolicyApprover; approvalTimeoutMs?: number; mode?: 'enforce' | 'shadow'; shadow?: Policy; clock?: Clock });
-  enforce(req: DecisionRequest, o?: { args?: Json; signal?: AbortSignal }): Promise<Enforcement>;
-}
-export class PolicyReplayer { constructor(candidate: Policy); replay(records: Iterable<DecisionRecord>): ReplayReport }
-export class EnforcerToolPolicy { constructor(enforcer: Enforcer, map: RequestMapper); decide(call, principal, signal): Promise<ToolPolicyDecision> }  // structurally a harness ToolPolicy
+export class Policy { static create(doc, { engine? }): Promise<Policy>; readonly document; readonly digest; decide(req): Decision /* never throws */; recordable(req): { request, problem? } }
+export class RuleEngine implements PolicyEngine;     // rules: { id, effect, tools, agents?, onBehalfOf?, constraints? }; constraints: prefix | deny_glob | one_of | min | max
+export class Enforcer { constructor({ policy, log, approver?, approvalTimeoutMs?, mode?, shadow?, revoked?, clock?, maxGrants? }); enforce(req, { args?, signal? }): Promise<{ allowed, code, decision, approval?, record }> }
+export class DecisionLog { constructor(sink, { last? }); append(body): Promise<DecisionRecord>; static verify(records): Promise<{ ok, count, brokenAt? }> }
+export class MemoryDecisionSink implements DecisionSink; export class DenyAllApprover implements PolicyApprover;
+export class PolicyReplayer { replay(records): { total, changed } }
+export class EnforcerToolPolicy { constructor(enforcer, { agent, map? }); decide(call, principal, signal) }   // structurally @tokenfold/harness ToolPolicy
 ```
+
+How it behaves:
+- **Logged inputs:** only declared inputs (`string`, `path`, `int` per tool glob) are evaluated and
+  logged. Paths are made canonical, and `..` (including an encoded `%2e%2e`) is denied.
+- **Approvals:** an escalation goes to the approver with a timeout. A timeout and an approver
+  failure are logged separately. Revocations are rechecked after the wait. A `ttlMs` grant approves
+  the same agent, tool and principal for a while.
+- **Shadow mode:** allows every call but records what would have happened, and can evaluate a
+  candidate policy beside the real one.
+- **Decision log:** a hash chain. Each record's hash covers its body, its sequence number and the
+  previous hash. A full or failing sink rejects the call instead of dropping history, so nothing
+  runs without a record.
+
+Changes from the earlier sketch, made while building:
+- `Enforcement` gains `code`, and `DecisionRecord` gains `mode` and `finalCode`.
+- `revoked` is a function returning glob lists.
+- `DecisionLog` can continue an existing chain.
+- `EnforcerToolPolicy` takes `{ agent, map? }`, and returns an approver's edited input to the
+  harness as `rewrite`.
 
 ### `@tokenfold/telemetry`
 

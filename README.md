@@ -13,7 +13,7 @@ dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and 
 | `@tokenfold/runtime` | planned | Workspace, shell, script engine and durable-step interfaces |
 | `@tokenfold/skills` | planned | SKILL.md loading, discovery, signed bundles |
 | `@tokenfold/evals` | planned | Eval suites, checks, LLM judges, A/B comparison |
-| `@tokenfold/policy` | planned | Rule-based tool authorization, approvals, a hash-chained decision log |
+| [`@tokenfold/policy`](packages/policy) | ready | Rule-based tool authorization, approvals, a hash-chained decision log |
 | `@tokenfold/telemetry` | planned | Spans, metrics, OTLP export, GenAI conventions |
 | `@tokenfold/mcp` | planned | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
 | `@tokenfold/quickjs` | planned | A QuickJS script engine for code mode |

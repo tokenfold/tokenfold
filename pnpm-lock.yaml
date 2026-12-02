@@ -74,7 +74,25 @@ importers:
         specifier: workspace:*
         version: link:../schema
 
+  packages/policy:
+    dependencies:
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+
   packages/schema:
+    dependencies:
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+
+  packages/skills:
+    dependencies:
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+
+  packages/telemetry:
     dependencies:
       '@tokenfold/util':
         specifier: workspace:*

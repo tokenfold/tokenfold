@@ -1,0 +1,29 @@
+{
+  "name": "@tokenfold/policy",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Rule-based tool authorization (allow, deny, escalate) with approvals, a hash-chained decision log, shadow mode and replay.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/util": "workspace:*"
+  }
+}

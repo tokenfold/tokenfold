@@ -73,6 +73,17 @@ for (const name of await readdir(packagesDir)) {
   }
 }
 
+// Every package must be built by the root project, or `tsc -b` silently skips it.
+const rootConfig = JSON.parse(await readFile(join(root, 'tsconfig.json'), 'utf8')) as {
+  references?: { path: string }[];
+};
+const referenced = new Set((rootConfig.references ?? []).map((r) => r.path));
+for (const name of await readdir(packagesDir)) {
+  if (!referenced.has(`packages/${name}`)) {
+    problems.push(`tsconfig.json: packages/${name} is not in the root project's references`);
+  }
+}
+
 if (problems.length > 0) {
   console.error(`Portability check failed:\n${problems.join('\n')}`);
   process.exitCode = 1;
