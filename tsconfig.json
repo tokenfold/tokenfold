@@ -18,6 +18,12 @@
     },
     {
       "path": "packages/policy"
+    },
+    {
+      "path": "packages/telemetry"
+    },
+    {
+      "path": "packages/skills"
     }
   ]
 }

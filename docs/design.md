@@ -339,35 +339,32 @@ export function workspaceConformance(factory: () => Workspace): void;           
 
 ### `@tokenfold/skills`
 
+Built. Depends only on `util`, and signs with WebCrypto Ed25519 (checked on Node, Bun and Deno).
+About 1,700 source lines against a 1,000-line budget: the YAML-subset frontmatter parser takes
+about 370 of them. It is kept, because it refuses anchors, aliases, tags and merge keys, which a
+smaller parser would accept silently.
+
 ```ts
-export class FrontmatterParser { parse(text: string): { fields: Frontmatter; body: string; diagnostics: Diagnostic[] }; compose(fields: Frontmatter, body: string): string }  // refuses anchors, aliases and tags
-export interface SkillSource { list(prefix: string, signal?: AbortSignal): AsyncIterable<string>; read(path: string, signal?: AbortSignal): Promise<Uint8Array> }
-export class MemorySkillSource implements SkillSource { constructor(files: Readonly<Record<string, string | Uint8Array>>) }
-
-export class Skill {                                                     // immutable value object
-  readonly name: string; readonly description: string; readonly activation: 'model' | 'manual' | 'always';
-  readonly fields: Frontmatter; readonly dir: string; readonly files: ReadonlyMap<string, Digest>; readonly digest: Digest;
-  body(args?: string): string;
-}
-export class SkillLoader { constructor(o: { source: SkillSource; parser?: FrontmatterParser; limits?: Partial<SkillLimits> }); load(dir: string, signal?: AbortSignal): Promise<{ skill?: Skill; diagnostics: Diagnostic[] }> }
-export class SkillRegistry {
-  static discover(loader: SkillLoader, roots: readonly string[], signal?: AbortSignal): Promise<{ registry: SkillRegistry; diagnostics: Diagnostic[] }>;  // the first root wins a name collision
-  get(name: string): Skill | undefined; list(): readonly Skill[];
-  index(): string;                                                     // <available_skills> block for the system prompt
-}
-export class SkillLinter { lint(skill: Skill): Diagnostic[] }
-
-export class BundleBuilder { build(skills: readonly Skill[]): Promise<{ manifest: BundleManifest; digest: Digest }> }
-export class BundleSigner { static importKey(jwk: JsonWebKey, use: 'sign' | 'verify'): Promise<CryptoKey>; constructor(key: CryptoKey, keyId: string); sign(digest: Digest): Promise<BundleSignature> }  // Ed25519 through WebCrypto
-export class SkillBundle {
-  static open(source: SkillSource, manifestPath: string, trust: { digest?: Digest; keys?: ReadonlyMap<string, CryptoKey> }): Promise<SkillBundle>;  // at least one of digest or keys is required
-  readonly digest: Digest; readonly signature?: BundleSignature;
-  list(allowed?: readonly string[]): readonly Skill[];
-  activate(name: string, args?: string): Promise<string>;              // re-checks the digest and throws on a mismatch
-  readFile(name: string, path: string): Promise<Uint8Array>;
-}
-export class SkillTool implements Tool { constructor(provider: SkillRegistry | SkillBundle) }   // the activation tool given to the model
+export class FrontmatterParser { parse(text): { fields, body, diagnostics, hasFrontmatter }; compose(fields, body) }  // YAML subset; refuses anchors, aliases, tags, merge keys, flow maps, deep nesting, multi-docs
+export interface SkillSource { list(prefix, signal?): AsyncIterable<string>; read(path, signal?): Promise<Uint8Array> }
+export class MemorySkillSource implements SkillSource;
+export class Skill { name; description; activation: 'model'|'manual'|'always'; fields; dir; files: Map<path, Digest>; digest; body(args?) }
+export class SkillLoader { constructor({ source, parser?, limits? }); load(dir, signal?): Promise<{ skill?, diagnostics }> }  // bounded; diagnostics, not throws
+export class SkillRegistry implements SkillProvider { static discover(loader, roots, { maxSkills?, maxPaths?, signal? }); get; list; always(); activate(name, args?); index({ toolName? }) }  // first root wins collisions
+export class SkillLinter { lint(skill): Diagnostic[] }
+export class BundleBuilder { build(skills): { manifest, digest } }    // 'tokenfold.skills.bundle.v1'; digest = sha256(canonical JSON)
+export class BundleSigner { static importKey(jwk, use); static generateKeyPair(); sign(digest): BundleSignature }  // 'tokenfold.skills.signature.v1'; signs a domain prefix plus the digest
+export function verifyBundleSignature(signature, digest, keys): Promise<boolean>;
+export class SkillBundle implements SkillProvider { static open(source, manifestPath, { digest?, keys? }, options?); list(allowed?); activate(name, args?); readFile(name, path) }  // every read re-checks digests
+export class SkillTool;   // structurally an agent Tool; loads 'model' skills, refuses 'manual'
 ```
+
+Changes from the earlier sketch:
+- The registry and the bundle both implement `SkillProvider`, which `SkillTool` takes.
+- A bundle's signature is read from `<manifest>.sig`.
+- `disable-model-invocation: true` maps to `manual`.
+
+Not built: single-file `*.md` skills at a root, promotion gated on eval results, `.gitignore` handling.
 
 ### `@tokenfold/evals`
 
@@ -435,43 +432,27 @@ Changes from the earlier sketch, made while building:
 
 ### `@tokenfold/telemetry`
 
+Built. Changes from the earlier sketch:
+- Environment config is the functions `otlpSinkFromEnv` and `otlpResource`, since a static-only class
+  breaks the AGENTS.md rules.
+- `Batch` reports `droppedSpans` and `droppedMetrics`, and `SpanStatus` includes `unset`.
+- `recordError` records the error's type, never its message.
+- `TracedModel` is generic over the model it wraps.
+- `AgentTracer` exposes the run span for parenting model calls.
+
 ```ts
-// "."
-export interface Sink { export(batch: Batch, signal?: AbortSignal): Promise<void> }
-export interface Sampler { shouldSample(traceId: string, parentSampled: boolean | undefined, name: string): boolean }
-export class AlwaysSampler implements Sampler {}
-export class RatioSampler implements Sampler { constructor(ratio: number) }        // follows the parent's decision; deterministic on traceId
-export class Redactor { constructor(o?: { denyKeys?: readonly string[]; maxChars?: number; content?: boolean }); redact(key: string, v: AttributeValue): AttributeValue | undefined }
-export class Tracer {
-  constructor(o?: { sinks?: readonly Sink[]; sampler?: Sampler; redactor?: Redactor; limits?: TelemetryLimits; clock?: Clock });  // defaults: 10k queued spans, 128 attributes, 4,096 characters
-  startActiveSpan<T>(o: SpanOptions, fn: (span: Span) => T | Promise<T>): Promise<T>;
-  startSpan(o: SpanOptions & { parent?: Span | SpanContext }): Span;
-  inject(span: Span): { traceparent: string; tracestate?: string };
-  extract(carrier: Headers | Readonly<Record<string, string>>): SpanContext | undefined;
-  readonly meter: Meter;
-  flush(signal?: AbortSignal): Promise<void>;                     // the host awaits or schedules it
-  [Symbol.asyncDispose](): Promise<void>;
-}
-export class Span { readonly context: SpanContext; setAttributes(a: Attributes): this; addEvent(name: string, a?: Attributes): this; addLink(l: SpanLink): this; setStatus(s: SpanStatus): this; end(): void }
-export class Meter { counter(name: string, o?: InstrumentOptions): Counter; upDownCounter(name: string, o?: InstrumentOptions): Counter; histogram(name: string, o?: HistogramOptions): Histogram }
-export class MemorySink implements Sink { constructor(maxBatches?: number); readonly batches: readonly Batch[] }
-export class ConsoleSink implements Sink {}
-export class TeeSink implements Sink { constructor(sinks: readonly Sink[]) }
-export class NoopTracer extends Tracer {}
-
-// "./otlp": OTLP/HTTP JSON without the OpenTelemetry SDK
-export class OtlpEncoder { constructor(resource: Attributes, scope?: string); traces(spans: readonly SpanRecord[]): JsonObject; metrics(m: readonly MetricRecord[]): JsonObject }
-export class OtlpSink implements Sink { constructor(o: { endpoint: string; headers?: HeadersInit; resource: Attributes; fetch?: typeof fetch; timeoutMs?: number }) }
-export class OtlpConfig { static fromEnv(env: Readonly<Record<string, string | undefined>>, service: string): OtlpSink | undefined }  // the app passes env in
-
-// "./genai": OpenTelemetry GenAI semantic conventions
-export const GenAI: { readonly OPERATION: 'gen_ai.operation.name'; /* … */ };
-export class TracedModel implements ModelLike { constructor(inner: ModelLike, tracer: Tracer) }       // a chat span per call, with usage
-export class AgentTracer implements AgentObserverLike { constructor(tracer: Tracer, o?: { content?: boolean }) }  // agent and tool spans from agent events
-
-// "./testing"
-export function sinkConformance(factory: () => Sink): void;
-export class TraceRenderer { render(batch: Batch): string }
+export class Tracer { constructor(o?: { sinks?, sampler?, redactor?, limits?, clock?, onError?, enabled? });
+  startSpan(o: SpanOptions): Span; startActiveSpan<T>(o, fn): Promise<T>; inject(span|ctx); extract(headers|record): SpanContext|undefined;
+  readonly meter: Meter; take(): Batch; flush(signal?): Promise<void> /* never rejects */; close(); [Symbol.asyncDispose]() }
+export class NoopTracer extends Tracer; export class Span { setAttributes; addEvent; addLink; setStatus; recordError(e) /* type only */; end() }
+export class Meter { counter; upDownCounter; histogram }   // delta aggregates per attribute set, bounded series
+export interface Sink { export(batch: Batch, signal?): Promise<void> }  // Batch { spans, metrics, droppedSpans, droppedMetrics }
+export class AlwaysSampler, NeverSampler, RatioSampler implements Sampler;  // parent-based, deterministic on trace id
+export class Redactor;  // secret keys -> [redacted], content dropped unless allowed, clipping
+export class MemorySink, ConsoleSink, TeeSink implements Sink; formatTraceparent/parseTraceparent
+// '/otlp':    OtlpEncoder, OtlpSink (split, timeout, one retry, OtlpExportError), otlpSinkFromEnv(env, service), otlpResource(env, service)
+// '/genai':   GenAI constants, TracedModel<M> (chat spans and token/duration metrics), AgentTracer (invoke_agent / turn / execute_tool spans), usageAttributes
+// '/testing': sinkConformance, sampleBatch, TraceRenderer
 ```
 
 ### `@tokenfold/mcp`

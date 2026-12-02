@@ -1,0 +1,29 @@
+{
+  "name": "@tokenfold/skills",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "SKILL.md parsing, discovery and loading, signed skill bundles with sha256 manifests and Ed25519 signatures through WebCrypto.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/util": "workspace:*"
+  }
+}

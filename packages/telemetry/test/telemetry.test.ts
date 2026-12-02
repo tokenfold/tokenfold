@@ -1,0 +1,686 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { type Clock, ManualClock } from '@tokenfold/util';
+import {
+  AgentTracer,
+  GenAI,
+  type ModelEventLike,
+  TracedModel,
+  usageAttributes,
+} from '../src/genai.ts';
+import {
+  ConsoleSink,
+  formatTraceparent,
+  MemorySink,
+  NeverSampler,
+  NoopTracer,
+  newSpanId,
+  newTraceId,
+  parseTraceparent,
+  RatioSampler,
+  REDACTED,
+  Redactor,
+  type Sink,
+  type SpanRecord,
+  TeeSink,
+  Tracer,
+} from '../src/index.ts';
+import {
+  OtlpEncoder,
+  OtlpExportError,
+  OtlpSink,
+  otlpResource,
+  otlpSinkFromEnv,
+} from '../src/otlp.ts';
+import { sampleBatch, sinkConformance, TraceRenderer } from '../src/testing.ts';
+
+const T0 = 1_700_000_000_000;
+
+function setup(options: ConstructorParameters<typeof Tracer>[0] = {}) {
+  const clock = new ManualClock(T0);
+  const sink = new MemorySink();
+  const tracer = new Tracer({ sinks: [sink], clock, ...options });
+  return { clock, sink, tracer };
+}
+
+/** A clock whose sleeps resolve at once. */
+class InstantClock implements Clock {
+  readonly sleeps: number[] = [];
+  now(): number {
+    return T0;
+  }
+  async sleep(ms: number): Promise<void> {
+    this.sleeps.push(ms);
+  }
+}
+
+describe('ids and traceparent', () => {
+  it('makes valid random ids', () => {
+    assert.match(newTraceId(), /^[0-9a-f]{32}$/);
+    assert.match(newSpanId(), /^[0-9a-f]{16}$/);
+    assert.notEqual(newTraceId(), newTraceId());
+  });
+
+  it('round-trips a traceparent and keeps tracestate', () => {
+    const header = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+    const context = parseTraceparent(header, 'vendor=abc');
+    assert.deepEqual(context, {
+      traceId: '0af7651916cd43dd8448eb211c80319c',
+      spanId: 'b7ad6b7169203331',
+      sampled: true,
+      remote: true,
+      traceState: 'vendor=abc',
+    });
+    assert.equal(formatTraceparent(context!), header);
+  });
+
+  it('refuses malformed headers', () => {
+    for (const bad of [
+      undefined,
+      '',
+      'garbage',
+      'ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+      '00-00000000000000000000000000000000-b7ad6b7169203331-01',
+      '00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01',
+      '00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01',
+      '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra',
+    ]) {
+      assert.equal(parseTraceparent(bad), undefined, String(bad));
+    }
+    assert.equal(
+      parseTraceparent('01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00-future')?.sampled,
+      false,
+    );
+  });
+});
+
+describe('Tracer and Span', () => {
+  it('records spans with parents, events, links and status, and flushes them', async () => {
+    const { tracer, sink, clock } = setup();
+    const root = tracer.startSpan({
+      name: 'request',
+      kind: 'server',
+      attributes: { route: '/x', skipped: undefined },
+    });
+    clock.advance(5);
+    const child = tracer.startSpan({ name: 'db', kind: 'client', parent: root });
+    child.addEvent('retry', { attempt: 2 });
+    child.addLink({ traceId: newTraceId(), spanId: newSpanId(), attributes: { why: 'batch' } });
+    clock.advance(10);
+    child.setStatus({ code: 'ok' }).end();
+    child.end();
+    root.recordError(new TypeError('secret detail'));
+    root.end();
+    await tracer.flush();
+    const [db, request] = sink.spans as SpanRecord[];
+    assert.equal(sink.spans.length, 2, 'ending twice records once');
+    assert.equal(db!.traceId, request!.traceId);
+    assert.equal(db!.parentSpanId, request!.spanId);
+    assert.equal(db!.endMs - db!.startMs, 10);
+    assert.deepEqual(db!.events[0], { name: 'retry', timeMs: T0 + 5, attributes: { attempt: 2 } });
+    assert.equal(db!.links.length, 1);
+    assert.deepEqual(request!.attributes, { route: '/x', 'error.type': 'TypeError' });
+    assert.deepEqual(request!.status, { code: 'error' });
+    assert.doesNotMatch(JSON.stringify(request), /secret detail/);
+  });
+
+  it('runs a function inside a span, ending it either way', async () => {
+    const { tracer, sink } = setup();
+    assert.equal(
+      await tracer.startActiveSpan({ name: 'ok' }, async (span) => span.context.traceId.length),
+      32,
+    );
+    await assert.rejects(
+      tracer.startActiveSpan({ name: 'fails' }, () => {
+        throw new RangeError('x');
+      }),
+      RangeError,
+    );
+    await tracer.flush();
+    assert.deepEqual(
+      sink.spans.map((s) => [s.name, s.status.code]),
+      [
+        ['ok', 'unset'],
+        ['fails', 'error'],
+      ],
+    );
+  });
+
+  it('continues a remote trace and injects headers', () => {
+    const { tracer } = setup();
+    const remote = tracer.extract(
+      new Headers({ traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01' }),
+    );
+    const span = tracer.startSpan({ name: 'handler', parent: remote! });
+    assert.equal(span.context.traceId, '0af7651916cd43dd8448eb211c80319c');
+    assert.equal(span.parentSpanId, 'b7ad6b7169203331');
+    assert.match(
+      tracer.inject(span).traceparent,
+      /^00-0af7651916cd43dd8448eb211c80319c-[0-9a-f]{16}-01$/,
+    );
+    assert.equal(tracer.extract({ TraceParent: 'nonsense' }), undefined);
+  });
+
+  it('bounds attributes, events, links and the queue, counting what it drops', async () => {
+    const { tracer, sink } = setup({
+      limits: {
+        maxAttributesPerSpan: 2,
+        maxEventsPerSpan: 1,
+        maxLinksPerSpan: 1,
+        maxQueuedSpans: 3,
+        flushAt: 1000,
+      },
+    });
+    const span = tracer.startSpan({ name: 's', attributes: { a: 1, b: 2, c: 3 } });
+    span.addEvent('e1').addEvent('e2');
+    span
+      .addLink({ traceId: newTraceId(), spanId: newSpanId() })
+      .addLink({ traceId: newTraceId(), spanId: newSpanId() });
+    span.end();
+    for (let i = 0; i < 4; i++) tracer.startSpan({ name: `extra${i}` }).end();
+    await tracer.flush();
+    const batch = sink.batches[0]!;
+    assert.equal(batch.spans.length, 3);
+    assert.equal(batch.droppedSpans, 2);
+    const first = sink.spans.find((s) => s.name === 's');
+    assert.equal(first, undefined, 'the oldest span was dropped');
+    const kept = new Tracer({
+      sinks: [sink],
+      limits: { maxAttributesPerSpan: 2, maxEventsPerSpan: 1, maxLinksPerSpan: 1 },
+    });
+    const bounded = kept.startSpan({ name: 'b', attributes: { a: 1, b: 2, c: 3 } });
+    bounded.addEvent('e1').addEvent('e2').end();
+    sink.clear();
+    await kept.flush();
+    assert.deepEqual(sink.spans[0]!.dropped, { attributes: 1, events: 1, links: 0 });
+  });
+
+  it('flushes in the background once flushAt spans wait, and guards failing sinks', async () => {
+    const errors: unknown[] = [];
+    const failing: Sink = { export: async () => Promise.reject(new Error('backend down')) };
+    const memory = new MemorySink();
+    const tracer = new Tracer({
+      sinks: [failing, memory],
+      limits: { flushAt: 2 },
+      onError: (e) => errors.push(e),
+    });
+    tracer.startSpan({ name: 'a' }).end();
+    tracer.startSpan({ name: 'b' }).end();
+    await tracer.flush();
+    assert.equal(memory.spans.length, 2);
+    assert.match(String(errors[0]), /backend down/);
+  });
+
+  it('records nothing for unsampled spans but keeps their context', async () => {
+    const { tracer, sink } = setup({ sampler: new NeverSampler() });
+    const span = tracer.startSpan({ name: 'x', attributes: { a: 1 } });
+    assert.equal(span.isRecording, false);
+    assert.match(tracer.inject(span).traceparent, /-00$/);
+    span.end();
+    await tracer.flush();
+    assert.equal(sink.batches.length, 0);
+    const noop = new NoopTracer();
+    noop.meter.counter('c').add(1);
+    assert.deepEqual(noop.take(), { spans: [], metrics: [], droppedSpans: 0, droppedMetrics: 0 });
+  });
+
+  it('stops recording after close', async () => {
+    const { tracer, sink } = setup();
+    tracer.startSpan({ name: 'before' }).end();
+    await tracer[Symbol.asyncDispose]();
+    tracer.startSpan({ name: 'after' }).end();
+    await tracer.flush();
+    assert.deepEqual(
+      sink.spans.map((s) => s.name),
+      ['before'],
+    );
+  });
+});
+
+describe('RatioSampler', () => {
+  it('follows the parent and decides roots deterministically by trace id', () => {
+    const sampler = new RatioSampler(0.5);
+    assert.equal(sampler.shouldSample(newTraceId(), true), true);
+    assert.equal(sampler.shouldSample(newTraceId(), false), false);
+    const id = newTraceId();
+    assert.equal(
+      sampler.shouldSample(id, undefined),
+      new RatioSampler(0.5).shouldSample(id, undefined),
+    );
+    let kept = 0;
+    for (let i = 0; i < 4000; i++) if (sampler.shouldSample(newTraceId(), undefined)) kept++;
+    assert.ok(kept > 1700 && kept < 2300, `kept ${kept} of 4000`);
+    assert.equal(new RatioSampler(0).shouldSample(id, undefined), false);
+    assert.equal(new RatioSampler(1).shouldSample(id, undefined), true);
+    assert.throws(() => new RatioSampler(1.5), RangeError);
+  });
+});
+
+describe('Redactor', () => {
+  const redactor = new Redactor({ maxChars: 20, denyKeys: ['user.ssn'] });
+
+  it('redacts secret-looking keys but not token counts', () => {
+    for (const key of [
+      'authorization',
+      'http.request.header.cookie',
+      'auth_token',
+      'client.secret',
+      'x-api-key',
+      'db.password',
+      'USER.SSN',
+    ]) {
+      assert.equal(redactor.redact(key, 'value'), REDACTED, key);
+    }
+    for (const key of [
+      'gen_ai.usage.input_tokens',
+      'gen_ai.request.max_tokens',
+      'tokens',
+      'route',
+    ]) {
+      assert.equal(redactor.redact(key, 5), 5, key);
+    }
+  });
+
+  it('drops content unless allowed, clips strings, and refuses invalid values', () => {
+    assert.equal(redactor.redact('gen_ai.input.messages', '[...]'), undefined);
+    assert.equal(new Redactor({ content: true }).redact('gen_ai.input.messages', '[...]'), '[...]');
+    assert.equal((redactor.redact('note', 'x'.repeat(100)) as string).length, 20);
+    assert.equal(redactor.redact('n', Number.NaN), undefined);
+    assert.equal(redactor.redact('mixed', ['a', 1] as never), undefined);
+    assert.deepEqual(redactor.redact('list', ['a'.repeat(30)]), [`${'a'.repeat(19)}…`]);
+  });
+});
+
+describe('Meter', () => {
+  it('aggregates counters, up-down counters and histograms per attribute set', () => {
+    const { tracer, clock } = setup();
+    const requests = tracer.meter.counter('http.requests', { unit: '{request}' });
+    const queue = tracer.meter.upDownCounter('queue.size');
+    const latency = tracer.meter.histogram('latency', { unit: 'ms', boundaries: [10, 100] });
+    requests.add(1, { route: '/a' });
+    requests.add(2, { route: '/a' });
+    requests.add(1, { route: '/b' });
+    requests.add(-1, { route: '/a' });
+    queue.add(5);
+    queue.add(-3);
+    for (const value of [5, 10, 50, 500]) latency.record(value);
+    clock.advance(1000);
+    const batch = tracer.take();
+    const a = batch.metrics.find((m) => m.name === 'http.requests' && m.attributes.route === '/a')!;
+    assert.deepEqual([a.count, a.sum, a.unit, a.endMs - a.startMs], [2, 3, '{request}', 1000]);
+    assert.equal(batch.metrics.find((m) => m.name === 'queue.size')!.sum, 2);
+    const h = batch.metrics.find((m) => m.name === 'latency')!;
+    assert.deepEqual(h.buckets, { bounds: [10, 100], counts: [2, 1, 1] });
+    assert.deepEqual([h.min, h.max, h.sum], [5, 500, 565]);
+    assert.equal(batch.droppedMetrics, 1, 'the negative counter value');
+    assert.equal(tracer.take().metrics.length, 0, 'take resets');
+  });
+
+  it('bounds series and validates instruments', () => {
+    const { tracer } = setup({ limits: { maxMetricSeries: 2 } });
+    const c = tracer.meter.counter('c');
+    for (const id of ['1', '2', '3']) c.add(1, { id });
+    assert.equal(tracer.take().droppedMetrics, 1);
+    assert.throws(() => tracer.meter.histogram('c'), /already a counter/);
+    assert.throws(() => tracer.meter.counter('bad name!'), /Invalid metric name/);
+    assert.throws(() => tracer.meter.histogram('h', { boundaries: [5, 1] }), /ascending/);
+  });
+});
+
+describe('OTLP', () => {
+  it('encodes traces as OTLP/HTTP JSON', () => {
+    const encoder = new OtlpEncoder({ 'service.name': 'api' }, { name: 'test', version: '1' });
+    const body = encoder.traces(sampleBatch().spans) as never as {
+      resourceSpans: {
+        resource: { attributes: unknown[] };
+        scopeSpans: { scope: unknown; spans: Record<string, unknown>[] }[];
+      }[];
+    };
+    const [resource] = body.resourceSpans;
+    assert.deepEqual(resource!.resource.attributes, [
+      { key: 'service.name', value: { stringValue: 'api' } },
+    ]);
+    assert.deepEqual(resource!.scopeSpans[0]!.scope, { name: 'test', version: '1' });
+    const [parent, child] = resource!.scopeSpans[0]!.spans;
+    assert.equal(parent!.traceId, '0af7651916cd43dd8448eb211c80319c');
+    assert.equal(parent!.kind, 1);
+    assert.equal(child!.kind, 3);
+    assert.equal(parent!.startTimeUnixNano, '1700000000000000000');
+    assert.deepEqual(parent!.attributes, [
+      { key: 'service.part', value: { stringValue: 'api' } },
+      { key: 'retries', value: { intValue: '2' } },
+      { key: 'cached', value: { boolValue: true } },
+      {
+        key: 'tags',
+        value: { arrayValue: { values: [{ stringValue: 'a' }, { stringValue: 'b' }] } },
+      },
+    ]);
+    assert.deepEqual(parent!.status, { code: 1 });
+    assert.deepEqual(child!.status, { code: 2, message: 'failed' });
+    assert.equal(child!.parentSpanId, 'b7ad6b7169203331');
+  });
+
+  it('encodes metrics with delta temporality and histogram buckets', () => {
+    const { tracer } = setup();
+    tracer.meter.counter('c').add(2.5);
+    tracer.meter.histogram('h', { boundaries: [1] }).record(3);
+    const body = new OtlpEncoder({ 'service.name': 'api' }).metrics(
+      tracer.take().metrics,
+    ) as never as {
+      resourceMetrics: { scopeMetrics: { metrics: Record<string, Record<string, unknown>>[] }[] }[];
+    };
+    const [counter, histogram] = body.resourceMetrics[0]!.scopeMetrics[0]!.metrics;
+    assert.equal(counter!.sum!.aggregationTemporality, 1);
+    assert.equal(counter!.sum!.isMonotonic, true);
+    assert.deepEqual((counter!.sum!.dataPoints as Record<string, unknown>[])[0]!.asDouble, 2.5);
+    const point = (histogram!.histogram!.dataPoints as Record<string, unknown>[])[0]!;
+    assert.deepEqual(
+      [point.count, point.bucketCounts, point.explicitBounds, point.sum],
+      ['1', ['0', '1'], [1], 3],
+    );
+  });
+
+  it('posts to the collector, splitting spans and retrying once', async () => {
+    const posts: { url: string; body: Record<string, unknown>; headers: Headers }[] = [];
+    let fail = 1;
+    const sink = new OtlpSink({
+      endpoint: 'https://collector.example',
+      headers: { 'x-honeycomb-team': 'key' },
+      resource: { 'service.name': 'api' },
+      maxSpansPerRequest: 1,
+      clock: new InstantClock(),
+      fetch: (async (url: string, init: RequestInit) => {
+        posts.push({
+          url,
+          body: JSON.parse(String(init.body)),
+          headers: new Headers(init.headers),
+        });
+        return new Response(null, { status: fail-- > 0 ? 503 : 200 });
+      }) as typeof fetch,
+    });
+    await sink.export(sampleBatch());
+    assert.deepEqual(
+      posts.map((p) => p.url),
+      [
+        'https://collector.example/v1/traces',
+        'https://collector.example/v1/traces',
+        'https://collector.example/v1/traces',
+        'https://collector.example/v1/metrics',
+      ],
+    );
+    assert.equal(posts[0]!.headers.get('x-honeycomb-team'), 'key');
+    assert.equal(posts[0]!.headers.get('content-type'), 'application/json');
+  });
+
+  it('throws OtlpExportError without the body, and the tracer guards it', async () => {
+    const sink = new OtlpSink({
+      tracesEndpoint: 'https://collector.example/t',
+      resource: { 'service.name': 'api' },
+      retry: false,
+      fetch: (async () => new Response('secret echo', { status: 400 })) as unknown as typeof fetch,
+    });
+    await assert.rejects(sink.export(sampleBatch()), (e: unknown) => {
+      assert.ok(e instanceof OtlpExportError);
+      assert.equal(e.status, 400);
+      assert.doesNotMatch(e.message, /secret echo/);
+      return true;
+    });
+    const network = new OtlpSink({
+      tracesEndpoint: 'https://collector.example/t',
+      resource: { 'service.name': 'api' },
+      clock: new InstantClock(),
+      fetch: (async () => {
+        throw new TypeError('offline');
+      }) as typeof fetch,
+    });
+    await assert.rejects(
+      network.export(sampleBatch()),
+      (e: unknown) => e instanceof OtlpExportError && e.status === undefined,
+    );
+    const errors: unknown[] = [];
+    const tracer = new Tracer({ sinks: [network], onError: (e) => errors.push(e) });
+    tracer.startSpan({ name: 'x' }).end();
+    await tracer.flush();
+    assert.equal(errors.length, 1);
+  });
+
+  it('validates its options', () => {
+    assert.throws(
+      () =>
+        new OtlpSink({ endpoint: 'http://collector.example', resource: { 'service.name': 'a' } }),
+      /HTTPS/,
+    );
+    assert.doesNotThrow(
+      () => new OtlpSink({ endpoint: 'http://localhost:4318', resource: { 'service.name': 'a' } }),
+    );
+    assert.throws(() => new OtlpSink({ resource: { 'service.name': 'a' } }), /needs an endpoint/);
+    assert.throws(
+      () => new OtlpSink({ endpoint: 'https://c.example', resource: {} }),
+      /service.name/,
+    );
+    assert.throws(
+      () =>
+        new OtlpSink({
+          endpoint: 'https://c.example',
+          resource: { 'service.name': 'a' },
+          headers: { x: 'a\nb' },
+        }),
+      /Invalid header/,
+    );
+  });
+
+  it('reads configuration from a passed environment object', () => {
+    const env = {
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example/',
+      OTEL_EXPORTER_OTLP_HEADERS: 'api-key=abc%20def,bad',
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'https://metrics.example/m',
+      OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment=prod,service.name=ignored',
+      OTEL_SERVICE_NAME: 'checkout',
+    };
+    const sink = otlpSinkFromEnv(env, 'fallback')!;
+    assert.equal(sink.tracesUrl, 'https://otel.example/v1/traces');
+    assert.equal(sink.metricsUrl, 'https://metrics.example/m');
+    assert.deepEqual(otlpResource(env, 'fallback'), {
+      'service.name': 'checkout',
+      'deployment.environment': 'prod',
+    });
+    assert.equal(otlpSinkFromEnv({}, 'svc'), undefined);
+    assert.equal(
+      otlpSinkFromEnv({ ...env, OTEL_TRACES_EXPORTER: 'none' }, 'svc')!.tracesUrl,
+      undefined,
+    );
+    assert.equal(
+      otlpSinkFromEnv(
+        {
+          OTEL_EXPORTER_OTLP_ENDPOINT: 'https://x.example',
+          OTEL_TRACES_EXPORTER: 'none',
+          OTEL_METRICS_EXPORTER: 'none',
+        },
+        's',
+      ),
+      undefined,
+    );
+  });
+});
+
+describe('GenAI', () => {
+  async function* events(list: ModelEventLike[], error?: Error): AsyncGenerator<ModelEventLike> {
+    for (const e of list) yield e;
+    if (error !== undefined) throw error;
+  }
+
+  it('traces model calls as chat client spans with usage', async () => {
+    const { tracer, sink } = setup();
+    const model = {
+      id: 'claude-x',
+      provider: 'anthropic',
+      info: { contextWindow: 1000 },
+      stream: (_request: { signal: AbortSignal; maxOutputTokens?: number }) =>
+        events([
+          { type: 'text' },
+          {
+            type: 'done',
+            message: { stopReason: 'stop', model: 'claude-x-2026' },
+            usage: {
+              inputTokens: 100,
+              outputTokens: 20,
+              cachedInputTokens: 80,
+              reasoningTokens: 5,
+            },
+          },
+        ]),
+    };
+    const traced = new TracedModel(model, tracer, { conversationId: 'thread-1' });
+    assert.deepEqual(traced.info, { contextWindow: 1000 });
+    const seen: string[] = [];
+    for await (const e of traced.stream({
+      signal: new AbortController().signal,
+      maxOutputTokens: 50,
+    }))
+      seen.push(e.type);
+    assert.deepEqual(seen, ['text', 'done']);
+    await tracer.flush();
+    const span = sink.spans[0]!;
+    assert.equal(span.name, 'chat claude-x');
+    assert.equal(span.kind, 'client');
+    assert.equal(span.attributes[GenAI.REQUEST_MAX_TOKENS], 50);
+    assert.equal(span.attributes[GenAI.CONVERSATION_ID], 'thread-1');
+    assert.deepEqual(span.attributes[GenAI.RESPONSE_FINISH_REASONS], ['stop']);
+    assert.equal(span.attributes[GenAI.CACHE_READ_INPUT_TOKENS], 80);
+    assert.equal(span.attributes[GenAI.REASONING_OUTPUT_TOKENS], 5);
+    const tokens = sink.metrics.filter((m) => m.name === GenAI.METRIC_TOKEN_USAGE);
+    assert.deepEqual(tokens.map((m) => [m.attributes[GenAI.TOKEN_TYPE], m.sum]).sort(), [
+      ['input', 100],
+      ['output', 20],
+    ]);
+  });
+
+  it('marks failed model calls by error type and rethrows', async () => {
+    const { tracer, sink } = setup();
+    const model = {
+      id: 'm',
+      provider: 'p',
+      stream: () => events([], new RangeError('provider said something secret')),
+    };
+    await assert.rejects(async () => {
+      for await (const _ of new TracedModel(model, tracer).stream(undefined as never)) {
+        // nothing
+      }
+    }, RangeError);
+    await tracer.flush();
+    assert.equal(sink.spans[0]!.status.code, 'error');
+    assert.equal(sink.spans[0]!.attributes['error.type'], 'RangeError');
+    const duration = sink.metrics.find((m) => m.name === GenAI.METRIC_OPERATION_DURATION)!;
+    assert.equal(duration.attributes['error.type'], 'RangeError');
+  });
+
+  it('turns agent events into run, turn and tool spans', async () => {
+    const { tracer, sink } = setup();
+    const agent = new AgentTracer(tracer, { agentName: 'coder', conversationId: 't-1' });
+    agent.onEvent({ type: 'turn_start', turn: 1 });
+    agent.onEvent({ type: 'tool_start', callId: 'c1', name: 'read', input: { path: 'a' } });
+    agent.onEvent({ type: 'tool_start', callId: 'c2', name: 'write', input: {} });
+    agent.onEvent({ type: 'tool_end', callId: 'c1', name: 'read', isError: false, blocked: false });
+    agent.onEvent({
+      type: 'tool_end',
+      callId: 'c2',
+      name: 'write',
+      isError: true,
+      blocked: true,
+      decisionId: 'd-9',
+    });
+    agent.onEvent({ type: 'usage', turn: 1, usage: { inputTokens: 10, outputTokens: 4 } });
+    agent.onEvent({ type: 'turn_end', turn: 1 });
+    agent.onEvent({ type: 'text' });
+    agent.onEvent({ type: 'end', reason: 'complete' });
+    await tracer.flush();
+    const byName = new Map(sink.spans.map((s) => [s.name, s]));
+    const run = byName.get('invoke_agent coder')!;
+    const turn = byName.get('turn 1')!;
+    const write = byName.get('execute_tool write')!;
+    assert.equal(turn.parentSpanId, run.spanId);
+    assert.equal(byName.get('execute_tool read')!.parentSpanId, turn.spanId);
+    assert.equal(write.status.code, 'error');
+    assert.equal(write.attributes['policy.decision_id'], 'd-9');
+    assert.equal(
+      write.attributes[GenAI.TOOL_CALL_ARGUMENTS],
+      undefined,
+      'content is off by default',
+    );
+    assert.equal(turn.attributes[GenAI.INPUT_TOKENS], 10);
+    assert.deepEqual(
+      [run.status.code, run.attributes['agent.end_reason'], run.attributes[GenAI.OUTPUT_TOKENS]],
+      ['ok', 'complete', 4],
+    );
+    assert.equal(agent.span, undefined, 'reset after end');
+  });
+
+  it('closes open tool spans when a run stops', async () => {
+    const { tracer, sink } = setup();
+    const agent = new AgentTracer(tracer);
+    agent.onEvent({ type: 'turn_start', turn: 1 });
+    agent.onEvent({ type: 'tool_start', callId: 'c', name: 'slow' });
+    agent.onEvent({ type: 'end', reason: 'stopped' });
+    await tracer.flush();
+    assert.equal(sink.spans.find((s) => s.name === 'execute_tool slow')!.status.code, 'error');
+    assert.equal(sink.spans.find((s) => s.name === 'invoke_agent agent')!.status.code, 'error');
+  });
+
+  it('maps usage field names to GenAI attributes', () => {
+    assert.deepEqual(
+      usageAttributes({
+        inputTokens: 1,
+        outputTokens: 2,
+        cacheWriteTokens: 3,
+        cacheWriteLongTokens: 4,
+      }),
+      {
+        [GenAI.INPUT_TOKENS]: 1,
+        [GenAI.OUTPUT_TOKENS]: 2,
+        [GenAI.CACHE_CREATION_INPUT_TOKENS]: 7,
+      },
+    );
+  });
+});
+
+describe('sinks', () => {
+  it('ConsoleSink prints a span tree, and TeeSink reaches every sink before rethrowing', async () => {
+    const lines: string[] = [];
+    await new ConsoleSink((line) => lines.push(line)).export(sampleBatch());
+    assert.match(
+      lines[0]!,
+      /^parent 250ms .*\n {2}child 190ms ERROR\nmetric requests count=3 sum=3 route=\//,
+    );
+    const memory = new MemorySink();
+    const tee = new TeeSink([
+      { export: async () => Promise.reject(new Error('one failed')) },
+      memory,
+    ]);
+    await assert.rejects(tee.export(sampleBatch()), /one failed/);
+    assert.equal(memory.batches.length, 1);
+  });
+
+  it('TraceRenderer reports drops', () => {
+    assert.equal(
+      new TraceRenderer().render({ spans: [], metrics: [], droppedSpans: 2, droppedMetrics: 1 }),
+      'dropped 2 span(s)\ndropped 1 measurement(s)',
+    );
+  });
+});
+
+describe('sink conformance', () => {
+  const suites: Record<string, () => Sink> = {
+    MemorySink: () => new MemorySink(),
+    ConsoleSink: () => new ConsoleSink(() => undefined),
+    TeeSink: () => new TeeSink([new MemorySink()]),
+    OtlpSink: () =>
+      new OtlpSink({
+        endpoint: 'https://c.example',
+        resource: { 'service.name': 'a' },
+        fetch: (async () => new Response(null, { status: 200 })) as unknown as typeof fetch,
+      }),
+  };
+  for (const [name, create] of Object.entries(suites)) {
+    for (const check of sinkConformance(create)) it(`${name}: ${check.name}`, () => check.run());
+  }
+});

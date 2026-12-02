@@ -28,6 +28,10 @@ const entries: readonly Entry[] = [
   { name: '@tokenfold/agent/wire', path: 'packages/agent/src/wire/index.ts', budgetKb: 4 },
   { name: '@tokenfold/harness', path: 'packages/harness/src/index.ts', budgetKb: 16 },
   { name: '@tokenfold/policy', path: 'packages/policy/src/index.ts', budgetKb: 8 },
+  { name: '@tokenfold/telemetry', path: 'packages/telemetry/src/index.ts', budgetKb: 7 },
+  { name: '@tokenfold/telemetry/otlp', path: 'packages/telemetry/src/otlp.ts', budgetKb: 4 },
+  { name: '@tokenfold/telemetry/genai', path: 'packages/telemetry/src/genai.ts', budgetKb: 3 },
+  { name: '@tokenfold/skills', path: 'packages/skills/src/index.ts', budgetKb: 11 },
 ];
 
 const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} kB`.padStart(9);

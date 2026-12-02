@@ -1,0 +1,44 @@
+{
+  "name": "@tokenfold/telemetry",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Spans, metrics, sampling, redaction and sinks, with OTLP/HTTP JSON export and OpenTelemetry GenAI conventions, without the OpenTelemetry SDK.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./otlp": "./src/otlp.ts",
+    "./genai": "./src/genai.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./otlp": {
+        "types": "./dist/otlp.d.ts",
+        "default": "./dist/otlp.js"
+      },
+      "./genai": {
+        "types": "./dist/genai.d.ts",
+        "default": "./dist/genai.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/util": "workspace:*"
+  }
+}

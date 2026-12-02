@@ -1,0 +1,103 @@
+// Conformance checks for `Sink` implementations, and a text renderer for traces. No test framework
+// is imported; the cases run in whichever runner the caller uses.
+
+import type { Batch, Sink } from './types.ts';
+
+export { TraceRenderer } from './trace-renderer.ts';
+
+export interface ConformanceCase {
+  readonly name: string;
+  run(): Promise<void>;
+}
+
+/** A small, typical batch: a parent and child span and one counter series. */
+export function sampleBatch(): Batch {
+  return {
+    spans: [
+      {
+        traceId: '0af7651916cd43dd8448eb211c80319c',
+        spanId: 'b7ad6b7169203331',
+        name: 'parent',
+        kind: 'internal',
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_000_250,
+        attributes: { 'service.part': 'api', retries: 2, cached: true, tags: ['a', 'b'] },
+        events: [{ name: 'checkpoint', timeMs: 1_700_000_000_100, attributes: {} }],
+        links: [],
+        status: { code: 'ok' },
+        dropped: { attributes: 0, events: 0, links: 0 },
+      },
+      {
+        traceId: '0af7651916cd43dd8448eb211c80319c',
+        spanId: '00f067aa0ba902b7',
+        parentSpanId: 'b7ad6b7169203331',
+        name: 'child',
+        kind: 'client',
+        startMs: 1_700_000_000_010,
+        endMs: 1_700_000_000_200,
+        attributes: {},
+        events: [],
+        links: [],
+        status: { code: 'error', message: 'failed' },
+        dropped: { attributes: 0, events: 0, links: 0 },
+      },
+    ],
+    metrics: [
+      {
+        name: 'requests',
+        kind: 'counter',
+        startMs: 1_700_000_000_000,
+        endMs: 1_700_000_010_000,
+        attributes: { route: '/' },
+        count: 3,
+        sum: 3,
+        min: 1,
+        max: 1,
+      },
+    ],
+    droppedSpans: 0,
+    droppedMetrics: 0,
+  };
+}
+
+/** Checks every `Sink` should pass. `create` returns a sink ready to export. */
+export function sinkConformance(create: () => Sink | Promise<Sink>): ConformanceCase[] {
+  const fail = (message: string): never => {
+    throw new Error(`Sink contract: ${message}`);
+  };
+  return [
+    {
+      name: 'exports an empty batch',
+      async run() {
+        const sink = await create();
+        await sink.export({ spans: [], metrics: [], droppedSpans: 0, droppedMetrics: 0 });
+      },
+    },
+    {
+      name: 'exports a typical batch without changing it',
+      async run() {
+        const sink = await create();
+        const batch = sampleBatch();
+        const before = JSON.stringify(batch);
+        await sink.export(batch, new AbortController().signal);
+        if (JSON.stringify(batch) !== before) fail('export must not change the batch');
+      },
+    },
+    {
+      name: 'returns a promise even when the signal is already aborted',
+      async run() {
+        const sink = await create();
+        const controller = new AbortController();
+        controller.abort(new Error('stop'));
+        let result: unknown;
+        try {
+          result = sink.export(sampleBatch(), controller.signal);
+        } catch {
+          fail('export must not throw synchronously');
+        }
+        if (!(result instanceof Promise)) fail('export must return a promise');
+        await (result as Promise<void>).catch(() => undefined);
+      },
+    },
+  ];
+}
