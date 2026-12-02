@@ -262,7 +262,12 @@ describe('policy', () => {
     };
     const gate = new PolicyGate({
       policy: new ToolRulesPolicy({ ask: ['*'] }),
-      approver: { approve: async (c) => (asked.push(c.name), answer) },
+      approver: {
+        approve: async (c) => {
+          asked.push(c.name);
+          return answer;
+        },
+      },
       grants: new GrantCache({ clock }),
     });
     assert.deepEqual(await gate.check(call('echo'), signal()), {
@@ -296,7 +301,12 @@ describe('policy', () => {
         model: undefined as never,
         limits: { maxTurns: 3 },
         tools: [echo(log)],
-        gate: { check: async (c) => (seen.push(c.input.text as string), { allow: true }) },
+        gate: {
+          check: async (c) => {
+            seen.push(c.input.text as string);
+            return { allow: true };
+          },
+        },
       },
       policy: new ToolRulesPolicy({ ask: ['echo'] }),
       approver: { approve: async () => ({ approved: true, input: { text: 'approved' } }) },
