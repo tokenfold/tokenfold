@@ -1,0 +1,87 @@
+# @tokenfold/runtime
+
+What an agent works in: a workspace of files, a shell, a script engine for code mode, and durable
+steps. Each one is a small interface with an in-memory implementation. tokenfold ships no
+platform-specific implementation, so you supply one over your own storage, sandbox or workflow
+engine. It runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and browsers.
+
+```sh
+pnpm add @tokenfold/runtime @tokenfold/agent @tokenfold/ai @tokenfold/schema
+```
+
+## Workspace and file tools
+
+```ts
+import { Agent } from '@tokenfold/agent';
+import { MemoryWorkspace, WorkspaceToolkit } from '@tokenfold/runtime';
+
+const workspace = new MemoryWorkspace({ maxFiles: 1_000, maxBytes: 50_000_000 });
+const agent = new Agent({ model, tools: new WorkspaceToolkit(workspace).tools(), limits: { maxTurns: 30 } });
+```
+
+`Workspace` has seven methods: `read`, `readBytes`, `write`, `list`, `stat`, `remove` and
+`rename`. Paths are relative and use `/`. `normalizePath` refuses absolute paths, `..`,
+backslashes and control characters, so a path can't leave the workspace. `write` takes an
+`expectedVersion`: `null` to create only, or a version to update only if nothing changed since.
+Implement the interface over object storage, a database or a real directory, and check it with
+`workspaceConformance` from `@tokenfold/runtime/testing`.
+
+`WorkspaceToolkit` provides these tools:
+
+| Tool | Does |
+|---|---|
+| `read_file` | Numbered lines, with `offset` and `limit`; long lines are cut |
+| `write_file` | Creates or replaces a file |
+| `edit_file` | Replaces text that must match exactly and occur once (or `replace_all`). Writes only if the file hasn't changed since it was read |
+| `list_files` | A directory's entries, or everything below it |
+| `find_files` | Paths matching a glob (`*`, `**`, `?`) |
+| `grep` | Regular-expression search with a match limit, a line-length limit and a size limit per file |
+
+The reading tools are marked `readOnly` and `replaySafe`. `{ readOnly: true }` gives only those.
+
+## Shell
+
+`Shell` is one method, `exec(command, { timeoutMs, maxOutputBytes, signal, onOutput })`. Not every
+runtime can run commands, so supply your own implementation over a sandbox, a container or
+`child_process`. `ShellTool` caps time and output and streams output as progress.
+
+## Code mode
+
+`CodemodeTool` lets the model write one script that calls several tools, instead of one call per
+turn:
+
+```ts
+import { CodemodeTool } from '@tokenfold/runtime';
+
+const tools = new WorkspaceToolkit(workspace).tools();
+const codemode = new CodemodeTool({ engine, tools, gate }); // gate is required: the agent's gate, or null on purpose
+const agent = new Agent({ model, tools: [...tools, codemode], gate, limits });
+```
+
+The tool's description lists the callable tools as TypeScript (`renderToolDeclarations`). Every
+call a script makes is parsed by its tool and checked by the same `ToolGate` as the model's own
+calls. A gate that throws stops the whole run, not just the script. Limits cover calls, parallel
+calls, printed output and time. A script gets a seed and start time derived from the call's
+`operationId`, so a replayed script sees the same values.
+
+`ScriptEngine` is the interface a sandbox implements. `@tokenfold/quickjs` will provide one.
+`FakeScriptEngine` in `/testing` runs plain functions for tests and evaluates nothing.
+
+## Durable steps
+
+`DurableStep` is `do(name, fn, { retries, timeoutMs })`, `sleepUntil` and `waitForEvent`. A
+completed step records its result under its name, and when the work is replayed after a crash it
+returns that result instead of running again. Durable-execution engines with this shape satisfy it.
+`MemoryStep` is the in-memory version; `snapshot()` and a new `MemoryStep({ completed })` simulate a
+restart.
+
+`DurableAgent` runs each prompt as a step over a transcript (a harness `SessionStore` fits):
+
+- A completed prompt never runs again on replay.
+- The new message is appended exactly once.
+- Every message is saved as it's produced, so a replay continues from what was saved.
+- After a crash, calls left unanswered run again only if their tool is `replaySafe`. Otherwise
+  they're recorded as having an unknown outcome, so nothing with side effects runs twice silently.
+
+It doesn't guarantee that a model turn in flight at the crash is paid for only once: that turn is
+asked again.

@@ -303,39 +303,38 @@ export class SteerQueue implements SteeringSource ; export class CharTokenEstima
 
 ### `@tokenfold/runtime`
 
-Ports and in-memory implementations only. No package ships an implementation for a real platform.
+Built. Ports with in-memory implementations; no platform implementations ship.
 
 ```ts
-export interface Workspace {
-  read(path: string, o?: ReadOptions): Promise<string>; readBytes(path: string, o?: ReadOptions): Promise<Uint8Array>;
-  write(path: string, content: string | Uint8Array, o?: { expectedVersion?: string | null; signal?: AbortSignal }): Promise<{ version: string }>;
-  list(path: string, o?: { limit?: number; recursive?: boolean; signal?: AbortSignal }): Promise<Entry[]>;
-  stat(path: string): Promise<Stat | null>; remove(path: string): Promise<void>; rename(from: string, to: string): Promise<void>;
-}
-export class MemoryWorkspace implements Workspace { constructor(o: { maxFiles: number; maxBytes: number; files?: Record<string, string | Uint8Array> }) }
-export class WorkspacePath { static normalize(path: string): string }               // throws on '..' escapes, absolute paths and NUL
-export class WorkspaceToolkit { constructor(ws: Workspace, o?: { readOnly?: boolean; maxReadBytes?: number }); tools(): Tool[] }   // read, write, edit, list, find, grep
-
-export interface Shell { exec(command: string | readonly string[], o: ExecOptions): Promise<ExecResult> }
-export class ShellTool extends BaseTool<{ command: string; timeoutMs?: number }> { constructor(shell: Shell, o?: { timeoutMs?: number; maxOutputBytes?: number }) }
-
-export interface ScriptHost { call(tool: string, args: Json, signal: AbortSignal): Promise<Json>; print(value: unknown): void; store?: KeyValue }
-export interface ScriptEngine { run(script: string, host: ScriptHost, o: { deadline: number; signal: AbortSignal; seed?: number; startedAt?: number }): Promise<Json> }
-export class CodemodeTool extends BaseTool<{ script: string; timeoutSeconds?: number }> {
-  constructor(o: { engine: ScriptEngine; tools: ToolRegistry; gate?: ToolGate; maxCalls?: number; maxParallel?: number; maxOutputChars?: number });
-}
-export class ToolDeclarations { static render(tools: readonly Tool[]): string }    // TypeScript signatures shown to the model
-
-export interface DurableStep {
-  do<T extends Json>(name: string, fn: (ctx: { attempt: number }) => Promise<T>, o?: StepOptions): Promise<T>;
-  sleepUntil(name: string, at: number): Promise<void>;
-  waitForEvent<T extends Json>(name: string, o: { type: string; timeoutMs: number }): Promise<T>;
-}
-export class MemoryStep implements DurableStep { send(type: string, payload: Json): void }
-export class DurableAgent { constructor(agent: Agent, step: DurableStep); run(input: Omit<RunInput, 'checkpointer'>): Promise<RunResult> }  // one named step per turn; names come from the turn index
-export class TransientStepError extends TokenfoldError { readonly retryAfterMs?: number }
-export function workspaceConformance(factory: () => Workspace): void;             // '/testing'
+export interface Workspace { read; readBytes; write(path, content, { expectedVersion? }); list(path, { limit?, recursive? }); stat; remove; rename }
+export class MemoryWorkspace implements Workspace;   // bounded files/bytes; versions v<n>
+export function normalizePath(path): string;          // refuses absolute, '..', '\', control chars
+export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, edit_file (unique match, version-checked), list_files, find_files, grep (bounded)
+export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onOutput?, cwd?, env? }) } ; export class ShellTool
+export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, seed?, startedAt? }): Promise<Json> }
+export class CodemodeTool;                            // gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript
+export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send) ; TransientStepError
+export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one prompt = message step + run step
+// '/testing': workspaceConformance, FakeScriptEngine
 ```
+
+`CodemodeTool` sends every call a script makes through a `ToolGate`, and the gate is a required
+option. A missing gate would let a model call every tool through a script, past the policy that
+governs its own calls. Once a gate stops the run, the script gets no further tool calls, even if it
+catches the error.
+
+`DurableAgent` guarantees:
+- A completed prompt never reruns.
+- The message is appended once.
+- After a crash, only replay-safe calls run again; any other unanswered call is recorded with an
+  unknown outcome.
+- A model turn that was in flight at the crash is asked again.
+
+Changes from the earlier sketch, made while building:
+- Path helpers and declaration rendering are functions, not static-only classes.
+- `ScriptHost` has no `store`.
+- `DurableAgent` takes a transcript and runs each prompt as two steps, because the agent does not
+  expose turn boundaries.
 
 ### `@tokenfold/skills`
 

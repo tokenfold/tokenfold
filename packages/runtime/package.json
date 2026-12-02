@@ -1,0 +1,37 @@
+{
+  "name": "@tokenfold/runtime",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Workspace, shell, script-engine and durable-step ports with in-memory implementations, plus the workspace, shell and code-mode tools built on them.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/schema": "workspace:*",
+    "@tokenfold/util": "workspace:*"
+  }
+}

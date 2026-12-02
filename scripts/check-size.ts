@@ -33,6 +33,7 @@ const entries: readonly Entry[] = [
   { name: '@tokenfold/telemetry/genai', path: 'packages/telemetry/src/genai.ts', budgetKb: 3 },
   { name: '@tokenfold/skills', path: 'packages/skills/src/index.ts', budgetKb: 11 },
   { name: '@tokenfold/evals', path: 'packages/evals/src/index.ts', budgetKb: 9 },
+  { name: '@tokenfold/runtime', path: 'packages/runtime/src/index.ts', budgetKb: 27 },
 ];
 
 const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} kB`.padStart(9);
