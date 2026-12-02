@@ -18,6 +18,9 @@ catalogs:
     esbuild:
       specifier: 0.28.2
       version: 0.28.2
+    quickjs-wasi:
+      specifier: 3.7.0
+      version: 3.7.0
     typescript:
       specifier: 7.0.2
       version: 7.0.2
@@ -117,6 +120,25 @@ importers:
       '@tokenfold/util':
         specifier: workspace:*
         version: link:../util
+
+  packages/quickjs:
+    dependencies:
+      '@tokenfold/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+      quickjs-wasi:
+        specifier: 'catalog:'
+        version: 3.7.0
+    devDependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../schema
 
   packages/runtime:
     dependencies:
@@ -516,6 +538,9 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
+  quickjs-wasi@3.7.0:
+    resolution: {integrity: sha512-6nOShBtCglrQL6yH+hptIfEdA1WlSmvY/Mm5Ypn9IvtsaDsrYIg8x+xoIXQt02w66a0f1eLTAj1lhfgAbJ4WVw==}
+
   typescript@7.0.2:
     resolution: {integrity: sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==}
     engines: {node: '>=16.20.0'}
@@ -751,6 +776,8 @@ snapshots:
       '@esbuild/win32-arm64': 0.28.2
       '@esbuild/win32-ia32': 0.28.2
       '@esbuild/win32-x64': 0.28.2
+
+  quickjs-wasi@3.7.0: {}
 
   typescript@7.0.2:
     optionalDependencies:

@@ -16,7 +16,7 @@ dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and 
 | [`@tokenfold/policy`](packages/policy) | ready | Rule-based tool authorization, approvals, a hash-chained decision log |
 | [`@tokenfold/telemetry`](packages/telemetry) | ready | Spans, metrics, OTLP export, GenAI conventions |
 | `@tokenfold/mcp` | planned | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
-| `@tokenfold/quickjs` | planned | A QuickJS script engine for code mode |
+| [`@tokenfold/quickjs`](packages/quickjs) | ready | A QuickJS script engine for code mode |
 
 The design is in [docs/design.md](docs/design.md). Contributor rules are in [AGENTS.md](AGENTS.md).
 

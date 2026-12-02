@@ -1,0 +1,35 @@
+{
+  "name": "@tokenfold/quickjs",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "A QuickJS ScriptEngine for code mode: each script runs in a fresh WebAssembly VM with capped memory and stack, no I/O, interruption at its deadline, and a seeded clock and randomness so a replayed script behaves the same.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/runtime": "workspace:*",
+    "@tokenfold/util": "workspace:*",
+    "quickjs-wasi": "catalog:"
+  },
+  "devDependencies": {
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/schema": "workspace:*"
+  }
+}

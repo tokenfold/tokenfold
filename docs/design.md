@@ -504,14 +504,23 @@ export class McpServerHandler {
 
 ### `@tokenfold/quickjs`
 
+Built. It depends on `quickjs-wasi` 3.7.0, the one runtime dependency outside tokenfold.
+
 ```ts
 export class QuickJsEngine implements ScriptEngine {
-  constructor(o: { wasm: WebAssembly.Module | (() => Promise<WebAssembly.Module>); memoryLimitBytes?: number; stackLimitBytes?: number });
+  constructor(o: { wasm: BufferSource | WebAssembly.Module | (() => Promise<...>); memoryLimitBytes?: number /* 64 MiB */; maxStackBytes?: number /* 256 KiB */; maxPrints?: number });
 }
+export class ScriptError extends TokenfoldError;   // 'Name: message (line L:C)'
 ```
 
-The app supplies the WASM module however its runtime loads one. That keeps the package free of
-`node:fs` and of any bundler-specific import.
+- **Loading:** the app supplies the binary however its runtime loads files, so the package has no
+  file-system or bundler-specific import.
+- **Each script:** runs in a fresh VM with `tools.<name>`, `call`, `print` and `console` as its only
+  way out. Memory and stack are capped.
+- **Stopping:** a script is interrupted at its deadline or on abort. A script waiting on a promise
+  nothing can settle fails at once.
+- **Replay:** with a seed, randomness and the clock are fixed by the seed and `startedAt`, so a
+  replayed script behaves the same.
 
 ## Repository layout and tooling
 

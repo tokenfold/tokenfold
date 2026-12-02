@@ -8,6 +8,7 @@ catalog:
   "@biomejs/biome": 2.6.9
   esbuild: 0.28.2
   "@modelcontextprotocol/server": 2.4.0
+  quickjs-wasi: 3.7.0
 # A version must have been published for three days before it is installed, so a compromised
 # release is usually caught and pulled before it reaches this repository.
 minimumReleaseAge: 4320
