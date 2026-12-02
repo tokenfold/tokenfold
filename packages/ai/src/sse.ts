@@ -75,7 +75,7 @@ export class SseDecoder {
     try {
       while (true) {
         signal?.throwIfAborted();
-        const chunk = await reader.read();
+        const chunk = await readUntilAborted(reader, signal);
         if (!chunk.done) this.#onActivity?.({ keepAlive: false });
         pending += chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true });
         if (pending.length > this.maxEventBytes) throw tooLarge(this.maxEventBytes);
@@ -109,4 +109,34 @@ function tooLarge(max: number): TokenfoldError {
     'sse_event_too_large',
     `A server-sent event exceeded ${max} characters.`,
   );
+}
+
+/**
+ * One read that the signal can interrupt. A stream that stalls without closing would otherwise
+ * hold a read open forever; on abort the read rejects with the signal's reason and the stream is
+ * cancelled.
+ */
+function readUntilAborted(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal | undefined,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal === undefined) return reader.read();
+  const { promise, resolve, reject } =
+    Promise.withResolvers<ReadableStreamReadResult<Uint8Array>>();
+  const onAbort = (): void => {
+    reject(signal.reason);
+    reader.cancel(signal.reason).catch(() => undefined);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  reader.read().then(
+    (result) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(result);
+    },
+    (error: unknown) => {
+      signal.removeEventListener('abort', onAbort);
+      reject(error);
+    },
+  );
+  return promise;
 }

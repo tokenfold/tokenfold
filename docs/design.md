@@ -462,47 +462,35 @@ export class MemorySink, ConsoleSink, TeeSink implements Sink; formatTraceparent
 
 ### `@tokenfold/mcp`
 
+Built. A fetch-only client speaking both MCP eras: the 2026-07-28 revision through
+`server/discover`, and 2025-11-25 and 2025-06-18 through `initialize` with a session. Also MCP tools
+as agent tools behind an approval check, OAuth, and a server handler on the official SDK.
+
 ```ts
-// "." has no dependencies
-export interface McpTransport { send(message: JsonRpcMessage, signal: AbortSignal): Promise<AsyncIterable<JsonRpcMessage>>; close(): Promise<void> }
-export interface AuthProvider { token(signal?: AbortSignal): Promise<string | undefined>; onUnauthorized?(r: Response): Promise<boolean> }
-export class StaticTokenAuth implements AuthProvider { constructor(token: string) }
-export class StreamableHttpTransport implements McpTransport {
-  constructor(o: { url: string | URL; headers?: HeadersInit; auth?: AuthProvider; fetch?: typeof fetch; maxMessageBytes?: number /* 16 MiB */ });
-}
-export class McpClient {
-  constructor(o: { transport: McpTransport; clientInfo?: { name: string; version: string }; requestTimeoutMs?: number; maxTools?: number });
-  connect(signal?: AbortSignal): Promise<ServerHello>;           // version negotiation: 2026-07-28, 2025-11-25, 2025-06-18
-  listTools(signal?: AbortSignal): Promise<McpTool[]>;           // reads every page, bounded, guards against a repeated cursor
-  callTool(name: string, args: JsonObject, o?: CallOptions): Promise<CallToolResult>;
-  ping(signal?: AbortSignal): Promise<void>;
-  onToolsChanged(listener: () => void): () => void;
-  close(): Promise<void>; [Symbol.asyncDispose](): Promise<void>;
-}
-export interface McpToolApproval { check(server: string, tool: McpTool, digest: Digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }
-export class McpToolset {                                         // MCP tools as agent Tools
-  constructor(client: McpClient, o: { server: string; approval?: McpToolApproval; trustReadOnlyHint?: boolean; maxOutputChars?: number; frame?: boolean; naming?: ToolNamer });
-  tools(signal?: AbortSignal): Promise<Tool[]>;
-}
-export class ToolNamer { constructor(isTaken?: (n: string) => boolean); name(server: string, tool: string): string }
-export class McpError extends TokenfoldError { readonly rpcCode: number; readonly data?: Json }
-export class McpHttpError extends TokenfoldError { readonly status: number }
-
-// "./oauth": no dependencies; PKCE, discovery and dynamic client registration through WebCrypto
-export interface TokenStore { get(key: string): Promise<string | undefined>; set(key: string, v: string): Promise<void>; delete(key: string): Promise<void> }
-export class MemoryTokenStore implements TokenStore {}
-export class OAuthProvider implements AuthProvider {
-  constructor(o: { serverUrl: string; redirectUri: string; clientMetadataUrl?: string; store: TokenStore; fetch?: typeof fetch });
-  beginAuthorization(scope?: string): Promise<URL>;
-  finishAuthorization(code: string, state: string): Promise<void>;
-}
-
-// "./server": optional peer dependency @modelcontextprotocol/server
-export class McpServerHandler {
-  constructor(o: { name: string; version: string; tools: readonly Tool[]; instructions?: string; authorizer?: RequestAuthorizer });
-  fetch(request: Request): Promise<Response>;                     // mounts on any Fetch-API server
-}
+export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes? }) }  // HTTPS except localhost; redirects refused; 401 -> one refresh + retry; bounded; body never in errors
+export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxPages?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); ping(); onToolsChanged(fn); close(); [Symbol.asyncDispose] }
+export class McpToolset { constructor(client, { server, approval /* required, or null */, trustReadOnlyHint?, maxOutputChars?, frame?, naming?, timeoutMs? }); tools(signal?): Promise<Tool[]>; readonly withheld }
+export interface McpToolApproval { check(server, tool, digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }
+export class ApprovalCatalog implements McpToolApproval { approve(server, tool, digest); disable(server, tool); forget(server, tool) }
+export class ToolNamer { name(server, tool) }  ; export function toolDigest(tool): Promise<Digest>
+export class McpError, McpHttpError, McpProtocolError, McpTimeoutError extends TokenfoldError
+// './oauth':  discoverAuthorization, parseChallenge, OAuthProvider (beginAuthorization, finishAuthorization, token, onUnauthorized, signOut), TokenStore, MemoryTokenStore, OAuthError
+// './server': McpServerHandler({ name, version, tools, authorizer /* required, or null */, instructions?, legacy?, maxRequestBodySize?, toolTimeoutMs? }).fetch(request)  // peer @modelcontextprotocol/server
 ```
+
+How it behaves:
+- **Fail-closed defaults:** `McpToolset.approval` and `McpServerHandler.authorizer` are required.
+  `null` opts out on purpose. A forgotten option would otherwise offer every tool a server lists,
+  or serve a public route to anyone.
+- **Sessions:** an expired session is re-established once.
+- **Approval:** checked when tools are listed and again on each call. A changed tool description
+  withholds the tool until it is approved again.
+- **Results:** framed as data from the server and clipped at both ends. Read-only hints count only
+  when trusted.
+- **OAuth:** PKCE with S256 is required, the state is checked, and the issuer in the server's
+  metadata must match.
+
+Not built: a long-lived GET stream for change notifications, stdio, resources and prompts.
 
 ### `@tokenfold/quickjs`
 

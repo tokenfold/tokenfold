@@ -15,7 +15,7 @@ dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and 
 | [`@tokenfold/evals`](packages/evals) | ready | Eval suites, checks, LLM judges, A/B comparison |
 | [`@tokenfold/policy`](packages/policy) | ready | Rule-based tool authorization, approvals, a hash-chained decision log |
 | [`@tokenfold/telemetry`](packages/telemetry) | ready | Spans, metrics, OTLP export, GenAI conventions |
-| `@tokenfold/mcp` | planned | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
+| [`@tokenfold/mcp`](packages/mcp) | ready | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
 | [`@tokenfold/quickjs`](packages/quickjs) | ready | A QuickJS script engine for code mode |
 
 ## Examples

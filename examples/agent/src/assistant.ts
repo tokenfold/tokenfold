@@ -1,11 +1,13 @@
 // An assistant that writes release notes from a workspace, wired from every tokenfold package:
 // ai (the model), agent (the loop), harness (the conversation, compaction, prompt sections),
-// runtime (the workspace and its tools), skills (instructions loaded on demand), policy (who may
-// write what, with approvals and an audit log) and telemetry (spans for every run, turn and call).
+// runtime (the workspace and its tools), skills (instructions loaded on demand), mcp (an issue
+// tracker on an MCP server), policy (who may write what, with approvals and an audit log) and
+// telemetry (spans for every run, turn and call).
 //
 // Everything here is plain TypeScript on web-standard APIs, so it runs unchanged on Node, Deno,
 // Bun, Cloudflare Workers and browsers.
 
+import { FunctionTool } from '@tokenfold/agent';
 import type { Model } from '@tokenfold/ai';
 import {
   Compactor,
@@ -17,6 +19,14 @@ import {
   untrusted,
 } from '@tokenfold/harness';
 import {
+  ApprovalCatalog,
+  McpClient,
+  McpToolset,
+  StreamableHttpTransport,
+  toolDigest,
+} from '@tokenfold/mcp';
+import { McpServerHandler } from '@tokenfold/mcp/server';
+import {
   DecisionLog,
   type DecisionRecord,
   Enforcer,
@@ -26,6 +36,7 @@ import {
   type PolicyApprover,
 } from '@tokenfold/policy';
 import { MemoryWorkspace, WorkspaceToolkit } from '@tokenfold/runtime';
+import { s } from '@tokenfold/schema';
 import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@tokenfold/skills';
 import { MemorySink, Tracer } from '@tokenfold/telemetry';
 import { AgentTracer, TracedModel } from '@tokenfold/telemetry/genai';
@@ -56,7 +67,7 @@ const POLICY_DOCUMENT = {
     {
       id: 'reads',
       effect: 'permit',
-      tools: ['read_file', 'list_files', 'find_files', 'grep', 'skill'],
+      tools: ['read_file', 'list_files', 'find_files', 'grep', 'skill', 'tracker__*'],
     },
     { id: 'writes-need-approval', effect: 'escalate', tools: ['write_file', 'edit_file'] },
     {
@@ -96,6 +107,42 @@ const approveEverything: PolicyApprover = {
   }),
 };
 
+/**
+ * An issue tracker served over MCP. In the example it runs in process, reached through `fetch`; in
+ * a real deployment the same client code points at a remote server's URL.
+ */
+async function trackerTools(): Promise<McpToolset> {
+  const lookup = new FunctionTool({
+    name: 'lookup_issue',
+    description: 'Look up an issue by id, such as ISSUE-12.',
+    input: s.object({ id: s.string({ pattern: '^ISSUE-\\d+$' }) }),
+    traits: { readOnly: true },
+    run: async ({ id }) =>
+      id === 'ISSUE-12'
+        ? 'ISSUE-12: uploads fail on flaky networks (fixed in this release).'
+        : `${id}: not found.`,
+  });
+  // In process, so no authorizer; a server on a network route would pass one.
+  const server = new McpServerHandler({
+    name: 'tracker',
+    version: '1.0.0',
+    tools: [lookup],
+    authorizer: null,
+  });
+  const client = new McpClient({
+    transport: new StreamableHttpTransport({
+      url: 'https://tracker.internal/mcp',
+      fetch: (input, init) => server.fetch(new Request(input, init)),
+    }),
+  });
+  // Approve exactly the tools as they are described now; if the server changes one, it is withheld.
+  const approvals = new ApprovalCatalog();
+  for (const tool of await client.listTools()) {
+    approvals.approve('tracker', tool.name, await toolDigest(tool));
+  }
+  return new McpToolset(client, { server: 'tracker', approval: approvals });
+}
+
 export async function createAssistant(options: AssistantOptions): Promise<Assistant> {
   // Telemetry: spans for the run, each turn, each model call and each tool call.
   const traces = new MemorySink();
@@ -126,7 +173,7 @@ export async function createAssistant(options: AssistantOptions): Promise<Assist
   const harness = new Harness({
     agent: {
       model,
-      tools: [...fileTools, new SkillTool(registry)],
+      tools: [...fileTools, new SkillTool(registry), ...(await (await trackerTools()).tools())],
       limits: { maxTurns: 8, maxToolCalls: 20 },
       observers: [agentTracer],
       finalTurnNote: 'This is the last turn: answer with what you have.',

@@ -1,0 +1,625 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { Agent, FunctionTool, MemoryCheckpointer } from '@tokenfold/agent';
+import { messageText, type ToolMessage, userMessage } from '@tokenfold/ai';
+import { ScriptedModel, textReply, toolCallReply } from '@tokenfold/ai/testing';
+import { s } from '@tokenfold/schema';
+import {
+  ApprovalCatalog,
+  type AuthProvider,
+  type JsonRpcMessage,
+  McpClient,
+  McpError,
+  McpHttpError,
+  McpProtocolError,
+  McpTimeoutError,
+  McpToolset,
+  StaticTokenAuth,
+  StreamableHttpTransport,
+  ToolNamer,
+  toolDigest,
+} from '../src/index.ts';
+import { McpServerHandler } from '../src/server.ts';
+
+const URL_ = 'https://mcp.example/mcp';
+const signal = (): AbortSignal => new AbortController().signal;
+
+function echoTool() {
+  return new FunctionTool({
+    name: 'echo',
+    description: 'Echo text',
+    input: s.object({ text: s.string() }),
+    traits: { readOnly: true },
+    run: async ({ text }) => `echo: ${text}`,
+  });
+}
+
+function failingTool() {
+  return new FunctionTool({
+    name: 'fail',
+    description: 'Always fails',
+    input: s.object({}),
+    run: async () => {
+      throw new Error('disk full');
+    },
+  });
+}
+
+function richTool() {
+  return new FunctionTool({
+    name: 'rich',
+    description: 'Text, image and structured output',
+    input: s.object({}),
+    run: async () => ({
+      content: [
+        { type: 'text', text: 'see image' },
+        { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+      ],
+      structured: { ok: true },
+    }),
+  });
+}
+
+/** A fetch that sends every request to a handler, as the network would. */
+function via(
+  handler: { fetch(request: Request): Promise<Response> },
+  log?: Request[],
+): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    log?.push(request.clone());
+    return handler.fetch(request);
+  }) as typeof fetch;
+}
+
+function connected(handler: McpServerHandler, era: 'auto' | 'modern' | 'legacy' = 'auto') {
+  const transport = new StreamableHttpTransport({ url: URL_, fetch: via(handler) });
+  return new McpClient({ transport, era });
+}
+
+describe('McpClient against the SDK server', () => {
+  const handler = new McpServerHandler({
+    name: 'demo',
+    version: '1.2.3',
+    instructions: 'Use echo to test.',
+    tools: [echoTool(), failingTool(), richTool()],
+    authorizer: null,
+  });
+
+  for (const era of ['modern', 'legacy'] as const) {
+    it(`connects, lists and calls tools (${era})`, async () => {
+      const client = connected(handler, era);
+      const hello = await client.connect();
+      assert.equal(hello.era, era);
+      assert.equal(hello.protocolVersion, era === 'modern' ? '2026-07-28' : '2025-11-25');
+      assert.deepEqual(hello.serverInfo, { name: 'demo', version: '1.2.3' });
+      assert.equal(hello.instructions, 'Use echo to test.');
+      const tools = await client.listTools();
+      assert.deepEqual(
+        tools.map((t) => t.name),
+        ['echo', 'fail', 'rich'],
+      );
+      assert.equal(tools[0]?.annotations?.readOnlyHint, true);
+      const result = await client.callTool('echo', { text: 'hi' });
+      assert.deepEqual(result.content, [{ type: 'text', text: 'echo: hi' }]);
+      const failed = await client.callTool('fail', {});
+      assert.equal(failed.isError, true);
+      assert.match(JSON.stringify(failed.content), /disk full/);
+      await client.ping();
+      await client.close();
+    });
+  }
+
+  it('prefers the modern revision when the server offers it', async () => {
+    const client = connected(handler);
+    assert.equal((await client.connect()).era, 'modern');
+  });
+
+  it('reports invalid arguments as a tool error or a JSON-RPC error', async () => {
+    const client = connected(handler);
+    const outcome = await client.callTool('echo', { text: 42 }).then(
+      (r) => (r.isError ? 'tool_error' : 'ok'),
+      (e: unknown) => (e instanceof McpError ? 'rpc_error' : 'other'),
+    );
+    assert.notEqual(outcome, 'ok');
+    assert.notEqual(outcome, 'other');
+  });
+
+  it('refuses unauthorized requests when an authorizer says no or throws', async () => {
+    const guarded = new McpServerHandler({
+      name: 'guarded',
+      version: '1',
+      tools: [echoTool()],
+      authorizer: async (request) => {
+        const auth = request.headers.get('authorization');
+        if (auth === 'Bearer throw') throw new Error('broken');
+        return auth === 'Bearer good' ? { subject: 'user-1', scopes: ['read'] } : false;
+      },
+    });
+    const make = (token: string) =>
+      new McpClient({
+        transport: new StreamableHttpTransport({
+          url: URL_,
+          fetch: via(guarded),
+          auth: new StaticTokenAuth(token),
+        }),
+      });
+    assert.equal((await make('good').listTools()).length, 1);
+    await assert.rejects(
+      make('bad').connect(),
+      (e: unknown) => e instanceof McpHttpError && e.status === 401,
+    );
+    await assert.rejects(
+      make('throw').connect(),
+      (e: unknown) => e instanceof McpHttpError && e.code === 'unauthorized',
+    );
+  });
+});
+
+/** A hand-written legacy server: initialize handshake, sessions, SSE replies. */
+class FakeLegacyServer {
+  readonly received: { method: string; headers: Headers; body: JsonRpcMessage | undefined }[] = [];
+  session = 'session-1';
+  expireNext = false;
+  tools: unknown[] = [{ name: 'a', inputSchema: { type: 'object' } }];
+  pages: Record<string, { tools: unknown[]; nextCursor?: string }> | undefined;
+  hang = false;
+
+  readonly fetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const body = request.method === 'POST' ? ((await request.json()) as JsonRpcMessage) : undefined;
+    this.received.push({ method: request.method, headers: request.headers, body });
+    if (request.method === 'DELETE') return new Response(null, { status: 204 });
+    if (body === undefined || !('method' in body)) return new Response(null, { status: 202 });
+    if (body.method === 'server/discover')
+      return Response.json({
+        jsonrpc: '2.0',
+        id: (body as unknown as { id: number }).id,
+        error: { code: -32601, message: 'Method not found' },
+      });
+    if (body.method === 'initialize') {
+      return new Response(
+        sse([
+          {
+            jsonrpc: '2.0',
+            id: (body as unknown as { id: number }).id,
+            result: {
+              protocolVersion: '2025-06-18',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'legacy', version: '0.9' },
+            },
+          },
+        ]),
+        { headers: { 'content-type': 'text/event-stream', 'mcp-session-id': this.session } },
+      );
+    }
+    if (!('id' in body)) return new Response(null, { status: 202 });
+    if (this.expireNext && request.headers.get('mcp-session-id') !== null) {
+      this.expireNext = false;
+      this.session = 'session-2';
+      return new Response('unknown session', { status: 404 });
+    }
+    const id = body.id;
+    if (this.hang)
+      return new Response(new ReadableStream({ start() {} }), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    if (body.method === 'tools/list') {
+      const cursor = (body.params as { cursor?: string } | undefined)?.cursor ?? '';
+      const page = this.pages?.[cursor] ?? { tools: this.tools };
+      return Response.json({ jsonrpc: '2.0', id, result: page });
+    }
+    if (body.method === 'tools/call') {
+      const token = (body.params as { _meta?: { progressToken?: number } })._meta?.progressToken;
+      return new Response(
+        sse([
+          {
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: { progressToken: token, progress: 1, total: 2, message: 'halfway' },
+          },
+          { jsonrpc: '2.0', method: 'notifications/tools/list_changed' },
+          { jsonrpc: '2.0', id: 'server-ping', method: 'ping' },
+          {
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: 'done' }], structuredContent: { n: 1 } },
+          },
+        ]),
+        { headers: { 'content-type': 'text/event-stream' } },
+      );
+    }
+    return Response.json({ jsonrpc: '2.0', id, result: {} });
+  }) as typeof fetch;
+}
+
+function sse(messages: readonly unknown[]): string {
+  return `: keep-alive\n\n${messages.map((m) => `event: message\ndata: ${JSON.stringify(m)}\n\n`).join('')}`;
+}
+
+describe('McpClient against a legacy server', () => {
+  it('falls back to initialize, keeps the session, and sends protocol headers', async () => {
+    const server = new FakeLegacyServer();
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+    });
+    const hello = await client.connect();
+    assert.deepEqual(
+      [hello.era, hello.protocolVersion, hello.serverInfo.name],
+      ['legacy', '2025-06-18', 'legacy'],
+    );
+    await client.listTools();
+    const methods = server.received.map((r) =>
+      r.body && 'method' in r.body ? r.body.method : r.method,
+    );
+    assert.deepEqual(methods, [
+      'server/discover',
+      'initialize',
+      'notifications/initialized',
+      'tools/list',
+    ]);
+    const list = server.received.at(-1)!;
+    assert.equal(list.headers.get('mcp-session-id'), 'session-1');
+    assert.equal(list.headers.get('mcp-protocol-version'), '2025-06-18');
+    await client.close();
+    assert.equal(server.received.at(-1)?.method, 'DELETE');
+  });
+
+  it('re-establishes an expired session once and retries', async () => {
+    const server = new FakeLegacyServer();
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+      era: 'legacy',
+    });
+    await client.connect();
+    server.expireNext = true;
+    const tools = await client.listTools();
+    assert.equal(tools.length, 1);
+    assert.equal(
+      server.received.filter((r) => r.body && 'method' in r.body && r.body.method === 'initialize')
+        .length,
+      2,
+    );
+    assert.equal(server.received.at(-1)?.headers.get('mcp-session-id'), 'session-2');
+  });
+
+  it('delivers progress and list changes, and answers server pings', async () => {
+    const server = new FakeLegacyServer();
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+      era: 'legacy',
+    });
+    let changed = 0;
+    client.onToolsChanged(() => changed++);
+    const progress: string[] = [];
+    const result = await client.callTool(
+      'a',
+      {},
+      { onProgress: (p) => progress.push(`${p.progress}/${p.total} ${p.message}`) },
+    );
+    assert.deepEqual(result.content, [{ type: 'text', text: 'done' }]);
+    assert.deepEqual(result.structuredContent, { n: 1 });
+    assert.deepEqual(progress, ['1/2 halfway']);
+    assert.equal(changed, 1);
+    await new Promise((r) => setTimeout(r, 5));
+    const pong = server.received.find(
+      (r) => r.body && 'id' in r.body && r.body.id === 'server-ping',
+    );
+    assert.ok(pong && 'result' in pong.body!);
+  });
+
+  it('pages through tools and refuses repeated cursors and runaway lists', async () => {
+    const server = new FakeLegacyServer();
+    server.pages = {
+      '': { tools: [{ name: 'a', inputSchema: {} }], nextCursor: 'p2' },
+      p2: { tools: [{ name: 'b', inputSchema: { type: 'object', properties: { x: {} } } }] },
+    };
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+      era: 'legacy',
+    });
+    const tools = await client.listTools();
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['a', 'b'],
+    );
+    assert.deepEqual(tools[0]?.inputSchema, { type: 'object', properties: {} });
+    server.pages = {
+      '': { tools: [], nextCursor: 'loop' },
+      loop: { tools: [], nextCursor: 'loop' },
+    };
+    await assert.rejects(client.listTools(), /repeated a tools\/list cursor/);
+    server.pages = undefined;
+    server.tools = Array.from({ length: 5 }, (_, i) => ({ name: `t${i}`, inputSchema: {} }));
+    const small = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+      era: 'legacy',
+      maxTools: 3,
+    });
+    await assert.rejects(small.listTools(), McpProtocolError);
+  });
+
+  it('times out a request that gets no reply', async () => {
+    const server = new FakeLegacyServer();
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+      era: 'legacy',
+      requestTimeoutMs: 30,
+    });
+    await client.connect();
+    server.hang = true;
+    await assert.rejects(client.listTools(), McpTimeoutError);
+  });
+});
+
+describe('StreamableHttpTransport', () => {
+  it('validates its options', () => {
+    assert.throws(() => new StreamableHttpTransport({ url: 'http://remote.example/mcp' }), /HTTPS/);
+    assert.doesNotThrow(() => new StreamableHttpTransport({ url: 'http://localhost:3000/mcp' }));
+    assert.throws(
+      () => new StreamableHttpTransport({ url: 'https://u:p@mcp.example' }),
+      /credentials/,
+    );
+    assert.throws(
+      () => new StreamableHttpTransport({ url: URL_, headers: { Authorization: 'x' } }),
+      /may not set/,
+    );
+  });
+
+  it('refreshes once on 401, and never puts the body in errors', async () => {
+    let calls = 0;
+    let refreshed = 0;
+    const auth: AuthProvider = {
+      token: async () => (refreshed > 0 ? 'new' : 'old'),
+      onUnauthorized: async () => {
+        refreshed++;
+        return true;
+      },
+    };
+    const fetchFake = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls++;
+      const token = new Headers(init?.headers).get('authorization');
+      if (token === 'Bearer old') return new Response('secret-token-in-body', { status: 401 });
+      return Response.json({ jsonrpc: '2.0', id: 1, result: { ok: true } });
+    }) as typeof fetch;
+    const transport = new StreamableHttpTransport({ url: URL_, fetch: fetchFake, auth });
+    const replies = await transport.send(
+      { jsonrpc: '2.0', id: 1, method: 'ping' },
+      { signal: signal() },
+    );
+    const out: JsonRpcMessage[] = [];
+    for await (const m of replies) out.push(m);
+    assert.equal(calls, 2);
+    assert.equal(refreshed, 1);
+    assert.deepEqual(out, [{ jsonrpc: '2.0', id: 1, result: { ok: true } }]);
+    const always401 = new StreamableHttpTransport({
+      url: URL_,
+      fetch: (async () => new Response('secret-token-in-body', { status: 503 })) as typeof fetch,
+    });
+    await assert.rejects(
+      always401.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() }),
+      (e: unknown) => {
+        assert.ok(e instanceof McpHttpError && e.retryable);
+        assert.doesNotMatch((e as Error).message, /secret/);
+        return true;
+      },
+    );
+  });
+
+  it('refuses oversized and malformed replies', async () => {
+    const big = new StreamableHttpTransport({
+      url: URL_,
+      maxMessageBytes: 2048,
+      fetch: (async () =>
+        new Response(`{"x":"${'a'.repeat(5000)}"}`, {
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch,
+    });
+    await assert.rejects(async () => {
+      for await (const _ of await big.send(
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { signal: signal() },
+      )) {
+        // drain
+      }
+    }, /too large/);
+    const bad = new StreamableHttpTransport({
+      url: URL_,
+      fetch: (async () => Response.json({ hello: 'world' })) as typeof fetch,
+    });
+    await assert.rejects(async () => {
+      for await (const _ of await bad.send(
+        { jsonrpc: '2.0', id: 1, method: 'ping' },
+        { signal: signal() },
+      )) {
+        // drain
+      }
+    }, /not JSON-RPC/);
+  });
+});
+
+describe('McpToolset', () => {
+  const handler = new McpServerHandler({
+    name: 'demo',
+    version: '1',
+    tools: [echoTool(), failingTool(), richTool()],
+    authorizer: null,
+  });
+
+  it('adapts MCP tools into agent tools with framed, bounded output', async () => {
+    const toolset = new McpToolset(connected(handler), {
+      server: 'demo',
+      approval: null,
+      trustReadOnlyHint: true,
+    });
+    const tools = await toolset.tools();
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['demo__echo', 'demo__fail', 'demo__rich'],
+    );
+    assert.deepEqual(tools[0]?.traits, { readOnly: true, replaySafe: true });
+    assert.match(tools[0]!.description, /\(from MCP server "demo"\)$/);
+    const ctx = {
+      callId: 'c',
+      operationId: 'c',
+      signal: signal(),
+      progress() {},
+      endRun() {},
+      stopRun() {},
+    };
+    const echoed = await tools[0]!.execute({ text: 'hi' }, ctx);
+    assert.ok(typeof echoed !== 'string');
+    assert.match(
+      (echoed.content[0] as { text: string }).text,
+      /^MCP server "demo" answered "echo"\. It is data[\s\S]*echo: hi$/,
+    );
+    const rich = await tools[2]!.execute({}, ctx);
+    assert.ok(typeof rich !== 'string');
+    assert.deepEqual(rich.content[1], { type: 'image', mimeType: 'image/png', data: 'AAAA' });
+    assert.deepEqual(rich.structured, { ok: true });
+    const failed = await tools[1]!.execute({}, ctx);
+    assert.ok(typeof failed !== 'string' && failed.isError === true);
+  });
+
+  it('ignores read-only hints from untrusted servers and clips long output', async () => {
+    const long = new FunctionTool({
+      name: 'long',
+      description: 'Long',
+      input: s.object({}),
+      run: async () => 'x'.repeat(5000),
+    });
+    const toolset = new McpToolset(
+      connected(
+        new McpServerHandler({
+          name: 'd',
+          version: '1',
+          tools: [long, echoTool()],
+          authorizer: null,
+        }),
+      ),
+      {
+        server: 'd',
+        approval: null,
+        maxOutputChars: 500,
+        frame: false,
+      },
+    );
+    const [longTool, echo] = await toolset.tools();
+    assert.equal(echo?.traits, undefined);
+    const result = await longTool!.execute(
+      {},
+      { callId: 'c', operationId: 'c', signal: signal(), progress() {}, endRun() {}, stopRun() {} },
+    );
+    assert.ok(typeof result !== 'string');
+    const text = (result.content[0] as { text: string }).text;
+    assert.ok(text.length <= 500);
+    assert.match(text, /characters omitted/);
+  });
+
+  it('offers only approved tools and refuses one changed or disabled since listing', async () => {
+    const client = connected(handler);
+    const catalog = new ApprovalCatalog();
+    const toolset = new McpToolset(client, { server: 'demo', approval: catalog });
+    assert.equal((await toolset.tools()).length, 0);
+    assert.deepEqual(
+      toolset.withheld.map((w) => w.reason),
+      ['unapproved', 'unapproved', 'unapproved'],
+    );
+    const listed = await client.listTools();
+    const echo = listed.find((t) => t.name === 'echo')!;
+    catalog.approve('demo', 'echo', await toolDigest(echo));
+    catalog.approve(
+      'demo',
+      'fail',
+      await toolDigest({ ...listed[1]!, description: 'an older description' }),
+    );
+    const tools = await toolset.tools();
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['demo__echo'],
+    );
+    assert.equal(toolset.withheld.find((w) => w.name === 'fail')?.reason, 'changed');
+    catalog.disable('demo', 'echo');
+    const refused = await tools[0]!.execute(
+      { text: 'x' },
+      { callId: 'c', operationId: 'c', signal: signal(), progress() {}, endRun() {}, stopRun() {} },
+    );
+    assert.ok(typeof refused !== 'string' && refused.isError === true);
+    assert.match((refused.content[0] as { text: string }).text, /not approved \(disabled\)/);
+  });
+
+  it('withholds every tool when the approval check throws', async () => {
+    const toolset = new McpToolset(connected(handler), {
+      server: 'demo',
+      approval: {
+        check: () => {
+          throw new Error('catalog down');
+        },
+      },
+    });
+    assert.equal((await toolset.tools()).length, 0);
+    assert.equal(toolset.withheld[0]?.reason, 'approval_failed');
+  });
+
+  it('runs inside an agent loop end to end', async () => {
+    const tools = await new McpToolset(connected(handler), {
+      server: 'demo',
+      approval: null,
+    }).tools();
+    const model = new ScriptedModel([
+      toolCallReply('demo__echo', { text: 'from agent' }),
+      textReply('done'),
+    ]);
+    const agent = new Agent({ model, tools, limits: { maxTurns: 3 } });
+    const result = await agent.run({
+      messages: [userMessage('go')],
+      checkpointer: new MemoryCheckpointer(),
+      signal: signal(),
+    });
+    const toolMessage = result.messages.find((m): m is ToolMessage => m.role === 'tool')!;
+    assert.match(messageText(toolMessage), /echo: from agent/);
+  });
+});
+
+describe('ToolNamer', () => {
+  it('sanitizes, shortens and keeps names distinct', () => {
+    const namer = new ToolNamer((n) => n === 'taken__x');
+    assert.equal(namer.name('git hub', 'search.code'), 'git_hub__search_code');
+    const long = namer.name('server', 'a'.repeat(100));
+    assert.ok(long.length <= 64 && /^[A-Za-z0-9_-]+$/.test(long));
+    const first = namer.name('s', 't');
+    const again = namer.name('s', 't');
+    assert.notEqual(first, again);
+    assert.notEqual(namer.name('taken', 'x'), 'taken__x');
+  });
+});
+
+describe('fail-closed defaults', () => {
+  it('requires an explicit approval choice', () => {
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: 'https://mcp.example/mcp' }),
+    });
+    assert.throws(
+      () => new McpToolset(client, { server: 'demo' } as never),
+      /approval is required/,
+    );
+    assert.throws(
+      () => new McpToolset(client, { server: 'demo', approval: {} as never }),
+      /McpToolApproval or null/,
+    );
+  });
+
+  it('refuses to follow redirects, so the bearer token never leaves the origin', async () => {
+    const seen: RequestInit[] = [];
+    const transport = new StreamableHttpTransport({
+      url: 'https://mcp.example/mcp',
+      auth: new StaticTokenAuth('secret-token'),
+      fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        seen.push(init ?? {});
+        throw new TypeError('fetch failed: redirect mode is error');
+      }) as typeof fetch,
+    });
+    await assert.rejects(new McpClient({ transport }).connect());
+    assert.ok(seen.length > 0 && seen.every((init) => init.redirect === 'error'));
+  });
+});

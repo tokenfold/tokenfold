@@ -26,10 +26,13 @@
       "path": "packages/skills"
     },
     {
-      "path": "packages/evals"
+      "path": "packages/runtime"
     },
     {
-      "path": "packages/runtime"
+      "path": "packages/mcp"
+    },
+    {
+      "path": "packages/evals"
     },
     {
       "path": "packages/quickjs"

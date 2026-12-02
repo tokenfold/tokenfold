@@ -44,6 +44,9 @@ importers:
 
   examples/agent:
     dependencies:
+      '@modelcontextprotocol/server':
+        specifier: 'catalog:'
+        version: 2.4.0
       '@tokenfold/agent':
         specifier: workspace:*
         version: link:../../packages/agent
@@ -53,6 +56,9 @@ importers:
       '@tokenfold/harness':
         specifier: workspace:*
         version: link:../../packages/harness
+      '@tokenfold/mcp':
+        specifier: workspace:*
+        version: link:../../packages/mcp
       '@tokenfold/policy':
         specifier: workspace:*
         version: link:../../packages/policy

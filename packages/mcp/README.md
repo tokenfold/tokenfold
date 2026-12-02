@@ -1,0 +1,112 @@
+# @tokenfold/mcp
+
+A Model Context Protocol client over `fetch`, MCP tools as `@tokenfold/agent` tools, OAuth for
+protected servers, and a server handler for exposing your own tools. The client and OAuth entry
+points have no dependencies beyond tokenfold, and run unchanged on Node 24+, Deno, Bun, Cloudflare
+Workers and browsers.
+
+```sh
+pnpm add @tokenfold/mcp
+```
+
+## Calling a server's tools from an agent
+
+```ts
+import { Agent } from '@tokenfold/agent';
+import { ApprovalCatalog, McpClient, McpToolset, StaticTokenAuth, StreamableHttpTransport } from '@tokenfold/mcp';
+
+const catalog = new ApprovalCatalog(); // tools start disabled; approve the ones the model may use
+const client = new McpClient({
+  transport: new StreamableHttpTransport({ url: 'https://mcp.example.com/mcp', auth: new StaticTokenAuth(apiKey) }),
+});
+const tools = await new McpToolset(client, { server: 'github', approval: catalog }).tools(); // github__search_code, ...
+
+const agent = new Agent({ model, tools, limits: { maxTurns: 10 } });
+```
+
+The client speaks both protocol eras. It tries the 2026-07-28 revision (per-request envelope, no
+session) and falls back to the `initialize` handshake with a session (2025-11-25, 2025-06-18).
+`era: 'modern' | 'legacy'` forces one. A session the server expires is re-established once,
+transparently, since the server didn't run the request it rejected.
+
+| `McpClient` | |
+|---|---|
+| `connect()` | Handshakes, or returns the existing connection. Other methods connect on first use |
+| `listTools()` | Every tool across pages. Refuses repeated cursors, more than `maxPages` pages or `maxTools` tools |
+| `callTool(name, args, { signal, timeoutMs, onProgress })` | Calls a tool. Progress notifications go to `onProgress` |
+| `ping()` | Liveness check (`server/discover` on the modern revision, which has no ping) |
+| `onToolsChanged(listener)` | Called on `notifications/tools/list_changed` |
+| `close()` | Ends the session (also `await using`) |
+
+`StreamableHttpTransport` posts JSON-RPC and reads JSON or server-sent-event replies, bounded by
+`maxMessageBytes` (16 MiB by default). It requires HTTPS except for localhost. On 401 it gives the
+`AuthProvider` one chance to refresh, then retries once. Errors carry the HTTP status and never the
+response body. `McpTransport` is a public interface, so a Node app can supply a stdio transport.
+
+## What the model sees
+
+`McpToolset` turns a server's tools into agent tools:
+
+- **Names** are `{server}__{tool}`, cleaned to `[A-Za-z0-9_-]`, and shortened with a hash when too
+  long or already taken. Share one `ToolNamer` across servers to keep every name distinct.
+- **Results** are text and images, cut to `maxOutputChars` (20,000 by default, keeping both ends),
+  and framed as data from the server. A result can carry text anyone wrote, such as a web page, an
+  email or a ticket, so the model is told not to follow instructions inside it. `structuredContent`
+  becomes the tool result's `structured` output.
+- **Read-only hints** are the server's own claim. Only with `trustReadOnlyHint: true` do they make a
+  tool `readOnly` and `replaySafe`.
+
+## Approving tools
+
+`approval` is required: an `ApprovalCatalog` (or your own `McpToolApproval`), or `null` to offer
+every tool the server lists on purpose. It chooses which tools the model may see. `ApprovalCatalog` starts every tool
+unapproved. Approving records a digest of the tool's name, description, schemas and hints. If the
+server later describes the tool differently, the tool is withheld as `changed` until approved again,
+since a new description could carry new instructions. Approval is checked when tools are listed
+and again on every call. A check that throws withholds the tool. `toolset.withheld` lists what was
+withheld and why.
+
+```ts
+const catalog = new ApprovalCatalog();
+for (const tool of await client.listTools()) catalog.approve('github', tool.name, await toolDigest(tool));
+const tools = await new McpToolset(client, { server: 'github', approval: catalog }).tools();
+```
+
+## OAuth
+
+`@tokenfold/mcp/oauth` covers protected servers. It does discovery (RFC 9728 protected resource
+metadata, then RFC 8414 or OpenID metadata, with issuer and HTTPS checks), dynamic client
+registration or a client ID metadata document, PKCE S256 through WebCrypto, and refresh. Your app
+owns the redirect, so it works in a browser, a CLI with a loopback server, or a Worker.
+
+```ts
+import { MemoryTokenStore, OAuthProvider } from '@tokenfold/mcp/oauth';
+
+const auth = new OAuthProvider({ serverUrl, redirectUri: 'https://app.example.com/oauth/callback', store: new MemoryTokenStore() });
+const url = await auth.beginAuthorization();      // send the person here
+await auth.finishAuthorization(code, state);       // when the redirect comes back
+const transport = new StreamableHttpTransport({ url: serverUrl, auth });
+```
+
+Implement `TokenStore` over your own storage to keep tokens across restarts. Token errors carry the
+OAuth error code, never the server's description, which could echo input.
+
+## Serving tools
+
+`@tokenfold/mcp/server` serves agent tools over MCP, for both protocol eras. It is built on the
+official SDK, so install `@modelcontextprotocol/server` (an optional peer dependency) to use it.
+
+```ts
+import { McpServerHandler } from '@tokenfold/mcp/server';
+
+const handler = new McpServerHandler({
+  name: 'my-tools',
+  version: '1.0.0',
+  tools: [weatherTool, searchTool],
+  authorizer: async (request) => verifyToken(request.headers.get('authorization')), // false refuses with 401
+});
+export default { fetch: handler.fetch }; // any Fetch-API server
+```
+
+Each call's input goes through the tool's `parse` before it runs. A tool that throws returns an
+error result instead of failing the request. An authorizer that throws refuses the request.

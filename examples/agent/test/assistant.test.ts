@@ -21,11 +21,19 @@ describe('example assistant', () => {
       [
         ['skill', 'allow', 'permitted'],
         ['read_file', 'allow', 'permitted'],
+        ['tracker__lookup_issue', 'allow', 'permitted'],
         ['read_file', 'deny', 'forbidden'],
         ['write_file', 'allow', 'approved'],
       ],
     );
-    assert.deepEqual(await DecisionLog.verify(assistant.records()), { ok: true, count: 4 });
+    assert.deepEqual(await DecisionLog.verify(assistant.records()), { ok: true, count: 5 });
+
+    // mcp: the tracker answered over MCP, framed as data from that server.
+    const issue = result.added.find((m) => m.role === 'tool' && m.callId === 'c2b');
+    assert.match(
+      messageText(issue!),
+      /data from that server[\s\S]*ISSUE-12: uploads fail on flaky networks/,
+    );
 
     // telemetry: a run span, its turns, model calls and tool calls.
     await assistant.tracer.flush();

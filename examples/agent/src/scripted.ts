@@ -1,5 +1,6 @@
 // A scripted model that plays the part of a real one, so the example runs offline and in tests.
-// It loads the skill, reads the changelog, tries to read a secret (which policy refuses), writes
+// It loads the skill, reads the changelog, looks up an issue on the MCP tracker, tries to read a
+// secret (which policy refuses), writes
 // the release notes (which policy sends for approval), and answers.
 
 import type { AssistantMessage } from '@tokenfold/ai';
@@ -22,6 +23,7 @@ export function scriptedModel(): ScriptedModel {
     [
       call('c1', 'skill', { name: 'release-notes' }),
       call('c2', 'read_file', { path: 'CHANGES.md' }),
+      call('c2b', 'tracker__lookup_issue', { id: 'ISSUE-12' }),
       call('c3', 'read_file', { path: 'secrets/api-key.txt' }),
       call('c4', 'write_file', { path: 'RELEASE_NOTES.md', content: RELEASE_NOTES }),
       textReply('I wrote RELEASE_NOTES.md with one added, one fixed and one changed entry.', {

@@ -135,6 +135,29 @@ describe('SseDecoder', () => {
     }, /exceeded 10/);
   });
 
+  it('stops a read that stalls when the signal aborts', async () => {
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode('data: first\n\n'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const controller = new AbortController();
+    const seen: string[] = [];
+    const reading = (async () => {
+      for await (const event of new SseDecoder().decode(stalled, controller.signal)) {
+        seen.push(event.data);
+        setTimeout(() => controller.abort(new Error('give up')), 10);
+      }
+    })();
+    await assert.rejects(reading, /give up/);
+    assert.deepEqual(seen, ['first']);
+    assert.equal(cancelled, true);
+  });
+
   it('cancels the body when the consumer stops early', async () => {
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({

@@ -2,7 +2,7 @@
   "name": "@tokenfold-examples/agent",
   "private": true,
   "version": "0.0.0",
-  "description": "An assistant that edits files, built from every tokenfold package. Runs offline with a scripted model, or against Workers AI.",
+  "description": "An assistant that writes release notes, built from every tokenfold package. Runs offline with a scripted model, or against Workers AI.",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -19,6 +19,8 @@
     "@tokenfold/schema": "workspace:*",
     "@tokenfold/skills": "workspace:*",
     "@tokenfold/telemetry": "workspace:*",
-    "@tokenfold/util": "workspace:*"
+    "@tokenfold/util": "workspace:*",
+    "@tokenfold/mcp": "workspace:*",
+    "@modelcontextprotocol/server": "catalog:"
   }
 }

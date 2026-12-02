@@ -1,0 +1,53 @@
+{
+  "name": "@tokenfold/mcp",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "A fetch-only Model Context Protocol client (Streamable HTTP), MCP tools as agent tools with an approval catalog, OAuth with PKCE, and a server handler built on the official SDK.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./oauth": "./src/oauth.ts",
+    "./server": "./src/server.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./oauth": {
+        "types": "./dist/oauth.d.ts",
+        "default": "./dist/oauth.js"
+      },
+      "./server": {
+        "types": "./dist/server.d.ts",
+        "default": "./dist/server.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/util": "workspace:*"
+  },
+  "peerDependencies": {
+    "@modelcontextprotocol/server": "^2.4.0"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/server": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/server": "catalog:",
+    "@tokenfold/schema": "workspace:*"
+  }
+}

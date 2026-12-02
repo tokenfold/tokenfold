@@ -2,7 +2,7 @@
 
 | Example | Shows |
 |---|---|
-| [agent](agent) | An assistant that writes release notes, built from ai, agent, harness, runtime, skills, policy and telemetry |
+| [agent](agent) | An assistant that writes release notes, built from ai, agent, harness, runtime, skills, mcp, policy and telemetry |
 | [evals](evals) | An eval suite over that assistant, scoring its tool use and the file it wrote |
 
 Both run offline with a scripted model:
@@ -20,7 +20,7 @@ model through Cloudflare's AI REST API. Set `CF_MODEL` to choose another, such a
 What the agent example does, in one prompt:
 
 1. Loads the `release-notes` skill, which is listed in the system prompt.
-2. Reads `CHANGES.md`.
+2. Reads `CHANGES.md`, and looks up an issue on an issue tracker served over MCP.
 3. Tries to read `secrets/api-key.txt`, which policy forbids.
 4. Writes `RELEASE_NOTES.md`, which policy sends to the approver first.
 5. Answers.

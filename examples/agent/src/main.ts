@@ -40,7 +40,7 @@ for (const message of result.added) {
 
 console.log('\nPolicy decisions:');
 for (const record of assistant.records()) {
-  console.log(`  ${record.final.padEnd(5)} ${record.request.tool.padEnd(11)} ${record.finalCode}`);
+  console.log(`  ${record.final.padEnd(5)} ${record.request.tool.padEnd(22)} ${record.finalCode}`);
 }
 
 console.log(

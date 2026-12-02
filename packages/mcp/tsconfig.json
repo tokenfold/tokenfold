@@ -1,0 +1,22 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"],
+  "references": [
+    {
+      "path": "../util"
+    },
+    {
+      "path": "../schema"
+    },
+    {
+      "path": "../ai"
+    },
+    {
+      "path": "../agent"
+    }
+  ]
+}
