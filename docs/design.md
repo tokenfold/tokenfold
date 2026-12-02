@@ -395,6 +395,8 @@ Changes from the earlier sketch, made while building:
 - `trialFromMessages` is a function, not a static-only class.
 - The error class is `EvalsError`, since `EvalError` is a JavaScript global.
 - `ablate` returns both reports with the comparison.
+- `Trial.artifacts` carries what a run produced besides its messages, for scorers that check
+  effects rather than words.
 - `Comparison` names the arms and says why a lift was withheld.
 
 ### `@tokenfold/policy`

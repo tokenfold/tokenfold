@@ -18,6 +18,12 @@ dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and 
 | `@tokenfold/mcp` | planned | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
 | [`@tokenfold/quickjs`](packages/quickjs) | ready | A QuickJS script engine for code mode |
 
+## Examples
+
+[examples/agent](examples/agent) is an assistant built from every package that runs offline with a
+scripted model, or against Workers AI with `CF_ACCOUNT_ID` and `CF_API_TOKEN` set.
+[examples/evals](examples/evals) runs an eval suite over it. See [examples/README.md](examples/README.md).
+
 The design is in [docs/design.md](docs/design.md). Contributor rules are in [AGENTS.md](AGENTS.md).
 
 ## Development

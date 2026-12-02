@@ -1,7 +1,9 @@
 {
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "composite": false,
     "declaration": false,
     "declarationMap": false,
@@ -9,5 +11,9 @@
     "sourceMap": false,
     "noEmit": true
   },
-  "include": ["packages/*/test/**/*.ts", "scripts/**/*.ts", "examples/**/*.ts"]
+  "include": [
+    "examples/**/*.ts",
+    "packages/*/test/**/*.ts",
+    "scripts/**/*.ts"
+  ]
 }

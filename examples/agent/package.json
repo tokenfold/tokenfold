@@ -1,0 +1,24 @@
+{
+  "name": "@tokenfold-examples/agent",
+  "private": true,
+  "version": "0.0.0",
+  "description": "An assistant that edits files, built from every tokenfold package. Runs offline with a scripted model, or against Workers AI.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/harness": "workspace:*",
+    "@tokenfold/policy": "workspace:*",
+    "@tokenfold/runtime": "workspace:*",
+    "@tokenfold/schema": "workspace:*",
+    "@tokenfold/skills": "workspace:*",
+    "@tokenfold/telemetry": "workspace:*",
+    "@tokenfold/util": "workspace:*"
+  }
+}

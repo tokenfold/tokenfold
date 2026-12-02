@@ -38,6 +38,11 @@ export interface Trial {
   readonly ms?: number;
   /** How the run ended, such as `complete` or `limit`. */
   readonly end?: string;
+  /**
+   * What the run produced besides its messages (a file it wrote, a record it created), for
+   * scorers that check effects rather than words. Not included in reports.
+   */
+  readonly artifacts?: Readonly<Record<string, Json>>;
 }
 
 /** Declarative checks a case can carry. */

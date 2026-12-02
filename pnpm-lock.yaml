@@ -42,6 +42,72 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
+  examples/agent:
+    dependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
+      '@tokenfold/harness':
+        specifier: workspace:*
+        version: link:../../packages/harness
+      '@tokenfold/policy':
+        specifier: workspace:*
+        version: link:../../packages/policy
+      '@tokenfold/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../../packages/schema
+      '@tokenfold/skills':
+        specifier: workspace:*
+        version: link:../../packages/skills
+      '@tokenfold/telemetry':
+        specifier: workspace:*
+        version: link:../../packages/telemetry
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../../packages/util
+
+  examples/evals:
+    dependencies:
+      '@tokenfold-examples/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
+      '@tokenfold/evals':
+        specifier: workspace:*
+        version: link:../../packages/evals
+      '@tokenfold/harness':
+        specifier: workspace:*
+        version: link:../../packages/harness
+      '@tokenfold/policy':
+        specifier: workspace:*
+        version: link:../../packages/policy
+      '@tokenfold/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../../packages/schema
+      '@tokenfold/skills':
+        specifier: workspace:*
+        version: link:../../packages/skills
+      '@tokenfold/telemetry':
+        specifier: workspace:*
+        version: link:../../packages/telemetry
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../../packages/util
+
   packages/agent:
     dependencies:
       '@tokenfold/ai':

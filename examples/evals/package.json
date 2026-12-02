@@ -1,0 +1,26 @@
+{
+  "name": "@tokenfold-examples/evals",
+  "private": true,
+  "version": "0.0.0",
+  "description": "An eval suite over the example assistant.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/harness": "workspace:*",
+    "@tokenfold/policy": "workspace:*",
+    "@tokenfold/runtime": "workspace:*",
+    "@tokenfold/schema": "workspace:*",
+    "@tokenfold/skills": "workspace:*",
+    "@tokenfold/telemetry": "workspace:*",
+    "@tokenfold/util": "workspace:*",
+    "@tokenfold/evals": "workspace:*",
+    "@tokenfold-examples/agent": "workspace:*"
+  }
+}

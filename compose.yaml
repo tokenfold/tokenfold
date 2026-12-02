@@ -16,21 +16,21 @@ services:
   node24:
     <<: *test
     image: node:24-slim
-    command: ["sh", "-c", "node --test 'packages/*/test/*.test.ts'"]
+    command: ["sh", "-c", "node --test 'packages/*/test/*.test.ts' 'examples/*/test/*.test.ts'"]
 
   node26:
     <<: *test
     image: node:26-slim
-    command: ["sh", "-c", "node --test 'packages/*/test/*.test.ts'"]
+    command: ["sh", "-c", "node --test 'packages/*/test/*.test.ts' 'examples/*/test/*.test.ts'"]
 
   bun:
     <<: *test
     image: oven/bun:1.4.5-slim
-    command: ["sh", "-c", "bun test packages/*/test"]
+    command: ["sh", "-c", "bun test packages/*/test examples/*/test"]
 
   deno:
     <<: *test
     image: denoland/deno:2.9.8
     environment:
       DENO_DIR: /tmp/deno
-    command: ["sh", "-c", "deno test --allow-read packages/*/test"]
+    command: ["sh", "-c", "deno test --allow-read packages/*/test examples/*/test"]
