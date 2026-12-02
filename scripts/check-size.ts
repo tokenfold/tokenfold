@@ -14,6 +14,13 @@ const entries: readonly Entry[] = [
   { name: '@tokenfold/util', path: 'packages/util/src/index.ts', budgetKb: 4 },
   { name: '@tokenfold/schema', path: 'packages/schema/src/index.ts', budgetKb: 14 },
   { name: '@tokenfold/schema/formats', path: 'packages/schema/src/formats.ts', budgetKb: 3 },
+  { name: '@tokenfold/ai', path: 'packages/ai/src/index.ts', budgetKb: 6 },
+  {
+    name: '@tokenfold/ai/cloudflare',
+    path: 'packages/ai/src/providers/cloudflare.ts',
+    budgetKb: 8,
+  },
+  { name: '@tokenfold/ai/openai', path: 'packages/ai/src/providers/openai.ts', budgetKb: 7 },
 ];
 
 const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} kB`.padStart(9);

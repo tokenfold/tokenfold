@@ -223,73 +223,28 @@ model output needs it.
 
 ### `@tokenfold/ai`
 
-Based on felix `ai`, using pi's content model. `Model` is the only port. Providers extend
-`BaseModel`; cross-cutting behavior is a decorator.
+In progress. The core and the Cloudflare and OpenAI-compatible providers are built. Changes from the
+earlier sketch:
+- Message helpers are functions (`parseMessage`, `userMessage`, `messageText`, `toolCalls`,
+  `forModel`, `parseToolArguments`), not a static-only class.
+- `Conversation.complete` became `complete()`.
+- Cloudflare's AI REST API is the first provider, as `CloudflareAiModel` (Workers AI and AI Gateway).
 
 ```ts
-export type Part =
-  | { type: 'text'; text: string }
-  | { type: 'image'; mimeType: string; data: string }
-  | { type: 'reasoning'; text: string; signature?: string; redacted?: string }
-  | { type: 'tool_call'; id: CallId; name: string; arguments: Json; argumentsError?: string };
-export type UserMessage = { role: 'user'; content: Part[] };
-export type AssistantMessage = { role: 'assistant'; content: Part[]; stopReason?: StopReason; model?: string; replay?: { provider: string; data: Json } };
-export type ToolMessage = { role: 'tool'; callId: CallId; content: Part[]; isError?: boolean };
-export type Message = UserMessage | AssistantMessage | ToolMessage;
-export type StopReason = 'stop' | 'tool_calls' | 'length' | 'refusal';
-export interface ToolSpec { name: string; description: string; parameters: JsonObject; strict?: 'prefer' | 'require' }
-export interface ModelRequest { system?: string; messages: readonly Message[]; tools?: readonly ToolSpec[];
-  toolChoice?: 'auto' | 'none' | 'required' | { name: string }; signal: AbortSignal;
-  reasoning?: ReasoningLevel; maxOutputTokens?: number; temperature?: number; cacheKey?: string; cache?: false }
-export interface Usage { inputTokens: number; outputTokens: number; cachedInputTokens?: number;
-  cacheWriteTokens?: number; cacheWriteLongTokens?: number; reasoningTokens?: number }
-export type ModelEvent =
-  | { type: 'text' | 'reasoning'; index: number; text: string }
-  | { type: 'tool_call_delta'; index: number; id?: CallId; name: string; text: string }
-  | { type: 'usage'; usage: Usage }
-  | { type: 'done'; message: AssistantMessage; usage?: Usage };                 // always the last event
-
-export interface Model {
-  readonly id: string; readonly provider: string; readonly info: ModelInfo;
-  stream(request: ModelRequest): AsyncIterable<ModelEvent>;
-}
-
-/** Shared provider machinery: option validation, abort, bounded body reads, error mapping, event assembly. */
-export abstract class BaseModel implements Model {
-  protected constructor(o: BaseModelOptions);                                  // { model, info?, fetch?, headers?, baseUrl?, onPayload?, maxEventBytes? }
-  stream(request: ModelRequest): AsyncIterable<ModelEvent>;
-  protected abstract buildRequest(request: ModelRequest): Request;
-  protected abstract parse(response: Response, request: ModelRequest): AsyncIterable<ModelEvent>;
-  protected mapError(response: Response): Promise<ProviderError>;
-}
-
-// Decorators. Each implements Model and wraps another Model.
-export class RetryingModel implements Model { constructor(inner: Model, o?: { maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number; clock?: Clock }) }  // retries only before the first event
-export class TimeoutModel implements Model { constructor(inner: Model, o: { firstEventMs?: number; idleMs?: number }) }
-export class FallbackModel implements Model { constructor(models: readonly Model[]) }                                    // next model only before the first event
-
-export class Conversation { static complete(model: Model, request: ModelRequest, observer?: (e: ModelEvent) => void): Promise<{ message: AssistantMessage; usage?: Usage }> }
-export class MessageCodec { static parse(value: unknown): Message; static text(message: Message): string; static toolCalls(message: AssistantMessage): ToolCallPart[] }
-export interface ModelInfo { contextWindow?: number; maxOutputTokens?: number; vision?: boolean; reasoning?: boolean; pricing?: Pricing }
-export interface Pricing { input: number; output: number; cachedInput?: number; cacheWrite?: number; cacheWriteLong?: number; tiers?: PricingTier[] }  // USD per million tokens
+export interface Model { readonly id: string; readonly provider: string; readonly info: ModelInfo; stream(r: ModelRequest): AsyncIterable<ModelEvent> }
+export abstract class BaseModel implements Model { protected abstract request(r): ProviderRequest; protected abstract parse(body, r): AsyncIterable<ModelEvent>; protected mapError(res): Promise<ProviderError> }
+export class RetryingModel, TimeoutModel, FallbackModel implements Model;   // decorators; retry and fallback only before the first event
+export function complete(model, request, observer?): Promise<{ message: AssistantMessage; usage?: Usage }>;
 export function cost(usage: Usage, pricing: Pricing): number;
-
-export class ProviderError extends TokenfoldError { readonly provider: string; readonly status?: number; readonly retryable: boolean; readonly retryAfterMs?: number }
-export class ContextOverflowError extends ProviderError {}
-export class RateLimitError extends ProviderError {}
-export class AuthenticationError extends ProviderError {}
+export class ProviderError, AuthenticationError, RateLimitError, ContextOverflowError, InvalidResponseError, ModelTimeoutError;
+// '/cloudflare': CloudflareAiModel (AI REST API /ai/v1/chat/completions; gateway cf-aig-* options; x-session-affinity), gatewayHeaders
+// '/openai':     ChatCompletionsModel (any OpenAI-compatible server), OpenAIChatModel
+// '/sse':        SseDecoder
+// '/testing':    ScriptedModel, textReply, toolCallReply, modelConformance
 ```
 
-Provider subpaths. Each class extends `BaseModel` and passes the shared `/testing` conformance suite.
-
-| Subpath | Class | Notes |
-|---|---|---|
-| `/anthropic` | `AnthropicModel` | Messages API with SSE; cache breakpoints, thinking, signatures |
-| `/openai` | `OpenAIResponsesModel`, `ChatCompletionsModel` | Chat Completions also covers any compatible endpoint: OpenRouter, vLLM, Ollama, Groq and others |
-| `/google` | `GeminiModel` | Gemini API with SSE |
-| `/bedrock` | `BedrockModel` | Converse stream; `SigV4Signer` and `EventStreamDecoder` are in the package |
-| `/sse` | `SseDecoder` | `new SseDecoder({ maxEventBytes }).decode(body): AsyncIterable<SseEvent>` |
-| `/testing` | `ScriptedModel`, `RecordingModel`, `ReplayModel`, `modelConformance(factory)` | Fake models and the shared conformance suite |
+Next: `/anthropic` (Messages API), `/google` (Gemini), `/bedrock` (Converse with in-package SigV4),
+and `OpenAIResponsesModel`.
 
 ### `@tokenfold/agent`
 

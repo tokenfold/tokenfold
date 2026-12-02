@@ -1,0 +1,180 @@
+import { type JsonObject, requireString } from '@tokenfold/util';
+import {
+  AuthenticationError,
+  ContextOverflowError,
+  ProviderError,
+  RateLimitError,
+} from './errors.ts';
+import { SseDecoder } from './sse.ts';
+import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
+
+export interface BaseModelOptions {
+  /** The model id as the provider names it. */
+  model: string;
+  /** What the application knows about the model (context window, pricing, vision). */
+  info?: ModelInfo;
+  /** The `fetch` to use. Defaults to the global one. */
+  fetch?: typeof fetch;
+  /** Extra request headers. Credentials are set by the provider class and may not appear here. */
+  headers?: Readonly<Record<string, string>>;
+  /** Sees each request body just before it is sent; return a body to send that instead. */
+  onPayload?: (payload: JsonObject) => JsonObject | undefined | Promise<JsonObject | undefined>;
+  /** Largest streamed event accepted. Defaults to 4 MiB. */
+  maxEventBytes?: number;
+}
+
+/** What a provider sends: where, with which headers, and the JSON body. */
+export interface ProviderRequest {
+  readonly url: string;
+  readonly headers: Headers;
+  readonly body: JsonObject;
+}
+
+const FORBIDDEN_HEADERS = /^(authorization|cookie|proxy-authorization|x-api-key)$/i;
+const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
+const MAX_ERROR_BODY = 16 * 1024;
+const OVERFLOW =
+  /context.{0,20}(length|window|limit)|too many tokens|maximum context|prompt is too long|input is too long|exceeds? .{0,30}(context|token limit)/i;
+
+/**
+ * Shared provider machinery: option checks, request building, abort, bounded streaming and HTTP
+ * error mapping. A provider supplies `request` (what to send) and `parse` (how to read the stream).
+ */
+export abstract class BaseModel implements Model {
+  readonly id: string;
+  readonly info: ModelInfo;
+  abstract readonly provider: string;
+  protected readonly sse: SseDecoder;
+  readonly #fetch: typeof fetch;
+  readonly #headers: Readonly<Record<string, string>>;
+  readonly #onPayload: BaseModelOptions['onPayload'];
+
+  protected constructor(options: BaseModelOptions) {
+    this.id = requireString(options.model?.trim(), 'model', { maxLength: 256 });
+    this.info = options.info ?? {};
+    this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
+    for (const name of Object.keys(options.headers ?? {})) {
+      if (FORBIDDEN_HEADERS.test(name)) {
+        throw new TypeError(`headers may not set ${name}; credentials are passed as options.`);
+      }
+    }
+    this.#headers = { ...options.headers };
+    this.#onPayload = options.onPayload;
+    this.sse = new SseDecoder(
+      options.maxEventBytes === undefined ? {} : { maxEventBytes: options.maxEventBytes },
+    );
+  }
+
+  async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+    if (!(request.signal instanceof AbortSignal))
+      throw new TypeError('request.signal is required.');
+    request.signal.throwIfAborted();
+    const built = await this.request(request);
+    for (const [name, value] of Object.entries(this.#headers)) {
+      if (!built.headers.has(name)) built.headers.set(name, value);
+    }
+    const body = (await this.#onPayload?.(built.body)) ?? built.body;
+    let response: Response;
+    try {
+      response = await this.#fetch(built.url, {
+        method: 'POST',
+        headers: built.headers,
+        body: JSON.stringify(body),
+        signal: request.signal,
+      });
+    } catch (cause) {
+      request.signal.throwIfAborted();
+      // Transport failures are retryable; their details stay in `cause`, out of the message.
+      throw new ProviderError(this.provider, 'network', `${this.provider}: the request failed.`, {
+        retryable: true,
+        cause,
+      });
+    }
+    if (!response.ok) throw await this.mapError(response);
+    if (response.body === null) {
+      throw new ProviderError(
+        this.provider,
+        'invalid_response',
+        `${this.provider}: no response body.`,
+      );
+    }
+    yield* this.parse(response.body, request);
+  }
+
+  /** What to send for a request. */
+  protected abstract request(request: ModelRequest): ProviderRequest | Promise<ProviderRequest>;
+
+  /** Reads the response stream into events, ending with exactly one `done`. */
+  protected abstract parse(
+    body: ReadableStream<Uint8Array>,
+    request: ModelRequest,
+  ): AsyncIterable<ModelEvent>;
+
+  /** The error for a failed HTTP response. Reads at most 16 KiB of the body, only to classify it. */
+  protected async mapError(response: Response): Promise<ProviderError> {
+    const status = response.status;
+    const text = await readBounded(response, MAX_ERROR_BODY);
+    const retryAfterMs = parseRetryAfter(response.headers);
+    const options = { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
+    if (status === 401 || status === 403) return new AuthenticationError(this.provider, options);
+    if (status === 429) return new RateLimitError(this.provider, options);
+    if ((status === 400 || status === 413 || status === 422) && OVERFLOW.test(text)) {
+      return new ContextOverflowError(this.provider, options);
+    }
+    const retryable = status === 408 || status === 409 || status >= 500;
+    return new ProviderError(
+      this.provider,
+      retryable ? 'unavailable' : 'request_rejected',
+      `${this.provider}: HTTP ${status}.`,
+      { ...options, retryable },
+    );
+  }
+}
+
+/** A base URL without a trailing slash. HTTPS, except a server on this machine; no credentials. */
+export function checkBaseUrl(value: string, name = 'baseUrl'): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new TypeError(`${name} is not a URL.`);
+  }
+  if (url.username || url.password) throw new TypeError(`${name} may not carry credentials.`);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname))) {
+    throw new TypeError(`${name} must use HTTPS (plain HTTP only for localhost).`);
+  }
+  if (url.search || url.hash) throw new TypeError(`${name} may not have a query or fragment.`);
+  return url.href.replace(/\/+$/, '');
+}
+
+/** Milliseconds from `retry-after-ms` or `retry-after` (seconds or an HTTP date), capped at 10 minutes. */
+export function parseRetryAfter(headers: Headers, now: number = Date.now()): number | undefined {
+  const cap = (ms: number): number | undefined =>
+    Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 600_000) : undefined;
+  const ms = headers.get('retry-after-ms');
+  if (ms !== null && /^\d+(\.\d+)?$/.test(ms.trim())) return cap(Number(ms));
+  const value = headers.get('retry-after')?.trim();
+  if (!value) return undefined;
+  if (/^\d+(\.\d+)?$/.test(value)) return cap(Number(value) * 1000);
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : cap(date - now);
+}
+
+async function readBounded(response: Response, max: number): Promise<string> {
+  if (response.body === null) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (text.length < max) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+  } catch {
+    // An unreadable error body still yields an error from its status.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return text.slice(0, max);
+}

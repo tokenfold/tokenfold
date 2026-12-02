@@ -1,0 +1,840 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type { Clock, JsonObject } from '@tokenfold/util';
+import {
+  type AssistantMessage,
+  AuthenticationError,
+  ContextOverflowError,
+  complete,
+  cost,
+  FallbackModel,
+  forModel,
+  type Message,
+  type ModelEvent,
+  ModelTimeoutError,
+  ProviderError,
+  parseMessage,
+  parseRetryAfter,
+  parseToolArguments,
+  RateLimitError,
+  RetryingModel,
+  TimeoutModel,
+  userMessage,
+} from '../src/index.ts';
+import { CloudflareAiModel, gatewayHeaders } from '../src/providers/cloudflare.ts';
+import { ChatCompletionsModel, OpenAIChatModel } from '../src/providers/openai.ts';
+import { SseDecoder } from '../src/sse.ts';
+import { modelConformance, ScriptedModel, textReply, toolCallReply } from '../src/testing.ts';
+
+const ACCOUNT = '0123456789abcdef0123456789abcdef';
+const encoder = new TextEncoder();
+
+/** A ReadableStream that delivers `chunks` as separate reads. */
+function bodyOf(chunks: readonly string[]): ReadableStream<Uint8Array> {
+  let i = 0;
+  return new ReadableStream({
+    pull(controller) {
+      const chunk = chunks[i++];
+      if (chunk === undefined) controller.close();
+      else controller.enqueue(encoder.encode(chunk));
+    },
+  });
+}
+
+/** SSE data lines for each JSON chunk, then `[DONE]`. */
+function sse(chunks: readonly unknown[], done = true): string {
+  return (
+    chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + (done ? 'data: [DONE]\n\n' : '')
+  );
+}
+
+/** Splits text into pieces of `size` characters, to cross every boundary. */
+function pieces(text: string, size: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i += size) out.push(text.slice(i, i + size));
+  return out;
+}
+
+interface Sent {
+  url: string;
+  headers: Headers;
+  body: JsonObject;
+}
+
+function fakeFetch(respond: (sent: Sent) => Response): { fetch: typeof fetch; sent: Sent[] } {
+  const sent: Sent[] = [];
+  const fn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    init?.signal?.throwIfAborted();
+    const request: Sent = {
+      url: String(input),
+      headers: new Headers(init?.headers),
+      body: JSON.parse(String(init?.body)) as JsonObject,
+    };
+    sent.push(request);
+    return respond(request);
+  }) as typeof fetch;
+  return { fetch: fn, sent };
+}
+
+function streamResponse(text: string, chunkSize = 7): Response {
+  return new Response(bodyOf(pieces(text, chunkSize)), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+async function collect(stream: AsyncIterable<ModelEvent>): Promise<ModelEvent[]> {
+  const events: ModelEvent[] = [];
+  for await (const event of stream) events.push(event);
+  return events;
+}
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+const helloStream = sse([
+  { choices: [{ delta: { content: 'Hel' } }] },
+  { choices: [{ delta: { content: 'lo' }, finish_reason: 'stop' }] },
+  { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } },
+]);
+
+describe('SseDecoder', () => {
+  it('decodes events across chunk, UTF-8 and CRLF boundaries', async () => {
+    const text =
+      ': keep-alive\r\nevent: delta\r\nid: 7\r\ndata: héllo\r\ndata: wörld\r\n\r\ndata: second\n\n';
+    const bytes = encoder.encode(text);
+    const chunks: Uint8Array[] = [];
+    for (let i = 0; i < bytes.length; i += 3) chunks.push(bytes.slice(i, i + 3));
+    let n = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        const chunk = chunks[n++];
+        if (chunk === undefined) c.close();
+        else c.enqueue(chunk);
+      },
+    });
+    let keepAlives = 0;
+    const decoder = new SseDecoder({ onActivity: (a) => void (a.keepAlive && keepAlives++) });
+    const events = [];
+    for await (const event of decoder.decode(body)) events.push(event);
+    assert.deepEqual(events, [
+      { data: 'héllo\nwörld', event: 'delta', id: '7' },
+      { data: 'second', id: '7' },
+    ]);
+    assert.equal(keepAlives, 1);
+  });
+
+  it('drops an unterminated final event and refuses oversized events', async () => {
+    const events = [];
+    for await (const e of new SseDecoder().decode(bodyOf(['data: a\n\ndata: partial'])))
+      events.push(e);
+    assert.deepEqual(events, [{ data: 'a' }]);
+    const big = new SseDecoder({ maxEventBytes: 10 });
+    await assert.rejects(async () => {
+      for await (const _ of big.decode(bodyOf([`data: ${'x'.repeat(20)}\n\n`]))) {
+        // drain
+      }
+    }, /exceeded 10/);
+  });
+
+  it('cancels the body when the consumer stops early', async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        c.enqueue(encoder.encode('data: x\n\n'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    for await (const _ of new SseDecoder().decode(body)) break;
+    assert.equal(cancelled, true);
+  });
+});
+
+describe('messages', () => {
+  it('parses valid messages and rejects invalid ones', () => {
+    const message = {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'think', signature: 's' },
+        { type: 'text', text: 'hi' },
+        { type: 'tool_call', id: 'c1', name: 'read', arguments: { path: 'a' } },
+      ],
+      stopReason: 'tool_calls',
+      model: 'm',
+    };
+    assert.deepEqual(parseMessage(message), message);
+    assert.throws(() => parseMessage({ role: 'system', content: [] }), /role/);
+    assert.throws(
+      () => parseMessage({ role: 'user', content: [{ type: 'video' }] }),
+      /content\[0\]/,
+    );
+    assert.throws(() => parseMessage({ role: 'tool', content: [] }), /callId/);
+    assert.throws(
+      () => parseMessage({ role: 'assistant', content: [], stopReason: 'bored' }),
+      /stopReason/,
+    );
+  });
+
+  it('keeps reasoning only for the model that produced it', () => {
+    const reply: AssistantMessage = {
+      role: 'assistant',
+      model: 'a',
+      content: [
+        { type: 'reasoning', text: 'secret' },
+        { type: 'text', text: 'answer' },
+      ],
+      replay: { provider: 'x', data: 1 },
+    };
+    assert.deepEqual(forModel([reply], 'a'), [reply]);
+    assert.deepEqual(forModel([reply], 'b'), [
+      { role: 'assistant', model: 'a', content: [{ type: 'text', text: 'answer' }] },
+    ]);
+  });
+
+  it('parses tool arguments without throwing', () => {
+    assert.deepEqual(parseToolArguments('{"a":1}'), { arguments: { a: 1 } });
+    assert.deepEqual(parseToolArguments(''), { arguments: {} });
+    assert.match(parseToolArguments('{bad').argumentsError ?? '', /not valid JSON/);
+    assert.match(parseToolArguments('[1]').argumentsError ?? '', /JSON object/);
+  });
+});
+
+describe('ChatCompletionsModel', () => {
+  const create = (respond: (sent: Sent) => Response, extra: Record<string, unknown> = {}) => {
+    const fake = fakeFetch(respond);
+    const model = new ChatCompletionsModel({
+      baseUrl: 'https://llm.example/v1',
+      apiKey: 'sk-test',
+      model: 'test-model',
+      fetch: fake.fetch,
+      ...extra,
+    });
+    return { model, sent: fake.sent };
+  };
+
+  it('streams text, reasoning and tool calls and completes with ordered parts', async () => {
+    const stream = sse([
+      { choices: [{ delta: { reasoning_content: 'Let me ' } }] },
+      { choices: [{ delta: { reasoning_content: 'look.' } }] },
+      { choices: [{ delta: { content: 'Reading.' } }] },
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'call_a', function: { name: 'read', arguments: '{"pa' } },
+              ],
+            },
+          },
+        ],
+      },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"x"}' } }] } }] },
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 1, id: 'call_b', function: { name: 'list', arguments: '{}' } }],
+            },
+          },
+        ],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      {
+        choices: [],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 20,
+          prompt_tokens_details: { cached_tokens: 60 },
+          completion_tokens_details: { reasoning_tokens: 5 },
+        },
+      },
+    ]);
+    const { model } = create(() => streamResponse(stream, 5));
+    const events = await collect(model.stream({ messages: [userMessage('hi')], signal: signal() }));
+    assert.deepEqual(
+      events
+        .filter((e) => e.type === 'reasoning' || e.type === 'text')
+        .map((e) => [e.type, e.index]),
+      [
+        ['reasoning', 0],
+        ['reasoning', 0],
+        ['text', 1],
+      ],
+    );
+    const done = events.at(-1);
+    assert.equal(done?.type, 'done');
+    if (done?.type !== 'done') return;
+    assert.deepEqual(done.message, {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'Let me look.' },
+        { type: 'text', text: 'Reading.' },
+        { type: 'tool_call', id: 'call_a', name: 'read', arguments: { path: 'x' } },
+        { type: 'tool_call', id: 'call_b', name: 'list', arguments: {} },
+      ],
+      stopReason: 'tool_calls',
+      model: 'test-model',
+    });
+    assert.deepEqual(done.usage, {
+      inputTokens: 100,
+      outputTokens: 20,
+      cachedInputTokens: 60,
+      reasoningTokens: 5,
+    });
+  });
+
+  it('sends the conversation in Chat Completions form', async () => {
+    const { model, sent } = create(() => streamResponse(helloStream), {
+      info: { maxOutputTokens: 500, vision: true },
+    });
+    const history: Message[] = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Look' },
+          { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+        ],
+      },
+      {
+        role: 'assistant',
+        model: 'test-model',
+        content: [
+          { type: 'reasoning', text: 'hmm' },
+          { type: 'tool_call', id: 'weird id/with:chars', name: 'read', arguments: { a: 1 } },
+        ],
+      },
+      {
+        role: 'tool',
+        callId: 'weird id/with:chars',
+        content: [{ type: 'image', mimeType: 'image/png', data: 'BBBB' }],
+      },
+      { role: 'assistant', content: [] },
+    ];
+    await collect(
+      model.stream({
+        system: 'Be brief.',
+        messages: history,
+        tools: [{ name: 'read', description: 'Read a file', parameters: { type: 'object' } }],
+        toolChoice: { name: 'read' },
+        reasoning: 'high',
+        temperature: 0.2,
+        signal: signal(),
+      }),
+    );
+    const request = sent[0]!;
+    assert.equal(request.url, 'https://llm.example/v1/chat/completions');
+    assert.equal(request.headers.get('authorization'), 'Bearer sk-test');
+    const body = request.body;
+    assert.equal(body.max_completion_tokens, 500);
+    assert.equal(body.reasoning_effort, 'high');
+    assert.equal(body.temperature, 0.2);
+    assert.deepEqual(body.stream_options, { include_usage: true });
+    assert.deepEqual(body.tool_choice, { type: 'function', function: { name: 'read' } });
+    const messages = body.messages as JsonObject[];
+    assert.deepEqual(messages[0], { role: 'system', content: 'Be brief.' });
+    assert.deepEqual(messages[1]?.content, [
+      { type: 'text', text: 'Look' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    ]);
+    const assistant = messages[2]!;
+    assert.equal(assistant.reasoning_content, 'hmm');
+    const callId = ((assistant.tool_calls as JsonObject[])[0] as JsonObject).id as string;
+    assert.match(callId, /^[A-Za-z0-9_-]{1,40}$/);
+    assert.deepEqual(messages[3], {
+      role: 'tool',
+      tool_call_id: callId,
+      content: '[1 image(s) follow]',
+    });
+    assert.equal(messages[4]?.role, 'user');
+    assert.equal(messages.length, 5, 'the empty assistant reply is left out');
+  });
+
+  it('replaces images with a note for a model without vision', async () => {
+    const { model, sent } = create(() => streamResponse(helloStream), { info: { vision: false } });
+    await collect(
+      model.stream({
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Look' },
+              { type: 'image', mimeType: 'image/png', data: 'A' },
+            ],
+          },
+        ],
+        signal: signal(),
+      }),
+    );
+    const messages = sent[0]!.body.messages as JsonObject[];
+    assert.match(String(messages[0]?.content), /1 image\(s\) omitted/);
+  });
+
+  it('marks calls cut off by the output limit instead of running them', async () => {
+    const stream = sse([
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'c', function: { name: 'write', arguments: '{"text":"abc' } },
+              ],
+            },
+          },
+        ],
+      },
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+    ]);
+    const { model } = create(() => streamResponse(stream));
+    const { message } = await complete(model, { messages: [userMessage('go')], signal: signal() });
+    assert.equal(message.stopReason, 'length');
+    const call = message.content[0];
+    assert.equal(call?.type, 'tool_call');
+    assert.match(call?.type === 'tool_call' ? (call.argumentsError ?? '') : '', /cut off/);
+  });
+
+  it('reports a malformed tool call to the model rather than throwing', async () => {
+    const stream = sse([
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, id: 'c', function: { name: 'x', arguments: '{nope' } }],
+            },
+          },
+        ],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    ]);
+    const { model } = create(() => streamResponse(stream));
+    const { message } = await complete(model, { messages: [userMessage('go')], signal: signal() });
+    const call = message.content[0];
+    assert.match(call?.type === 'tool_call' ? (call.argumentsError ?? '') : '', /not valid JSON/);
+  });
+
+  it('maps HTTP failures to typed errors without leaking the body', async () => {
+    const respond = (status: number, body: string, headers: Record<string, string> = {}) =>
+      create(() => new Response(body, { status, headers })).model;
+    const run = (m: ChatCompletionsModel) =>
+      collect(m.stream({ messages: [userMessage('x')], signal: signal() }));
+
+    await assert.rejects(run(respond(401, 'bad key sk-secret')), (e: unknown) => {
+      assert.ok(e instanceof AuthenticationError);
+      assert.doesNotMatch(e.message, /sk-secret/);
+      return true;
+    });
+    await assert.rejects(run(respond(429, '', { 'retry-after': '3' })), (e: unknown) => {
+      assert.ok(e instanceof RateLimitError);
+      assert.equal(e.retryAfterMs, 3000);
+      assert.equal(e.retryable, true);
+      return true;
+    });
+    await assert.rejects(
+      run(
+        respond(400, '{"error":{"message":"This model\'s maximum context length is 8192 tokens"}}'),
+      ),
+      ContextOverflowError,
+    );
+    await assert.rejects(
+      run(respond(503, 'down')),
+      (e: unknown) => e instanceof ProviderError && e.retryable,
+    );
+    await assert.rejects(
+      run(respond(400, 'bad request')),
+      (e: unknown) => e instanceof ProviderError && !e.retryable,
+    );
+  });
+
+  it('treats network failures and early stream ends as retryable', async () => {
+    const network = new ChatCompletionsModel({
+      baseUrl: 'https://llm.example/v1',
+      model: 'm',
+      fetch: (async () => {
+        throw new TypeError('connection reset');
+      }) as typeof fetch,
+    });
+    await assert.rejects(
+      collect(network.stream({ messages: [userMessage('x')], signal: signal() })),
+      (e: unknown) => e instanceof ProviderError && e.code === 'network' && e.retryable,
+    );
+    const { model } = create(() =>
+      streamResponse(sse([{ choices: [{ delta: { content: 'a' } }] }], false)),
+    );
+    await assert.rejects(
+      collect(model.stream({ messages: [userMessage('x')], signal: signal() })),
+      (e: unknown) => e instanceof ProviderError && e.code === 'incomplete' && e.retryable,
+    );
+  });
+
+  it('maps stream error chunks and empty length stops', async () => {
+    const errorStream = sse([{ error: { code: 'server_error', message: 'oops' } }]);
+    await assert.rejects(
+      collect(
+        create(() => streamResponse(errorStream)).model.stream({
+          messages: [userMessage('x')],
+          signal: signal(),
+        }),
+      ),
+      (e: unknown) => e instanceof ProviderError && e.retryable,
+    );
+    const empty = sse([
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+      { choices: [], usage: { prompt_tokens: 9000, completion_tokens: 0 } },
+    ]);
+    await assert.rejects(
+      collect(
+        create(() => streamResponse(empty)).model.stream({
+          messages: [userMessage('x')],
+          signal: signal(),
+        }),
+      ),
+      ContextOverflowError,
+    );
+  });
+
+  it('validates its options', () => {
+    assert.throws(
+      () => new ChatCompletionsModel({ baseUrl: 'http://llm.example', model: 'm' }),
+      /HTTPS/,
+    );
+    assert.doesNotThrow(
+      () => new ChatCompletionsModel({ baseUrl: 'http://localhost:11434/v1', model: 'm' }),
+    );
+    assert.throws(
+      () => new ChatCompletionsModel({ baseUrl: 'https://u:p@llm.example', model: 'm' }),
+      /credentials/,
+    );
+    assert.throws(
+      () => new ChatCompletionsModel({ baseUrl: 'https://llm.example', model: ' ' }),
+      /model/,
+    );
+    assert.throws(
+      () =>
+        new ChatCompletionsModel({
+          baseUrl: 'https://llm.example',
+          model: 'm',
+          headers: { Authorization: 'x' },
+        }),
+      /may not set Authorization/,
+    );
+  });
+
+  it('OpenAIChatModel turns storage off and sends prompt cache keys', async () => {
+    const fake = fakeFetch(() => streamResponse(helloStream));
+    const model = new OpenAIChatModel({ apiKey: 'sk', model: 'gpt-x', fetch: fake.fetch });
+    await collect(
+      model.stream({ messages: [userMessage('x')], cacheKey: 'conv-1', signal: signal() }),
+    );
+    assert.equal(fake.sent[0]!.url, 'https://api.openai.com/v1/chat/completions');
+    assert.equal(fake.sent[0]!.body.store, false);
+    assert.equal(fake.sent[0]!.body.prompt_cache_key, 'conv-1');
+  });
+});
+
+describe('CloudflareAiModel', () => {
+  it('calls the AI REST API for a Workers AI model with session affinity', async () => {
+    const fake = fakeFetch(() => streamResponse(helloStream));
+    const model = new CloudflareAiModel({
+      accountId: ACCOUNT,
+      apiToken: 'cf-token',
+      model: '@cf/moonshotai/kimi-k2.6',
+      info: { maxOutputTokens: 1000 },
+      fetch: fake.fetch,
+    });
+    const { message, usage } = await complete(model, {
+      messages: [userMessage('hi')],
+      cacheKey: 'thread-42',
+      reasoning: 'high',
+      signal: signal(),
+    });
+    assert.equal(message.content[0]?.type === 'text' ? message.content[0].text : '', 'Hello');
+    assert.deepEqual(usage, { inputTokens: 10, outputTokens: 2 });
+    const sent = fake.sent[0]!;
+    assert.equal(
+      sent.url,
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/ai/v1/chat/completions`,
+    );
+    assert.equal(sent.headers.get('authorization'), 'Bearer cf-token');
+    assert.equal(sent.headers.get('x-session-affinity'), 'thread-42');
+    assert.equal(sent.body.model, '@cf/moonshotai/kimi-k2.6');
+    assert.equal(sent.body.max_tokens, 1000);
+    assert.equal(sent.body.reasoning_effort, undefined, 'Workers AI models use their own switches');
+    assert.equal(model.provider, 'cloudflare');
+  });
+
+  it('routes a third-party model through a named gateway with cf-aig headers', async () => {
+    const fake = fakeFetch(() => streamResponse(helloStream));
+    const model = new CloudflareAiModel({
+      accountId: ACCOUNT,
+      apiToken: 'cf-token',
+      model: 'anthropic/claude-sonnet-4-5',
+      gateway: {
+        id: 'prod-gateway',
+        cacheTtl: 3600,
+        skipCache: false,
+        collectLog: true,
+        metadata: { user: 'u-1', tier: 2 },
+        requestTimeoutMs: 30_000,
+        maxAttempts: 3,
+        retryDelayMs: 500,
+        backoff: 'exponential',
+      },
+      fetch: fake.fetch,
+    });
+    await complete(model, {
+      messages: [userMessage('hi')],
+      reasoning: 'low',
+      maxOutputTokens: 50,
+      signal: signal(),
+    });
+    const { headers, body } = fake.sent[0]!;
+    assert.equal(headers.get('cf-aig-gateway-id'), 'prod-gateway');
+    assert.equal(headers.get('cf-aig-cache-ttl'), '3600');
+    assert.equal(headers.get('cf-aig-skip-cache'), 'false');
+    assert.equal(headers.get('cf-aig-collect-log'), 'true');
+    assert.equal(headers.get('cf-aig-metadata'), '{"user":"u-1","tier":2}');
+    assert.equal(headers.get('cf-aig-request-timeout'), '30000');
+    assert.equal(headers.get('cf-aig-max-attempts'), '3');
+    assert.equal(headers.get('cf-aig-retry-delay'), '500');
+    assert.equal(headers.get('cf-aig-backoff'), 'exponential');
+    assert.equal(body.max_completion_tokens, 50);
+    assert.equal(body.reasoning_effort, 'low');
+  });
+
+  it('skips session affinity for one-off requests and when turned off', async () => {
+    const fake = fakeFetch(() => streamResponse(helloStream));
+    const model = new CloudflareAiModel({
+      accountId: ACCOUNT,
+      apiToken: 't',
+      model: '@cf/x',
+      fetch: fake.fetch,
+    });
+    await complete(model, {
+      messages: [userMessage('x')],
+      cacheKey: 'k',
+      cache: false,
+      signal: signal(),
+    });
+    assert.equal(fake.sent[0]!.headers.get('x-session-affinity'), null);
+    const off = new CloudflareAiModel({
+      accountId: ACCOUNT,
+      apiToken: 't',
+      model: '@cf/x',
+      sessionAffinity: false,
+      fetch: fake.fetch,
+    });
+    await complete(off, { messages: [userMessage('x')], cacheKey: 'k', signal: signal() });
+    assert.equal(fake.sent[1]!.headers.get('x-session-affinity'), null);
+  });
+
+  it('validates its options', () => {
+    const base = { accountId: ACCOUNT, apiToken: 't', model: '@cf/x' };
+    assert.throws(() => new CloudflareAiModel({ ...base, accountId: 'nope' }), /accountId/);
+    assert.throws(() => new CloudflareAiModel({ ...base, apiToken: '' }), /apiToken/);
+    assert.throws(() => gatewayHeaders({ id: 'bad id!' }), /gateway.id/);
+    assert.throws(() => gatewayHeaders({ maxAttempts: 9 }), /maxAttempts/);
+    assert.throws(() => gatewayHeaders({ retryDelayMs: 70_000 }), /retryDelayMs/);
+    assert.throws(() => gatewayHeaders({ backoff: 'random' as never }), /backoff/);
+    assert.throws(() => gatewayHeaders({ cacheKey: 'a\nb' }), /cacheKey/);
+    assert.throws(() => gatewayHeaders({ metadata: { a: {} as never } }), /metadata.a/);
+  });
+});
+
+/** A clock whose sleeps resolve at once and are recorded. */
+class InstantClock implements Clock {
+  readonly sleeps: number[] = [];
+  now(): number {
+    return 0;
+  }
+  async sleep(ms: number): Promise<void> {
+    this.sleeps.push(ms);
+  }
+}
+
+describe('decorators', () => {
+  const retryable = new ProviderError('p', 'unavailable', 'down', { retryable: true });
+
+  it('RetryingModel retries retryable errors before the first event, with backoff', async () => {
+    const inner = new ScriptedModel([{ error: retryable }, { error: retryable }, textReply('ok')]);
+    const clock = new InstantClock();
+    const model = new RetryingModel(inner, { clock, baseDelayMs: 100, random: () => 0.999 });
+    const { message } = await complete(model, { messages: [userMessage('x')], signal: signal() });
+    assert.equal(message.content[0]?.type === 'text' ? message.content[0].text : '', 'ok');
+    assert.equal(inner.requests.length, 3);
+    assert.deepEqual(clock.sleeps, [100, 200]);
+  });
+
+  it('RetryingModel honors Retry-After and gives up on non-retryable errors', async () => {
+    const limited = new RateLimitError('p', { retryAfterMs: 1234 });
+    const clock = new InstantClock();
+    const model = new RetryingModel(new ScriptedModel([{ error: limited }, textReply('ok')]), {
+      clock,
+    });
+    await complete(model, { messages: [userMessage('x')], signal: signal() });
+    assert.deepEqual(clock.sleeps, [1234]);
+    const fatal = new ProviderError('p', 'request_rejected', 'no');
+    const once = new ScriptedModel([{ error: fatal }, textReply('never')]);
+    await assert.rejects(
+      complete(new RetryingModel(once, { clock }), { messages: [], signal: signal() }),
+      fatal,
+    );
+    assert.equal(once.requests.length, 1);
+  });
+
+  it('RetryingModel never retries after output has streamed', async () => {
+    const partial = {
+      events: [{ type: 'text', index: 0, text: 'half' } as const],
+      error: retryable,
+    };
+    const inner = new ScriptedModel([partial, textReply('again')]);
+    await assert.rejects(
+      collect(
+        new RetryingModel(inner, { clock: new InstantClock() }).stream({
+          messages: [],
+          signal: signal(),
+        }),
+      ),
+      retryable,
+    );
+    assert.equal(inner.requests.length, 1);
+  });
+
+  it('RetryingModel stops after maxRetries', async () => {
+    const inner = new ScriptedModel(() => ({ error: retryable }));
+    const model = new RetryingModel(inner, { maxRetries: 2, clock: new InstantClock() });
+    await assert.rejects(complete(model, { messages: [], signal: signal() }), retryable);
+    assert.equal(inner.requests.length, 3);
+  });
+
+  it('TimeoutModel gives up on a reply that never starts or goes quiet', async () => {
+    const silent = {
+      id: 's',
+      provider: 'slow',
+      info: {},
+      async *stream(request: { signal: AbortSignal }) {
+        await new Promise((_, reject) =>
+          request.signal.addEventListener('abort', () => reject(request.signal.reason)),
+        );
+        yield* [];
+      },
+    };
+    await assert.rejects(
+      collect(
+        new TimeoutModel(silent, { firstEventMs: 20 }).stream({ messages: [], signal: signal() }),
+      ),
+      (e: unknown) => e instanceof ModelTimeoutError && e.retryable,
+    );
+    const stalls = {
+      id: 's',
+      provider: 'stalls',
+      info: {},
+      async *stream(request: { signal: AbortSignal }): AsyncGenerator<ModelEvent> {
+        yield { type: 'text', index: 0, text: 'a' };
+        await new Promise((_, reject) =>
+          request.signal.addEventListener('abort', () => reject(request.signal.reason)),
+        );
+      },
+    };
+    await assert.rejects(
+      collect(new TimeoutModel(stalls, { idleMs: 20 }).stream({ messages: [], signal: signal() })),
+      /went quiet/,
+    );
+  });
+
+  it('TimeoutModel passes the caller abort through as itself', async () => {
+    const controller = new AbortController();
+    const reason = new Error('user stop');
+    const model = new TimeoutModel(new ScriptedModel([textReply('x')]), { firstEventMs: 1000 });
+    controller.abort(reason);
+    await assert.rejects(
+      collect(model.stream({ messages: [], signal: controller.signal })),
+      reason,
+    );
+  });
+
+  it('FallbackModel moves to the next model only before output starts', async () => {
+    const first = new ScriptedModel([{ error: new AuthenticationError('a') }], { id: 'first' });
+    const second = new ScriptedModel([textReply('from second')], { id: 'second' });
+    const { message } = await complete(new FallbackModel([first, second]), {
+      messages: [],
+      signal: signal(),
+    });
+    assert.equal(message.model, 'second');
+    const last = new Error('all failed');
+    await assert.rejects(
+      complete(
+        new FallbackModel([
+          new ScriptedModel([{ error: new Error('x') }]),
+          new ScriptedModel([{ error: last }]),
+        ]),
+        {
+          messages: [],
+          signal: signal(),
+        },
+      ),
+      last,
+    );
+    assert.throws(() => new FallbackModel([]), /at least one/);
+  });
+});
+
+describe('complete and cost', () => {
+  it('complete returns the reply and lets an observer watch safely', async () => {
+    const seen: string[] = [];
+    const { message } = await complete(
+      new ScriptedModel([toolCallReply('read', { path: 'a' })]),
+      { messages: [], signal: signal() },
+      (event) => {
+        seen.push(event.type);
+        throw new Error('observer bug');
+      },
+    );
+    assert.equal(message.stopReason, 'tool_calls');
+    assert.deepEqual(seen, ['tool_call_delta', 'done']);
+  });
+
+  it('cost applies cache prices and tiers', () => {
+    const pricing = {
+      input: 3,
+      output: 15,
+      cachedInput: 0.3,
+      cacheWrite: 3.75,
+      tiers: [{ inputTokensAbove: 200_000, input: 6, output: 22.5, cachedInput: 0.6 }],
+    };
+    const small = cost(
+      { inputTokens: 100_000, outputTokens: 100_000, cachedInputTokens: 50_000 },
+      pricing,
+    );
+    assert.equal(small.toFixed(4), (50_000 * 3e-6 + 50_000 * 0.3e-6 + 100_000 * 15e-6).toFixed(4));
+    const big = cost({ inputTokens: 300_000, outputTokens: 0 }, pricing);
+    assert.equal(big.toFixed(4), (300_000 * 6e-6).toFixed(4));
+  });
+
+  it('parseRetryAfter reads seconds, milliseconds and dates, capped', () => {
+    assert.equal(parseRetryAfter(new Headers({ 'retry-after': '2' })), 2000);
+    assert.equal(parseRetryAfter(new Headers({ 'retry-after-ms': '150' })), 150);
+    assert.equal(
+      parseRetryAfter(new Headers({ 'retry-after': new Date(10_000).toUTCString() }), 4000),
+      6000,
+    );
+    assert.equal(parseRetryAfter(new Headers({ 'retry-after': '99999' })), 600_000);
+    assert.equal(parseRetryAfter(new Headers()), undefined);
+  });
+});
+
+describe('Model conformance', () => {
+  const suites = {
+    ScriptedModel: () => new ScriptedModel(() => textReply('hello')),
+    CloudflareAiModel: () =>
+      new CloudflareAiModel({
+        accountId: ACCOUNT,
+        apiToken: 't',
+        model: '@cf/x',
+        fetch: fakeFetch(() => streamResponse(helloStream)).fetch,
+      }),
+  };
+  for (const [name, create] of Object.entries(suites)) {
+    for (const check of modelConformance(create)) {
+      it(`${name}: ${check.name}`, () => check.run());
+    }
+  }
+});

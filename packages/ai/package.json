@@ -1,0 +1,49 @@
+{
+  "name": "@tokenfold/ai",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Provider-neutral messages and streaming models, fetch-based providers (Cloudflare Workers AI and AI Gateway, OpenAI-compatible), retry, timeouts, fallback and cost.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./openai": "./src/providers/openai.ts",
+    "./cloudflare": "./src/providers/cloudflare.ts",
+    "./sse": "./src/sse.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./openai": {
+        "types": "./dist/providers/openai.d.ts",
+        "default": "./dist/providers/openai.js"
+      },
+      "./cloudflare": {
+        "types": "./dist/providers/cloudflare.d.ts",
+        "default": "./dist/providers/cloudflare.js"
+      },
+      "./sse": {
+        "types": "./dist/sse.d.ts",
+        "default": "./dist/sse.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/util": "workspace:*"
+  }
+}
