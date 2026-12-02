@@ -281,52 +281,24 @@ export class MemoryCheckpointer implements Checkpointer;
 
 ### `@tokenfold/harness`
 
-Owns the conversation. It wires `SessionStore`, `Compactor`, `SystemPromptBuilder` and `ToolPolicy`
-into the agent's ports.
+Built. Changes from the earlier sketch, made while building:
+- `prompt` refuses while busy; `followUp` queues.
+- `Compactor` takes `summarizer: Model | Summarizer`, plus `overheadTokens` and `onEvent`. It adds
+  `compactNow(signal, focus)`.
+- `SessionStore` methods take an optional signal.
+- `GateChain` runs the policy before the agent's own gate.
 
 ```ts
-export interface SessionStore {
-  read(signal?: AbortSignal): Promise<readonly Message[]>;
-  append(message: Message, signal?: AbortSignal): Promise<void>;
-  readCompaction(signal?: AbortSignal): Promise<Compaction | undefined>;
-  writeCompaction(c: Compaction, signal?: AbortSignal): Promise<void>;
-}
-export class MemorySessionStore implements SessionStore { constructor(o?: { messages?: readonly Message[]; maxMessages?: number }) }
-
-export class Compactor implements ContextPreparer, OverflowRecovery {
-  constructor(o: { store: SessionStore; contextWindow: number; summarizer?: Model; reserveTokens?: number;
-    keepRecentTokens?: number; clearToolResults?: false | { minChars?: number }; retain?: (r: ToolMessage) => boolean; estimator?: TokenEstimator });
-  compact(signal: AbortSignal, focus?: string): Promise<{ compacted: boolean; tokensBefore: number; tokensAfter: number }>;
-}
-export interface TokenEstimator { estimate(messages: readonly Message[]): number }
-export class CharTokenEstimator implements TokenEstimator {}
-
-export interface PromptSection { readonly key: string; render(ctx: PromptContext): string | undefined | Promise<string | undefined> }
-export class SystemPromptBuilder { constructor(sections: readonly PromptSection[]); with(section: PromptSection): SystemPromptBuilder; build(ctx: PromptContext): Promise<string> }
-export class StaticSection implements PromptSection { constructor(key: string, text: string) }
-export function untrusted(strings: TemplateStringsArray, ...values: unknown[]): string;   // tagged template: each value fenced, clipped, control chars removed
-
-export interface Principal { subject?: string; onBehalfOf?: string; tenant?: string }       // set by the app's auth, never by the model
-export type PolicyDecision = { allow: true; decisionId?: string } | { allow: false; reason: string; reasonCode?: string; decisionId?: string; stop?: boolean }
-  | { ask: ApprovalPrompt } | { rewrite: Json; decisionId?: string };
-export interface ToolPolicy { decide(call: ToolCall, principal: Principal | undefined, signal: AbortSignal): Promise<PolicyDecision> }
-export interface Approver { approve(call: ToolCall, prompt: ApprovalPrompt, signal: AbortSignal): Promise<ApprovalAnswer> }
-export class AllowAllPolicy implements ToolPolicy {}
-export class ToolRulesPolicy implements ToolPolicy { constructor(rules: { allow?: string[]; ask?: string[]; deny?: string[] }) }  // tool-name globs
-export class PolicyGate implements ToolGate { constructor(o: { policy: ToolPolicy; approver?: Approver; principal?: Principal; grants?: GrantCache }) }  // with no approver, 'ask' is a deny
-
-export class Harness {
-  constructor(o: { agent: AgentOptions; store: SessionStore; system?: string | SystemPromptBuilder; promptContext?: PromptContextInput;
-    policy?: ToolPolicy; approver?: Approver; principal?: Principal; compactor?: Compactor; maxPending?: number });
-  prompt(input: string | UserMessage, signal?: AbortSignal): Promise<RunResult>;
-  steer(input: string | UserMessage): void;                       // delivered between turns of the current run
-  followUp(input: string | UserMessage): Promise<RunResult>;      // queued until the current run ends
-  resume(signal?: AbortSignal): Promise<RunResult>;               // finishes calls an interrupted run left open
-  stop(): void;
-  readonly running: boolean;
-  [Symbol.asyncDispose](): Promise<void>;
-}
-export function sessionStoreConformance(factory: () => SessionStore): void;      // '/testing'
+export class Harness { constructor(o: HarnessOptions); prompt(input, signal?); followUp(input, signal?); resume(signal?); steer(input): Promise<void>; stop(reason?); close(reason?); readonly running; readonly pending; [Symbol.asyncDispose]() }
+export interface SessionStore { read(signal?); append(message, signal?); readCompaction(signal?); writeCompaction(c, signal?) }
+export class MemorySessionStore implements SessionStore;
+export class Compactor implements ContextPreparer, OverflowRecovery { prepare; recover; compactNow(signal, focus?); render(transcript) }
+export class Summarizer { summarize(messages, previous, signal, focus?) }
+export class SystemPromptBuilder { with(section); build(ctx) }  ; export class StaticSection ; export function untrusted`...`
+export interface ToolPolicy { decide(call, principal, signal): Promise<PolicyDecision> }   // allow | deny | ask | rewrite
+export class ToolRulesPolicy, AllowAllPolicy implements ToolPolicy ; export class PolicyGate, GateChain implements ToolGate ; export class GrantCache
+export class SteerQueue implements SteeringSource ; export class CharTokenEstimator implements TokenEstimator
+// '/testing': sessionStoreConformance
 ```
 
 ### `@tokenfold/runtime`

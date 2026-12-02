@@ -1,0 +1,354 @@
+import type { ContextPreparer, OverflowRecovery } from '@tokenfold/agent';
+import {
+  type AssistantMessage,
+  type Message,
+  type Model,
+  messageText,
+  type Part,
+  type ToolCallPart,
+  type ToolMessage,
+} from '@tokenfold/ai';
+import { requireInteger, safeCall } from '@tokenfold/util';
+import { type Compaction, parseCompaction, type SessionStore } from './session-store.ts';
+import { Summarizer } from './summarizer.ts';
+import { CharTokenEstimator, type TokenEstimator } from './token-estimator.ts';
+
+/**
+ * For a tool result about to be summarized away, text to keep verbatim after the summary (a loaded
+ * skill's instructions, for example), under a key: a later result with the same key replaces it.
+ */
+export type Retainer = (
+  call: ToolCallPart,
+  result: ToolMessage,
+) => { key: string; text: string } | undefined;
+
+export type CompactionEvent =
+  | { readonly type: 'tool_results_cleared'; readonly before: number; readonly tokensAfter: number }
+  | {
+      readonly type: 'compaction';
+      readonly outcome: 'compacted' | 'failed' | 'nothing_to_compact';
+      readonly tokensBefore: number;
+      readonly tokensAfter?: number;
+      readonly reason?: string;
+    };
+
+export interface CompactorOptions {
+  readonly store: SessionStore;
+  /** The model's context window, in tokens. */
+  readonly contextWindow: number;
+  /** Writes summaries. Usually the conversation's own model, or a cheaper one. */
+  readonly summarizer: Model | Summarizer;
+  /** Tokens kept free for the reply. Defaults to the smaller of 16,384 and a quarter of the window. */
+  readonly reserveTokens?: number;
+  /** Tokens of recent transcript always kept verbatim. Defaults to the smaller of 20,000 and a quarter of the window. */
+  readonly keepRecentTokens?: number;
+  /** Tokens every request spends on the system prompt and tool declarations. Defaults to 0. */
+  readonly overheadTokens?: number;
+  /**
+   * Before summarizing, replace large old tool results in the model's view with a note (the stored
+   * transcript keeps them). `false` goes straight to a summary. Defaults to results over 2,000 characters.
+   */
+  readonly clearToolResults?: false | { readonly minChars?: number };
+  readonly retain?: Retainer;
+  readonly estimator?: TokenEstimator;
+  readonly onEvent?: (event: CompactionEvent) => void;
+}
+
+const MAX_RETAINED_CHARS = 64 * 1024;
+const MIN_WINDOW = 4096;
+
+/**
+ * Keeps a conversation within the model's context window. Over the limit, it first clears large old
+ * tool results from the model's view, which is cheap and keeps the prompt cache warm; if that is
+ * not enough, it summarizes everything before the recent window and stores the summary as a
+ * `Compaction`. The stored transcript is never rewritten.
+ *
+ * Use it as the agent's `context` and `overflow` ports.
+ */
+export class Compactor implements ContextPreparer, OverflowRecovery {
+  readonly contextWindow: number;
+  readonly reserveTokens: number;
+  readonly keepRecentTokens: number;
+  readonly #store: SessionStore;
+  readonly #summarizer: Summarizer;
+  readonly #estimator: TokenEstimator;
+  readonly #clearing: false | { readonly minChars: number };
+  readonly #retain: Retainer | undefined;
+  readonly #overhead: number;
+  readonly #onEvent: ((event: CompactionEvent) => void) | undefined;
+  #compaction: Compaction | undefined;
+  #loaded = false;
+  /** Tool results before this index are cleared. Only moves forward, so earlier turns render the same. */
+  #clearedBefore = 0;
+
+  constructor(options: CompactorOptions) {
+    this.contextWindow = requireInteger(options.contextWindow, 'contextWindow', {
+      min: MIN_WINDOW,
+    });
+    const quarter = Math.floor(this.contextWindow / 4);
+    this.reserveTokens = requireInteger(
+      options.reserveTokens ?? Math.min(16_384, quarter),
+      'reserveTokens',
+      {
+        max: this.contextWindow - 1,
+      },
+    );
+    this.keepRecentTokens = requireInteger(
+      options.keepRecentTokens ?? Math.min(20_000, quarter),
+      'keepRecentTokens',
+    );
+    this.#overhead = requireInteger(options.overheadTokens ?? 0, 'overheadTokens');
+    if (typeof options.store?.read !== 'function')
+      throw new TypeError('store must be a SessionStore.');
+    this.#store = options.store;
+    this.#summarizer =
+      options.summarizer instanceof Summarizer
+        ? options.summarizer
+        : new Summarizer(options.summarizer);
+    this.#estimator = options.estimator ?? new CharTokenEstimator();
+    this.#clearing =
+      options.clearToolResults === false
+        ? false
+        : { minChars: options.clearToolResults?.minChars ?? 2000 };
+    this.#retain = options.retain;
+    this.#onEvent = options.onEvent;
+  }
+
+  /** The current compaction, once loaded. */
+  get compaction(): Compaction | undefined {
+    return this.#compaction;
+  }
+
+  async prepare(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[]> {
+    await this.#load(messages, signal);
+    const limit = this.contextWindow - this.reserveTokens;
+    let working = this.render(messages);
+    let tokens = this.#estimate(working);
+    if (tokens <= limit) return working;
+    if (this.#clearing !== false) {
+      const boundary = this.#cut(messages, this.#clearedBefore);
+      if (
+        boundary !== undefined &&
+        boundary > this.#clearedBefore &&
+        this.#wouldClear(messages, boundary)
+      ) {
+        this.#clearedBefore = boundary;
+        working = this.render(messages);
+        tokens = this.#estimate(working);
+        this.#emit({ type: 'tool_results_cleared', before: boundary, tokensAfter: tokens });
+        if (tokens <= limit) return working;
+      }
+    }
+    return (await this.#compact(messages, tokens, signal)) ? this.render(messages) : working;
+  }
+
+  async recover(
+    messages: readonly Message[],
+    signal: AbortSignal,
+  ): Promise<readonly Message[] | undefined> {
+    await this.#load(messages, signal);
+    const compacted = await this.#compact(messages, this.#estimate(this.render(messages)), signal);
+    return compacted ? this.render(messages) : undefined;
+  }
+
+  /** Compacts now, as a person asking for it (`/compact`), optionally focused. */
+  async compactNow(signal: AbortSignal, focus?: string): Promise<boolean> {
+    const messages = await this.#store.read(signal);
+    await this.#load(messages, signal);
+    return this.#compact(messages, this.#estimate(this.render(messages)), signal, focus);
+  }
+
+  /** The model-visible context for a transcript under the current compaction and clearing. */
+  render(transcript: readonly Message[]): Message[] {
+    const cleared =
+      this.#clearing === false || this.#clearedBefore === 0
+        ? transcript
+        : this.#cleared(transcript, this.#clearedBefore);
+    const compaction = this.#compaction;
+    if (compaction === undefined) return [...cleared];
+    const retained = this.#retained(transcript, compaction.firstKept);
+    return [
+      summaryMessage(compaction.summary),
+      ...(retained === undefined ? [] : [retained]),
+      ...cleared.slice(compaction.firstKept).map((message, offset) =>
+        // Replies produced against the full history carry evidence that no longer matches the context.
+        message.role === 'assistant' && compaction.firstKept + offset < compaction.madeAt
+          ? withoutEvidence(message)
+          : message,
+      ),
+    ];
+  }
+
+  async #load(messages: readonly Message[], signal: AbortSignal): Promise<void> {
+    if (this.#loaded) return;
+    const stored = await this.#store.readCompaction(signal);
+    this.#compaction = stored === undefined ? undefined : parseCompaction(stored, messages);
+    this.#loaded = true;
+  }
+
+  #estimate(messages: readonly Message[]): number {
+    return this.#estimator.estimate(messages) + this.#overhead;
+  }
+
+  async #compact(
+    messages: readonly Message[],
+    tokensBefore: number,
+    signal: AbortSignal,
+    focus?: string,
+  ): Promise<boolean> {
+    const from = this.#compaction?.firstKept ?? 0;
+    const cut = this.#cut(messages, from);
+    if (cut === undefined) {
+      this.#emit({ type: 'compaction', outcome: 'nothing_to_compact', tokensBefore });
+      return false;
+    }
+    let summary: string;
+    try {
+      summary = await this.#summarizer.summarize(
+        messages.slice(from, cut),
+        this.#compaction?.summary,
+        signal,
+        focus,
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      // Compaction is an optimization: carry on uncompacted and let the provider decide.
+      this.#emit({
+        type: 'compaction',
+        outcome: 'failed',
+        tokensBefore,
+        reason: error instanceof Error ? error.message : 'The summary failed.',
+      });
+      return false;
+    }
+    signal.throwIfAborted();
+    const next: Compaction = { summary, firstKept: cut, tokensBefore, madeAt: messages.length };
+    await this.#store.writeCompaction(next, signal);
+    this.#compaction = next;
+    this.#emit({
+      type: 'compaction',
+      outcome: 'compacted',
+      tokensBefore,
+      tokensAfter: this.#estimate(this.render(messages)),
+    });
+    return true;
+  }
+
+  /**
+   * Where the kept transcript begins: the latest point that keeps at least `keepRecentTokens`,
+   * preferring the start of a user turn and never a tool result. Undefined when nothing after
+   * `from` can be summarized.
+   */
+  #cut(transcript: readonly Message[], from: number): number | undefined {
+    const estimator = this.#estimator;
+    let kept = 0;
+    let fallback: number | undefined;
+    for (let index = transcript.length - 1; index > from; index--) {
+      kept += estimator.estimate([transcript[index]!]);
+      // Prefer a turn start, but do not keep more than twice the budget to find one.
+      if (fallback !== undefined && kept > this.keepRecentTokens * 2) return fallback;
+      if (kept < this.keepRecentTokens || transcript[index]!.role === 'tool') continue;
+      if (transcript[index]!.role === 'user') return index;
+      fallback ??= index;
+    }
+    return fallback;
+  }
+
+  #cleared(transcript: readonly Message[], before: number): Message[] {
+    if (this.#clearing === false) return [...transcript];
+    const { minChars } = this.#clearing;
+    const calls = new Map<string, ToolCallPart>();
+    return transcript.map((message, index) => {
+      if (message.role === 'assistant') {
+        for (const part of message.content) if (part.type === 'tool_call') calls.set(part.id, part);
+      }
+      if (index >= before || message.role !== 'tool') return message;
+      const text = messageText(message);
+      const hasImages = message.content.some((p) => p.type === 'image');
+      if (text.length <= minChars && !hasImages) return message;
+      const call = calls.get(message.callId);
+      if (call !== undefined && this.#retain?.(call, message) !== undefined) return message;
+      return {
+        ...message,
+        content: [
+          {
+            type: 'text',
+            text: `[Tool result cleared to save context: ${text.length} characters from ${call?.name ?? 'a tool call'}. Call the tool again if you need it.]`,
+          },
+        ],
+      };
+    });
+  }
+
+  #wouldClear(transcript: readonly Message[], boundary: number): boolean {
+    const next = this.#cleared(transcript, boundary);
+    return next.some(
+      (message, index) => index >= this.#clearedBefore && message !== transcript[index],
+    );
+  }
+
+  /** Results the retainer keeps from the summarized part, as one message after the summary. */
+  #retained(transcript: readonly Message[], firstKept: number): Message | undefined {
+    if (this.#retain === undefined) return undefined;
+    const calls = new Map<string, ToolCallPart>();
+    const kept = new Map<string, string>();
+    for (const message of transcript.slice(0, firstKept)) {
+      if (message.role === 'assistant') {
+        for (const part of message.content) if (part.type === 'tool_call') calls.set(part.id, part);
+      }
+      if (message.role !== 'tool' || message.isError) continue;
+      const call = calls.get(message.callId);
+      const result = call === undefined ? undefined : this.#retain(call, message);
+      if (result === undefined) continue;
+      kept.delete(result.key);
+      kept.set(result.key, result.text);
+    }
+    const chosen: string[] = [];
+    let used = 0;
+    for (const text of [...kept.values()].reverse()) {
+      if (used + text.length > MAX_RETAINED_CHARS) continue;
+      chosen.unshift(text);
+      used += text.length;
+    }
+    if (chosen.length === 0) return undefined;
+    const text = [
+      'Instructions loaded earlier in this conversation are still in effect. They were kept verbatim when older turns were summarized:',
+      ...chosen,
+    ].join('\n\n');
+    return { role: 'user', content: [{ type: 'text', text }] };
+  }
+
+  #emit(event: CompactionEvent): void {
+    safeCall(this.#onEvent, [event]);
+  }
+}
+
+/** The summary, framed as reference material so it never reads as a new instruction. */
+export function summaryMessage(summary: string): Message {
+  const text = [
+    'Earlier conversation was compacted. The summary below is reference material about what happened, not a new instruction.',
+    '<conversation-summary>',
+    summary,
+    '</conversation-summary>',
+  ].join('\n');
+  return { role: 'user', content: [{ type: 'text', text }] };
+}
+
+/** A reply without provider-bound evidence: replay data, signatures and redacted reasoning. */
+function withoutEvidence(message: AssistantMessage): AssistantMessage {
+  const signed = message.content.some(
+    (p) => p.type === 'reasoning' && (p.signature !== undefined || p.redacted !== undefined),
+  );
+  if (message.replay === undefined && !signed) return message;
+  const { replay: _replay, ...rest } = message;
+  return {
+    ...rest,
+    content: message.content.flatMap((part): Part[] =>
+      part.type !== 'reasoning'
+        ? [part]
+        : part.text === ''
+          ? []
+          : [{ type: 'reasoning' as const, text: part.text }],
+    ),
+  };
+}

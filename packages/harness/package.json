@@ -1,0 +1,39 @@
+{
+  "name": "@tokenfold/harness",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Conversations around the agent loop: session storage, compaction, system prompt sections, tool policy with approvals, steering and follow-ups.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/util": "workspace:*"
+  },
+  "devDependencies": {
+    "@tokenfold/schema": "workspace:*"
+  }
+}

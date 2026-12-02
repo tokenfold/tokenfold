@@ -58,6 +58,22 @@ importers:
         specifier: workspace:*
         version: link:../schema
 
+  packages/harness:
+    dependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../ai
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+    devDependencies:
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../schema
+
   packages/schema:
     dependencies:
       '@tokenfold/util':

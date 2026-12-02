@@ -1,0 +1,87 @@
+# @tokenfold/harness
+
+Conversations around the `@tokenfold/agent` loop. Covers session storage, compaction, system prompt
+sections, tool policy with approvals, and steering and follow-ups. Runs unchanged on Node 24+, Deno,
+Bun, Cloudflare Workers and browsers.
+
+```sh
+pnpm add @tokenfold/harness @tokenfold/agent @tokenfold/ai
+```
+
+```ts
+import { Compactor, Harness, MemorySessionStore, StaticSection, SystemPromptBuilder, ToolRulesPolicy, untrusted } from '@tokenfold/harness';
+
+const store = new MemorySessionStore(); // or your own SessionStore over a database
+const harness = new Harness({
+  agent: { model, tools, limits: { maxTurns: 20, maxToolCalls: 50 } },
+  store,
+  system: new SystemPromptBuilder([
+    new StaticSection('role', 'You are a careful coding assistant.'),
+    { key: 'user', render: (ctx) => untrusted`The user is ${ctx.data.name}.` },
+  ]),
+  promptData: { name: user.displayName },
+  compactor: new Compactor({ store, contextWindow: 200_000, summarizer: model }),
+  policy: new ToolRulesPolicy({ allow: ['read_*', 'search'], ask: ['write_*'], deny: ['delete_*'] }),
+  approver: { approve: async (call, prompt) => askTheUser(call, prompt) },
+});
+
+await harness.prompt('Rename the config loader and update its callers.');
+```
+
+## One prompt at a time
+
+| Method | Does |
+|---|---|
+| `prompt(input)` | Runs now. Refuses with `busy` while another prompt runs or waits |
+| `followUp(input)` | Queues a prompt to run after the current one |
+| `steer(input)` | Delivers a message to the running prompt at its next turn. Resolves once delivered; rejects if the prompt ends first |
+| `resume()` | Runs again on the saved conversation without a new message, for a turn that failed partway |
+| `stop()` | Stops the running prompt and cancels queued follow-ups |
+| `close()` | Stops everything and refuses further prompts (also `await using`) |
+
+When a previous run was lost with tool calls unanswered, the next prompt first records each one
+as "outcome unknown", so the model knows to check before repeating it. With
+`replayInterrupted: true`, `resume()` instead runs the replay-safe calls again.
+
+## Sessions
+
+`SessionStore` is four methods: `read`, `append`, `readCompaction` and `writeCompaction`. It is
+append-only, and messages are never rewritten. Implement it over your database and check it with
+`sessionStoreConformance` from `@tokenfold/harness/testing`.
+
+## Compaction
+
+`Compactor` keeps the conversation within the model's context window, in two steps:
+
+1. **Clearing.** Large tool results older than the recent window are replaced in the model's view by
+   a one-line note. This is cheap, and earlier turns keep rendering the same way, so the provider's
+   prompt cache stays warm.
+2. **Summarizing.** If clearing isn't enough, everything before the recent window is summarized
+   and stored as a `Compaction`: a summary plus the index of the first message kept verbatim. The
+   cut never separates a tool call from its result.
+
+The stored transcript is never rewritten. Kept replies made against the full history lose their
+provider signatures, since those no longer match the context. A `retain` function can keep
+chosen results, such as loaded skill instructions, verbatim after the summary.
+`compactNow(signal, focus)` compacts on request (`/compact`).
+
+The summarizer treats the transcript as untrusted data inside a fence it can't close. A transcript
+too long for one request is summarized in parts, so nothing is dropped.
+
+## System prompts
+
+`SystemPromptBuilder` builds the prompt from keyed sections before each run. `with` adds or replaces
+a section and returns a new builder. Use the `untrusted` tag for any value that comes from users or
+the outside world. Each value is fenced, made single-line, stripped of control characters, and
+clipped, so it can't pose as an instruction.
+
+## Policy and approvals
+
+A `ToolPolicy` decides each call: `allow`, `deny` (optionally stopping the run), `ask`, or `rewrite`.
+`ToolRulesPolicy` covers the common case with tool-name globs: deny wins over ask, which wins over
+allow. `@tokenfold/policy` will provide a full rules engine with an audit log.
+
+An `ask` goes to the `Approver`. The approver can edit the input, decline (optionally stopping the
+run), or grant the tool for a while (`grant: { ttlMs }`). With no approver, `ask` is a denial.
+Policy fails closed: a policy or approver that throws stops the run, and the call doesn't run. When
+the agent also has its own `gate`, the policy runs first, and an edited input is what the gate sees.

@@ -26,6 +26,7 @@ const entries: readonly Entry[] = [
   { name: '@tokenfold/ai/bedrock', path: 'packages/ai/src/providers/bedrock.ts', budgetKb: 11 },
   { name: '@tokenfold/agent', path: 'packages/agent/src/index.ts', budgetKb: 22 },
   { name: '@tokenfold/agent/wire', path: 'packages/agent/src/wire/index.ts', budgetKb: 4 },
+  { name: '@tokenfold/harness', path: 'packages/harness/src/index.ts', budgetKb: 16 },
 ];
 
 const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} kB`.padStart(9);
