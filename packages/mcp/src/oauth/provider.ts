@@ -1,6 +1,6 @@
 import { base64Encode, type Clock, isJsonObject, SystemClock } from '@tokenfold/util';
 import type { AuthProvider } from '../auth.ts';
-import { checkEndpoint } from '../transport.ts';
+import { checkEndpoint, isRedirect } from '../transport.ts';
 import {
   type AuthorizationInfo,
   discoverAuthorization,
@@ -366,12 +366,21 @@ export class OAuthProvider implements AuthProvider {
 
   async #send(url: string, init: RequestInit): Promise<Response> {
     checkEndpoint(url, 'OAuth endpoint');
+    let response: Response;
     try {
-      return await this.#fetch(url, init);
+      // Registration and token requests carry the client secret, codes and refresh tokens, so a
+      // redirect is refused rather than followed to wherever it points. `manual` rather than
+      // `error`, which Cloudflare Workers does not accept.
+      response = await this.#fetch(url, { ...init, redirect: 'manual' });
     } catch (cause) {
       init.signal?.throwIfAborted();
       throw new OAuthError('network', 'The authorization server could not be reached.', { cause });
     }
+    if (isRedirect(response)) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new OAuthError('redirect', 'The authorization server answered with a redirect.');
+    }
+    return response;
   }
 }
 

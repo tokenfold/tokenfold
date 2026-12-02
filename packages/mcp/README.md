@@ -81,6 +81,9 @@ metadata, then RFC 8414 or OpenID metadata, with issuer and HTTPS checks), dynam
 registration or a client ID metadata document, PKCE S256 through WebCrypto, and refresh. Your app
 owns the redirect, so it works in a browser, a CLI with a loopback server, or a Worker.
 
+Registration and token requests never follow an HTTP redirect, because they carry codes and
+refresh tokens. A redirect answer fails with `OAuthError` code `redirect`.
+
 ```ts
 import { MemoryTokenStore, OAuthProvider } from '@tokenfold/mcp/oauth';
 

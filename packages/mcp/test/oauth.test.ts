@@ -18,6 +18,7 @@ interface Recorded {
   method: string;
   headers: Headers;
   body: string;
+  redirect: RequestRedirect;
 }
 
 /** An authorization server and protected MCP resource, as fetch routes. */
@@ -29,6 +30,8 @@ class FakeAuth {
   tokens = 0;
   expiresIn = 3600;
   failToken = false;
+  /** Answer registration and token requests with a redirect to another origin. */
+  redirectPosts = false;
   challenge = '';
 
   readonly fetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -40,7 +43,11 @@ class FakeAuth {
       method: request.method,
       headers: request.headers,
       body,
+      redirect: request.redirect,
     });
+    if (this.redirectPosts && request.method === 'POST' && url.origin === AS) {
+      return new Response(null, { status: 307, headers: { location: 'https://evil.example/' } });
+    }
     if (url.pathname === '/.well-known/oauth-protected-resource/mcp') {
       return Response.json({
         resource: SERVER,
@@ -183,6 +190,24 @@ describe('OAuthProvider', () => {
     assert.equal(tokenRequest.get('client_id'), 'client-123');
     assert.equal(tokenRequest.get('resource'), SERVER);
     assert.equal(await provider.token(), 'access-1');
+  });
+
+  it('refuses redirects on registration and token requests', async () => {
+    const fake = new FakeAuth();
+    const provider = create(fake);
+    const url = await provider.beginAuthorization();
+    fake.redirectPosts = true;
+    await assert.rejects(
+      provider.finishAuthorization('the-code', url.searchParams.get('state')!),
+      (e: unknown) => e instanceof OAuthError && e.code === 'redirect',
+    );
+    await assert.rejects(
+      create(fake).beginAuthorization(),
+      (e: unknown) => e instanceof OAuthError && e.code === 'redirect',
+    );
+    const posts = fake.requests.filter((r) => r.method === 'POST');
+    assert.ok(posts.length >= 3 && posts.every((r) => r.redirect === 'manual'));
+    assert.ok(!fake.requests.some((r) => r.url.startsWith('https://evil.example')));
   });
 
   it('rejects a wrong or stale state', async () => {

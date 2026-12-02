@@ -259,7 +259,7 @@ export class StreamableHttpTransport implements McpTransport {
 }
 
 /** A redirect answered with `redirect: 'manual'`: a 3xx, or the opaque response browsers give. */
-function isRedirect(response: Response): boolean {
+export function isRedirect(response: Response): boolean {
   return response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
 }
 
