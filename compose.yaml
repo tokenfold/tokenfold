@@ -34,3 +34,31 @@ services:
     environment:
       DENO_DIR: /tmp/deno
     command: ["sh", "-c", "deno test --allow-read packages/*/test examples/*/test"]
+
+  # The packed packages, installed by `pnpm test:dist` into .dist-smoke/. Run with
+  # `pnpm test:dist:runtimes` after `pnpm test:dist`.
+  dist-node24:
+    <<: *test
+    image: node:24-slim
+    working_dir: /repo/.dist-smoke
+    command: ["node", "src/run.ts"]
+
+  dist-node26:
+    <<: *test
+    image: node:26-slim
+    working_dir: /repo/.dist-smoke
+    command: ["node", "src/run.ts"]
+
+  dist-bun:
+    <<: *test
+    image: oven/bun:1.4.5-slim
+    working_dir: /repo/.dist-smoke
+    command: ["bun", "src/run.ts"]
+
+  dist-deno:
+    <<: *test
+    image: denoland/deno:2.9.8
+    working_dir: /repo/.dist-smoke
+    environment:
+      DENO_DIR: /tmp/deno
+    command: ["deno", "run", "--allow-read", "src/run.ts"]

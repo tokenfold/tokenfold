@@ -34,4 +34,6 @@ pnpm check       # lint, types, portability
 pnpm test        # Node
 pnpm test:bun    # Bun, if installed
 pnpm test:all    # Node 24, Node 26, Bun and Deno in Docker
+pnpm test:dist   # the packed packages on Node, workerd and Chrome
+pnpm test:dist:runtimes  # the packed packages on Node 24, Node 26, Bun and Deno in Docker
 ```

@@ -1,0 +1,193 @@
+// The checks run against the packed packages, the way a consumer installs them. This file and
+// its runners are copied into a project outside the workspace that depends on the tarballs, so
+// every import below resolves through `publishConfig.exports` to `dist/`. It uses only
+// web-standard APIs, so the same checks run on Node, Bun, Deno, workerd and a browser.
+
+import { FunctionTool } from '@tokenfold/agent';
+import { messageText } from '@tokenfold/ai';
+import { ScriptedModel, textReply, toolCallReply } from '@tokenfold/ai/testing';
+import { EvalSuite } from '@tokenfold/evals';
+import {
+  Harness,
+  MemorySessionStore,
+  StaticSection,
+  SystemPromptBuilder,
+} from '@tokenfold/harness';
+import {
+  ApprovalCatalog,
+  McpClient,
+  McpToolset,
+  StreamableHttpTransport,
+  toolDigest,
+} from '@tokenfold/mcp';
+import { McpServerHandler } from '@tokenfold/mcp/server';
+import {
+  DecisionLog,
+  Enforcer,
+  EnforcerToolPolicy,
+  MemoryDecisionSink,
+  Policy,
+} from '@tokenfold/policy';
+import { QuickJsEngine } from '@tokenfold/quickjs';
+import { FilteredWorkspace, MemoryWorkspace, WorkspaceToolkit } from '@tokenfold/runtime';
+import { s } from '@tokenfold/schema';
+import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@tokenfold/skills';
+import { MemorySink, Tracer } from '@tokenfold/telemetry';
+import { AgentTracer, TracedModel } from '@tokenfold/telemetry/genai';
+import { canonicalJson } from '@tokenfold/util';
+import { ENTRY_POINTS } from './entries.ts';
+
+export interface SmokeEnv {
+  /** The QuickJS binary, loaded however the runtime loads files. */
+  readonly quickjsWasm: BufferSource | WebAssembly.Module;
+}
+
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(`smoke: ${message}`);
+}
+
+/** Runs every check and returns one line per check passed. Throws on the first failure. */
+export async function smoke(env: SmokeEnv): Promise<string[]> {
+  const passed: string[] = [];
+  const signal = AbortSignal.timeout(30_000);
+
+  // Every public entry point loads and exports something.
+  for (const [name, module] of Object.entries(ENTRY_POINTS)) {
+    check(Object.keys(module).length > 0, `${name} has no exports`);
+  }
+  passed.push(`${Object.keys(ENTRY_POINTS).length} entry points load`);
+
+  check(canonicalJson({ b: 1, a: [true, null] }) === '{"a":[true,null],"b":1}', 'canonicalJson');
+  const issue = s.object({ id: s.string({ pattern: '^ISSUE-\\d+$' }) });
+  passed.push('util and schema');
+
+  // An MCP server reached through fetch, approved tool by tool.
+  const lookup = new FunctionTool({
+    name: 'lookup_issue',
+    description: 'Look up an issue by id.',
+    input: issue,
+    traits: { readOnly: true },
+    run: async ({ id }) => `${id}: uploads fail on flaky networks.`,
+  });
+  const server = new McpServerHandler({
+    name: 'tracker',
+    version: '1.0.0',
+    tools: [lookup],
+    authorizer: null,
+  });
+  const client = new McpClient({
+    transport: new StreamableHttpTransport({
+      url: 'https://tracker.example/mcp',
+      fetch: (input, init) => server.fetch(new Request(input, init)),
+    }),
+  });
+  const approvals = new ApprovalCatalog();
+  for (const tool of await client.listTools())
+    approvals.approve('tracker', tool.name, await toolDigest(tool));
+  const tracker = await new McpToolset(client, { server: 'tracker', approval: approvals }).tools();
+  passed.push('mcp client and server');
+
+  // The full assistant: skills, a filtered workspace, policy with approvals, telemetry.
+  const traces = new MemorySink();
+  const tracer = new Tracer({ sinks: [traces] });
+  const agentTracer = new AgentTracer(tracer, { agentName: 'smoke' });
+  const model = new TracedModel(
+    new ScriptedModel([
+      toolCallReply('skill', { name: 'notes' }, 'c1'),
+      toolCallReply('read_file', { path: 'CHANGES.md' }, 'c2'),
+      toolCallReply('tracker__lookup_issue', { id: 'ISSUE-1' }, 'c3'),
+      toolCallReply('grep', { pattern: 'secret' }, 'c4'),
+      toolCallReply('write_file', { path: 'NOTES.md', content: '## Fixed\n- uploads\n' }, 'c5'),
+      textReply('Wrote NOTES.md.'),
+    ]),
+    tracer,
+    { parent: () => agentTracer.span },
+  );
+  const workspace = new FilteredWorkspace({
+    workspace: new MemoryWorkspace({
+      maxFiles: 10,
+      maxBytes: 10_000,
+      files: { 'CHANGES.md': '- fix: uploads\n', 'secrets/key.txt': 'secret' },
+    }),
+    hide: ['secrets'],
+  });
+  const { registry } = await SkillRegistry.discover(
+    new SkillLoader({
+      source: new MemorySkillSource({
+        'skills/notes/SKILL.md':
+          '---\nname: notes\ndescription: Write notes. Use when asked for notes.\n---\n\nRead CHANGES.md.',
+      }),
+    }),
+    ['skills'],
+  );
+  const decisions = new MemoryDecisionSink();
+  const enforcer = new Enforcer({
+    policy: await Policy.create({
+      schema: 'tokenfold.policy.v1',
+      version: '1',
+      inputs: { '*_file': { path: 'path' } },
+      rules: [
+        { id: 'reads', effect: 'permit', tools: ['read_file', 'grep', 'skill', 'tracker__*'] },
+        { id: 'writes', effect: 'escalate', tools: ['write_file'] },
+      ],
+    } as never),
+    log: new DecisionLog(decisions),
+    approver: {
+      approve: async () => ({ approved: true, approver: 'smoke', reason: 'test', at: 0 }),
+    },
+  });
+  const store = new MemorySessionStore();
+  const harness = new Harness({
+    agent: {
+      model,
+      tools: [...new WorkspaceToolkit(workspace).tools(), new SkillTool(registry), ...tracker],
+      limits: { maxTurns: 8 },
+      observers: [agentTracer],
+    },
+    store,
+    system: new SystemPromptBuilder([new StaticSection('role', 'You write notes.')]),
+    policy: new EnforcerToolPolicy(enforcer, { agent: 'smoke' }),
+  });
+  const result = await harness.prompt('Write notes.', signal);
+  check(result.end.reason === 'complete', `run ended with ${result.end.reason}`);
+  check((await workspace.read('NOTES.md')).includes('## Fixed'), 'NOTES.md was not written');
+  const toolText = result.added
+    .filter((m) => m.role === 'tool')
+    .map((m) => messageText(m))
+    .join('\n');
+  check(toolText.includes('ISSUE-1: uploads fail'), 'the MCP tool did not answer');
+  check(!toolText.includes('secrets/'), 'a hidden path reached the model');
+  check((await DecisionLog.verify(decisions.records)).ok, 'the decision log chain is broken');
+  await tracer.flush();
+  check(
+    traces.batches.some((b) => b.spans.length > 0),
+    'no spans were recorded',
+  );
+  passed.push('assistant run: agent, harness, skills, runtime, policy, telemetry');
+
+  // Evals over a trivial subject.
+  const report = await new EvalSuite({
+    name: 'smoke',
+    cases: [{ id: 'echo', input: 'hello', checks: [{ type: 'contains', text: 'hello' }] }],
+    repeat: 2,
+  }).run({ run: async (c) => ({ output: String(c.input), toolCalls: [] }) });
+  check(report.passRate === 1, `evals pass rate ${report.passRate}`);
+  passed.push('evals');
+
+  // QuickJS: a script that calls a host tool.
+  const engine = new QuickJsEngine({ wasm: env.quickjsWasm });
+  const value = await engine.run(
+    'const n = await tools.double({ n: 21 }); print("got", n); return n;',
+    {
+      tools: ['double'],
+      call: async (_tool, args) => (args as { n: number }).n * 2,
+      print: () => undefined,
+    },
+    { deadline: Date.now() + 10_000, signal },
+  );
+  check(value === 42, `quickjs returned ${JSON.stringify(value)}`);
+  passed.push('quickjs');
+
+  await client.close();
+  return passed;
+}

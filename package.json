@@ -20,12 +20,15 @@
     "size": "node scripts/check-size.ts",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo"
+    "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo .dist-smoke",
+    "test:dist": "node scripts/check-dist.ts",
+    "test:dist:runtimes": "docker compose run --rm dist-node24 && docker compose run --rm dist-node26 && docker compose run --rm dist-bun && docker compose run --rm dist-deno"
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",
     "@types/node": "catalog:",
     "esbuild": "catalog:",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "workerd": "catalog:"
   }
 }

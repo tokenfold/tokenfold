@@ -5,6 +5,7 @@
       "**",
       "!**/node_modules",
       "!**/dist",
+      "!.dist-smoke",
       "!pnpm-lock.yaml",
       "!**/test/fixtures",
       "!**/*.md"

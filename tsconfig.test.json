@@ -9,5 +9,7 @@
     "sourceMap": false,
     "noEmit": true
   },
-  "include": ["examples/**/*.ts", "packages/*/test/**/*.ts", "scripts/**/*.ts"]
+  "include": ["examples/**/*.ts", "packages/*/test/**/*.ts", "scripts/**/*.ts"],
+  // Type-checked by scripts/check-dist.ts against the packed packages instead.
+  "exclude": ["scripts/dist-smoke"]
 }

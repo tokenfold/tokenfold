@@ -7,8 +7,12 @@ general-purpose runtime. It runs on Node 24+, Deno, Bun, Cloudflare Workers and 
 only WebAssembly.
 
 ```sh
-pnpm add @tokenfold/quickjs @tokenfold/runtime
+pnpm add @tokenfold/quickjs @tokenfold/runtime quickjs-wasi
 ```
+
+The app loads the QuickJS binary from `quickjs-wasi` itself, so install it directly. Under pnpm's
+strict layout, an app can't resolve a package it only gets through another package's
+dependencies.
 
 ```ts
 import { CodemodeTool } from '@tokenfold/runtime';

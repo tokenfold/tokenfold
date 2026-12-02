@@ -95,3 +95,11 @@ pnpm check            # biome, tsc, portability
 pnpm test             # Node, on the host
 pnpm test:all         # Node 24, Node 26, Bun and Deno in Docker (compose.yaml)
 ```
+
+When a change touches package manifests, exports, the build or anything runtime-specific, also
+run the checks on the packed packages. CI runs them on every push:
+
+```sh
+pnpm test:dist            # pack, install, type-check a consumer; run on Node, workerd and Chrome
+pnpm test:dist:runtimes   # the same packed packages on Node 24, Node 26, Bun and Deno in Docker
+```
