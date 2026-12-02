@@ -368,32 +368,35 @@ Not built: single-file `*.md` skills at a root, promotion gated on eval results,
 
 ### `@tokenfold/evals`
 
+Built. It depends only on `util` at runtime; the model, message and usage types are structural.
+
 ```ts
-export interface EvalCase<I = string> { id: string; input: I; checks?: Check[]; meta?: Readonly<Record<string, string>> }
-export interface Trial { output: string; toolCalls: ToolCallRecord[]; usage?: Usage; costUsd?: number; ms?: number; end?: string }
-export class TrialRecorder { static fromMessages(messages: readonly Message[], o?: { usage?: Usage; ms?: number }): Trial }
-export type Check = /* equals | contains | not_contains | matches | tool_called | tool_not_called | tool_denied
-  | max_tool_calls | trajectory | rubric, as in audit §3 */;
-
-export interface Scorer<I = string> { readonly name: string; score(c: EvalCase<I>, t: Trial, signal: AbortSignal): Promise<Score> }
-export interface Judge { judge(request: { system: string; user: string; signal: AbortSignal }): Promise<string> }
-export class CheckScorer<I> implements Scorer<I> { constructor(check: Check, o?: { judge?: Judge }) }
-export class TrajectoryScorer implements Scorer { constructor(expected: readonly string[], mode?: 'in_order' | 'exact') }
-export class LlmJudge implements Scorer { constructor(o: { judge: Judge; rubric: string; scale?: 'verdict' | 'score'; threshold?: number; maxChars?: number }) }  // fails closed
-export class ModelJudge implements Judge { constructor(model: ModelLike) }                     // adapts anything shaped like an ai Model
-
-export interface Subject<I> { run(c: EvalCase<I>, signal: AbortSignal): Promise<Trial> }       // the thing under test
-export class EvalSuite<I = string> {
-  constructor(o: { name: string; cases: readonly EvalCase<I>[]; scorers?: readonly Scorer<I>[]; judge?: Judge;
-    repeat?: number; concurrency?: number; timeoutMs?: number; clock?: Clock });
-  run(subject: Subject<I>, o?: { arm?: string; signal?: AbortSignal; onResult?(r: TrialResult): void }): Promise<SuiteReport>;
-  ablate(control: Subject<I>, treatment: Subject<I>, signal?: AbortSignal): Promise<Comparison>;  // alternates arm order on each repeat
-}
-export class Comparator { compare(control: SuiteReport, treatment: SuiteReport): Comparison }    // A/B, or baseline against candidate
-export interface Reporter { render(x: SuiteReport | Comparison): string }
-export class MarkdownReporter implements Reporter {}
-export class JsonReporter implements Reporter {}
+export class EvalSuite<I extends Json = string> { constructor({ name, cases, scorers?, judge?, repeat?, concurrency?, timeoutMs?, clock? }); run(subject, { arm?, signal?, onResult? }): Promise<SuiteReport>; ablate(control, treatment, { signal?, onResult? }): Promise<{ control, treatment, comparison }>; digest(): Promise<Digest> }
+export interface Subject<I> { run(case, signal): Promise<Trial> }   ; export interface Scorer<I> { name; score(case, trial, signal): Promise<Score> }
+export class CheckScorer implements Scorer;   // equals | contains | not_contains | matches | tool_called | tool_not_called | tool_denied | max_tool_calls | trajectory | rubric
+export class LlmJudge implements Scorer;      // fenced rubric/input/output, strict PASS|FAIL or SCORE parsing, fails closed
+export interface Judge { judge({ system, user, signal }): Promise<string> } ; export class ModelJudge implements Judge   // any @tokenfold/ai Model, structurally
+export class TrajectoryScorer ; export function gradeTrajectory(expected, actual, mode?, ignore?)
+export class Comparator { compare(control, treatment): Comparison }   // lift null when any pair is incomplete or the case digests differ
+export class MarkdownReporter, JsonReporter implements Reporter ; export function wilsonInterval(passes, trials) ; export function trialFromMessages(messages, { usage?, ms?, end?, deniedCallIds? })
 ```
+
+What a run does:
+- **Reports:** each one has schema `tokenfold.evals.report.v1`. It carries `casesDigest` (sha256 of
+  the cases as canonical JSON), the pass rate and its Wilson 95% interval, and results sorted by
+  case and trial.
+- **Trials:** a trial that throws or times out is recorded as failed with its error, and the suite
+  carries on. Aborting the run's signal stops the whole run.
+- **Ablation:** the arms alternate which goes first on each repeat.
+- **Flags:** `no-lift`, `negative`, `control-saturated`, `treatment-saturated`, `flaky`, `incomplete`.
+- **The judge fails closed:** an unreachable judge, a reply that doesn't open with the verdict, or a
+  score outside 0 to 100 is a failed score.
+
+Changes from the earlier sketch, made while building:
+- `trialFromMessages` is a function, not a static-only class.
+- The error class is `EvalsError`, since `EvalError` is a JavaScript global.
+- `ablate` returns both reports with the comparison.
+- `Comparison` names the arms and says why a lift was withheld.
 
 ### `@tokenfold/policy`
 

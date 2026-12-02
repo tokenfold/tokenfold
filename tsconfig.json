@@ -24,6 +24,9 @@
     },
     {
       "path": "packages/skills"
+    },
+    {
+      "path": "packages/evals"
     }
   ]
 }

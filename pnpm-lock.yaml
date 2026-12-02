@@ -9,6 +9,9 @@ catalogs:
     '@biomejs/biome':
       specifier: 2.6.9
       version: 2.6.9
+    '@modelcontextprotocol/server':
+      specifier: 2.4.0
+      version: 2.4.0
     '@types/node':
       specifier: 24.19.4
       version: 24.19.4
@@ -58,6 +61,22 @@ importers:
         specifier: workspace:*
         version: link:../schema
 
+  packages/evals:
+    dependencies:
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+    devDependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../ai
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../schema
+
   packages/harness:
     dependencies:
       '@tokenfold/agent':
@@ -74,8 +93,42 @@ importers:
         specifier: workspace:*
         version: link:../schema
 
+  packages/mcp:
+    dependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../ai
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+    devDependencies:
+      '@modelcontextprotocol/server':
+        specifier: 'catalog:'
+        version: 2.4.0
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../schema
+
   packages/policy:
     dependencies:
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+
+  packages/runtime:
+    dependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../ai
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../schema
       '@tokenfold/util':
         specifier: workspace:*
         version: link:../util
@@ -327,6 +380,14 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@modelcontextprotocol/core@2.4.0':
+    resolution: {integrity: sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q==}
+    engines: {node: '>=20'}
+
+  '@modelcontextprotocol/server@2.4.0':
+    resolution: {integrity: sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q==}
+    engines: {node: '>=20'}
+
   '@types/node@24.19.4':
     resolution: {integrity: sha512-s04odlR3ksJrLu7QLi+pddkWLD0RmSbcP9KuWn2/ozQKAp/YgwBC/6x9kJj8yAzZnGPfxePm7zm7nysVPCRagw==}
 
@@ -463,6 +524,9 @@ packages:
   undici-types@7.24.6:
     resolution: {integrity: sha512-WRNW+sJgj5OBN4/0JpHFqtqzhpbnV0GuB+OozA9gCL7a993SmU+1JBZCzLNxYsbMfIeDL+lTsphD5jN5N+n0zg==}
 
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
+
 snapshots:
 
   '@biomejs/biome@2.6.9':
@@ -586,6 +650,15 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
+  '@modelcontextprotocol/core@2.4.0':
+    dependencies:
+      zod: 4.6.7
+
+  '@modelcontextprotocol/server@2.4.0':
+    dependencies:
+      '@modelcontextprotocol/core': 2.4.0
+      zod: 4.6.7
+
   '@types/node@24.19.4':
     dependencies:
       undici-types: 7.24.6
@@ -703,3 +776,5 @@ snapshots:
       '@typescript/typescript-win32-x64': 7.0.2
 
   undici-types@7.24.6: {}
+
+  zod@4.6.7: {}

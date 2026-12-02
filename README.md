@@ -12,7 +12,7 @@ dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and 
 | [`@tokenfold/harness`](packages/harness) | ready | Sessions, compaction, system prompts, tool policy and approvals, steering and follow-ups |
 | `@tokenfold/runtime` | planned | Workspace, shell, script engine and durable-step interfaces |
 | [`@tokenfold/skills`](packages/skills) | ready | SKILL.md loading, discovery, signed bundles |
-| `@tokenfold/evals` | planned | Eval suites, checks, LLM judges, A/B comparison |
+| [`@tokenfold/evals`](packages/evals) | ready | Eval suites, checks, LLM judges, A/B comparison |
 | [`@tokenfold/policy`](packages/policy) | ready | Rule-based tool authorization, approvals, a hash-chained decision log |
 | [`@tokenfold/telemetry`](packages/telemetry) | ready | Spans, metrics, OTLP export, GenAI conventions |
 | `@tokenfold/mcp` | planned | MCP client over fetch, MCP tools as agent tools, OAuth, server handler |
