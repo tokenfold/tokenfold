@@ -308,6 +308,7 @@ Built. Ports with in-memory implementations; no platform implementations ship.
 ```ts
 export interface Workspace { read; readBytes; write(path, content, { expectedVersion? }); list(path, { limit?, recursive? }); stat; remove; rename }
 export class MemoryWorkspace implements Workspace;   // bounded files/bytes; versions v<n>
+export class FilteredWorkspace implements Workspace; // { workspace, hide: globs, ignoreCase?, maxRemoveScan? }; hidden paths read as absent, writes into them are invalid_path
 export function normalizePath(path): string;          // refuses absolute, '..', '\', control chars
 export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, edit_file (unique match, version-checked), list_files, find_files, grep (bounded)
 export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onOutput?, cwd?, env? }) } ; export class ShellTool

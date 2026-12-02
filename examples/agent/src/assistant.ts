@@ -35,7 +35,12 @@ import {
   Policy,
   type PolicyApprover,
 } from '@tokenfold/policy';
-import { MemoryWorkspace, WorkspaceToolkit } from '@tokenfold/runtime';
+import {
+  FilteredWorkspace,
+  MemoryWorkspace,
+  type Workspace,
+  WorkspaceToolkit,
+} from '@tokenfold/runtime';
 import { s } from '@tokenfold/schema';
 import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@tokenfold/skills';
 import { MemorySink, Tracer } from '@tokenfold/telemetry';
@@ -67,12 +72,10 @@ const POLICY_DOCUMENT = {
     {
       id: 'reads',
       effect: 'permit',
-      tools: ['read_file', 'list_files', 'skill', 'tracker__*'],
+      tools: ['read_file', 'list_files', 'find_files', 'grep', 'skill', 'tracker__*'],
     },
     { id: 'writes-need-approval', effect: 'escalate', tools: ['write_file', 'edit_file'] },
-    // find_files and grep search the whole workspace and take no path, so a path rule cannot keep
-    // them out of secrets/. The task does not need them.
-    { id: 'no-workspace-search', effect: 'forbid', tools: ['find_files', 'grep'] },
+    // The workspace already hides secrets/; this rule refuses and logs any call that names it.
     {
       id: 'no-secrets',
       effect: 'forbid',
@@ -93,7 +96,8 @@ export interface AssistantOptions {
 
 export interface Assistant {
   readonly harness: Harness;
-  readonly workspace: MemoryWorkspace;
+  /** The workspace the tools see, with secrets/ hidden. */
+  readonly workspace: Workspace;
   readonly tracer: Tracer;
   readonly traces: MemorySink;
   readonly decisions: MemoryDecisionSink;
@@ -153,8 +157,12 @@ export async function createAssistant(options: AssistantOptions): Promise<Assist
   const agentTracer = new AgentTracer(tracer, { agentName: 'release-notes-writer' });
   const model = new TracedModel(options.model, tracer, { parent: () => agentTracer.span });
 
-  // Runtime: a workspace and the file tools over it.
-  const workspace = new MemoryWorkspace({ maxFiles: 100, maxBytes: 1_000_000, files: FILES });
+  // Runtime: a workspace with secrets/ taken out of it, and the file tools over it. To every tool,
+  // grep and find_files included, secrets/ does not exist.
+  const workspace = new FilteredWorkspace({
+    workspace: new MemoryWorkspace({ maxFiles: 100, maxBytes: 1_000_000, files: FILES }),
+    hide: ['secrets'],
+  });
   const fileTools = new WorkspaceToolkit(workspace).tools();
 
   // Skills: discovered from a source, listed in the prompt, loaded on demand by the skill tool.

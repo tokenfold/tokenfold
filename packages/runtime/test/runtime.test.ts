@@ -21,6 +21,7 @@ import { type Json, ManualClock } from '@tokenfold/util';
 import {
   CodemodeTool,
   DurableAgent,
+  FilteredWorkspace,
   MemoryStep,
   MemoryWorkspace,
   normalizePath,
@@ -106,6 +107,97 @@ describe('MemoryWorkspace', () => {
       (e: unknown) => e instanceof WorkspaceError && e.code === 'exists',
     );
     assert.equal((await ws.list('', { limit: 1 })).length, 1);
+  });
+});
+
+describe('FilteredWorkspace conformance', () => {
+  for (const check of workspaceConformance(
+    () => new FilteredWorkspace({ workspace: workspace(), hide: ['hidden'] }),
+  )) {
+    it(check.name, () => check.run());
+  }
+});
+
+describe('FilteredWorkspace', () => {
+  const files = {
+    'notes.md': 'hello',
+    'secrets/api-key.txt': 'do-not-read',
+    'secrets/deep/token': 'do-not-read',
+    'app/.env': 'KEY=do-not-read',
+    'app/main.ts': 'export {};',
+  };
+  const filtered = (inner = workspace(files)) =>
+    new FilteredWorkspace({ workspace: inner, hide: ['secrets/', '**/.env'] });
+  const code = (expected: string) => (e: unknown) =>
+    e instanceof WorkspaceError && e.code === expected;
+
+  it('validates its options', () => {
+    assert.throws(() => new FilteredWorkspace({ workspace: workspace(), hide: [] }), TypeError);
+    assert.throws(() => new FilteredWorkspace({ workspace: {} as never, hide: ['x'] }), TypeError);
+    assert.throws(
+      () => new FilteredWorkspace({ workspace: workspace(), hide: Array(101).fill('x') }),
+      RangeError,
+    );
+  });
+
+  it('makes hidden paths look absent to reads, stat and listings', async () => {
+    const ws = filtered();
+    assert.ok(ws.isHidden('./secrets//deep/token'));
+    assert.ok(ws.isHidden('app/.env'));
+    assert.ok(!ws.isHidden('secrets-public.md'));
+    for (const path of ['secrets', 'secrets/api-key.txt', './secrets/deep/token', 'app/.env']) {
+      await assert.rejects(ws.read(path), code('not_found'), path);
+      await assert.rejects(ws.readBytes(path), code('not_found'), path);
+      assert.equal(await ws.stat(path), null, path);
+    }
+    await assert.rejects(ws.list('secrets'), code('not_found'));
+    assert.deepEqual(
+      (await ws.list('', { recursive: true })).map((e) => e.path),
+      ['app', 'app/main.ts', 'notes.md'],
+    );
+    assert.deepEqual(
+      (await ws.list('')).map((e) => e.path),
+      ['app', 'notes.md'],
+    );
+    assert.equal(await ws.read('notes.md'), 'hello');
+  });
+
+  it('refuses writes, renames and removals that reach a hidden path', async () => {
+    const inner = workspace(files);
+    const ws = filtered(inner);
+    await assert.rejects(ws.write('secrets/api-key.txt', 'x'), code('invalid_path'));
+    await assert.rejects(ws.write('secrets/new.txt', 'x'), code('invalid_path'));
+    await assert.rejects(ws.write('other/.env', 'x'), code('invalid_path'));
+    await assert.rejects(ws.rename('notes.md', 'secrets/notes.md'), code('invalid_path'));
+    await assert.rejects(ws.rename('secrets/api-key.txt', 'stolen.txt'), code('not_found'));
+    await assert.rejects(ws.remove('secrets'), code('not_found'));
+    await assert.rejects(ws.remove('app'), code('invalid_path'));
+    await assert.rejects(ws.remove(''), code('invalid_path'));
+    assert.equal(await inner.read('secrets/api-key.txt'), 'do-not-read');
+    assert.equal(await inner.read('app/.env'), 'KEY=do-not-read');
+    await ws.remove('app/main.ts');
+    await ws.write('docs/a.md', 'a');
+    await ws.remove('docs');
+    assert.equal(await ws.stat('docs'), null);
+  });
+
+  it('keeps hidden files out of every toolkit tool, grep and find_files included', async () => {
+    const registry = new ToolRegistry(new WorkspaceToolkit(filtered()).tools());
+    await assert.rejects(
+      call(registry.get('read_file')!, { path: 'secrets/api-key.txt' }),
+      code('not_found'),
+    );
+    const outputs = [
+      await call(registry.get('list_files')!, { recursive: true }),
+      await call(registry.get('find_files')!, { pattern: '**' }),
+      await call(registry.get('grep')!, { pattern: 'do-not-read' }),
+      await call(registry.get('grep')!, { pattern: 'KEY', glob: '**' }),
+    ].map(text);
+    for (const output of outputs) {
+      // Paths and file contents, not the search pattern, which grep echoes when nothing matches.
+      assert.doesNotMatch(output, /secrets\/|api-key|\.env|KEY=/, output);
+    }
+    assert.match(outputs[0]!, /notes\.md/);
   });
 });
 

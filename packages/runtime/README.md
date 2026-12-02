@@ -39,6 +39,27 @@ Implement the interface over object storage, a database or a real directory, and
 
 The reading tools are marked `readOnly` and `replaySafe`. `{ readOnly: true }` gives only those.
 
+### Hiding paths
+
+`FilteredWorkspace` wraps any workspace and takes some paths out of it:
+
+```ts
+import { FilteredWorkspace } from '@tokenfold/runtime';
+
+const visible = new FilteredWorkspace({ workspace, hide: ['secrets', '**/.env'] });
+```
+
+A path is hidden when it, or a directory above it, matches one of the `hide` globs. `secrets` hides
+everything under `secrets/`. Wrapped tools, `grep` and `find_files` included, behave as if hidden
+paths don't exist:
+
+- Reads fail with `not_found`, `stat` returns `null`, and listings leave hidden paths out.
+- Writes and renames into a hidden path fail with `invalid_path`, whether or not something is there.
+- A directory that holds a hidden path can't be removed.
+
+Hidden entries still count toward a listing's `limit`, so a listing can come back short. Pass
+`ignoreCase: true` when the storage underneath ignores case.
+
 ## Shell
 
 `Shell` is one method, `exec(command, { timeoutMs, maxOutputBytes, signal, onOutput })`. Not every

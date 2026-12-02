@@ -9,6 +9,7 @@ export {
   type StepOptions,
 } from './durable.ts';
 export { TransientStepError, WorkspaceError } from './errors.ts';
+export { FilteredWorkspace, type FilteredWorkspaceOptions } from './filtered-workspace.ts';
 export { MemoryWorkspace, type MemoryWorkspaceOptions } from './memory-workspace.ts';
 export type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
 export { type ExecOptions, type ExecResult, type Shell, ShellTool } from './shell.ts';

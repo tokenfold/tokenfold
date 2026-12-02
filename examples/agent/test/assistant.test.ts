@@ -61,28 +61,30 @@ describe('example assistant', () => {
     assert.equal(assistant.records().at(-1)?.finalCode, 'approval_declined');
   });
 
-  it('refuses to list secrets/ or search the workspace', async () => {
+  it('keeps secrets/ out of listings and searches', async () => {
     const assistant = await createAssistant({
       model: new ScriptedModel([
         toolCallReply('list_files', { path: './secrets/' }, 'l1'),
-        toolCallReply('grep', { pattern: 'key' }, 'g1'),
+        toolCallReply('list_files', { path: '.', recursive: true }, 'l2'),
+        toolCallReply('grep', { pattern: 'do-not' }, 'g1'),
         toolCallReply('find_files', { pattern: '**' }, 'f1'),
-        toolCallReply('list_files', { path: '.' }, 'l2'),
         textReply('Done.'),
       ]),
     });
     const result = await assistant.harness.prompt('Look around.');
+    // Policy refuses the call that names secrets/; the workspace hides it from the rest.
     assert.deepEqual(
       assistant.records().map((r) => [r.request.tool, r.final, r.finalCode]),
       [
         ['list_files', 'deny', 'forbidden'],
-        ['grep', 'deny', 'forbidden'],
-        ['find_files', 'deny', 'forbidden'],
         ['list_files', 'allow', 'permitted'],
+        ['grep', 'allow', 'permitted'],
+        ['find_files', 'allow', 'permitted'],
       ],
     );
-    const text = result.added.map((m) => (m.role === 'tool' ? messageText(m) : '')).join('\n');
-    assert.doesNotMatch(text, /do-not-read|api-key/);
+    const outputs = result.added.filter((m) => m.role === 'tool').map((m) => messageText(m));
+    assert.match(outputs[1]!, /CHANGES\.md/);
+    for (const output of outputs) assert.doesNotMatch(output, /secrets\/|api-key/, output);
   });
 
   it("shows the person's name to the model only as untrusted data", async () => {

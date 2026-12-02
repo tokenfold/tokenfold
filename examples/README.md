@@ -21,7 +21,8 @@ What the agent example does, in one prompt:
 
 1. Loads the `release-notes` skill, which is listed in the system prompt.
 2. Reads `CHANGES.md`, and looks up an issue on an issue tracker served over MCP.
-3. Tries to read `secrets/api-key.txt`, which policy forbids.
+3. Tries to read `secrets/api-key.txt`, which policy forbids. The workspace also hides `secrets/`
+   from every tool, so listings and searches never show it.
 4. Writes `RELEASE_NOTES.md`, which policy sends to the approver first.
 5. Answers.
 
