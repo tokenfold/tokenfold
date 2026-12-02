@@ -252,87 +252,31 @@ Not yet built: `OpenAIResponsesModel`, Vertex AI, and Anthropic's message-thread
 
 ### `@tokenfold/agent`
 
-Based on felix `runAgent`, as a class. An `Agent` holds configuration and its ports, but no
-conversation. Each `run()` is independent, and every message passes through the `Checkpointer`
-before the loop moves on.
+Built. Changes from the earlier sketch, made while building:
+- `Tool.parse` is optional and takes and returns `JsonObject`. `BaseTool` implements it with a
+  compiled schema validator.
+- `OverflowRecovery.recover` returns the smaller context, or `undefined` to give up.
+- `ToolSelector.active` also receives the tool list.
+- Events include `tool_call_delta`, `steer`, `context_overflow` and `limit`.
+- `RunInput.resume` is a boolean: the loop finds the unanswered calls itself.
+- `RunResult` gives both the whole conversation and the messages this run added.
+- `AssistantMessage.interrupted` and `ToolMessage.structured` were added to `@tokenfold/ai`.
 
 ```ts
-// Tools
-export interface ToolContext { readonly callId: CallId; readonly operationId: string; readonly signal: AbortSignal;
-  progress(text: string): void; endRun(): void }
-export interface ToolResult { content: Part[]; structured?: Json; isError?: boolean }
-export interface Tool {
-  readonly name: string; readonly description: string; readonly parameters: JsonObject;
-  readonly traits?: { sequential?: boolean; replaySafe?: boolean; readOnly?: boolean };
-  execute(input: Json, ctx: ToolContext): Promise<ToolResult>;
-}
-/** Validates input against its schema and normalizes string returns into a ToolResult. */
-export abstract class BaseTool<I> implements Tool {
-  protected constructor(o: { name: string; description: string; input: Schema<I>; traits?: Tool['traits']; strict?: boolean });
-  execute(input: Json, ctx: ToolContext): Promise<ToolResult>;
-  protected abstract run(input: I, ctx: ToolContext): Promise<ToolResult | string>;
-}
-export class FunctionTool<I> extends BaseTool<I> {                               // for tools that are a single function
-  constructor(o: { name: string; description: string; input: Schema<I>; run(input: I, ctx: ToolContext): Promise<ToolResult | string>; traits?: Tool['traits'] });
-}
-export class ToolRegistry {                                                       // unique names, lookup, specs sent to the model
-  constructor(tools?: readonly Tool[]);
-  add(tool: Tool): this; get(name: string): Tool | undefined; specs(active?: ReadonlySet<string>): ToolSpec[];
-}
-
-// Ports the agent depends on. Each is small and optional except Checkpointer.
-export interface Checkpointer { save(message: Message, signal: AbortSignal): Promise<void> }
-export interface ToolGate { check(call: ToolCall, signal: AbortSignal): Promise<GateDecision> }          // a throw blocks the call and stops the run
-export interface ToolResultFilter { filter(call: ToolCall, result: ToolResult, signal: AbortSignal): Promise<ToolResult> }
-export interface SteeringSource { take(signal: AbortSignal): Promise<readonly Message[]> }
-export interface ContextPreparer { prepare(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[]> }
-export interface OverflowRecovery { recover(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[] | undefined> }
-export interface ToolSelector { active(messages: readonly Message[]): ReadonlySet<string> }             // deferred tools
-export interface AgentObserver { onEvent(event: AgentEvent): void | Promise<void> }                       // guarded
-export type GateDecision = { allow: true; input?: Json; decisionId?: string }
-  | { allow: false; reason: string; reasonCode?: string; decisionId?: string; stop?: boolean };
-
-export interface AgentOptions {
-  model: Model; tools: ToolRegistry | readonly Tool[]; limits: RunLimits;
-  gate?: ToolGate; resultFilter?: ToolResultFilter; steering?: SteeringSource; context?: ContextPreparer;
-  overflow?: OverflowRecovery; selector?: ToolSelector; observers?: readonly AgentObserver[];
-  request?: Partial<Pick<ModelRequest, 'reasoning' | 'temperature' | 'toolChoice' | 'cacheKey' | 'maxOutputTokens'>>;
-  stopGraceMs?: number; finalTurnNote?: string; clock?: Clock;
-}
-export interface RunLimits { maxTurns: number; maxToolCalls?: number; maxInputTokens?: number; maxOutputTokens?: number;
-  deadlineMs?: number; maxConcurrency?: number /* 4 */; maxToolResultChars?: number /* 50_000 */ }
-export interface RunInput { system?: string; messages: readonly Message[]; checkpointer: Checkpointer; signal: AbortSignal;
-  resume?: readonly ToolCall[]; operationScope?: string }
-export interface RunResult { messages: Message[]; usage: Usage; end: EndEvent }
-
 export class Agent {
-  constructor(o: AgentOptions);                                                   // validates and throws
-  run(input: RunInput): Promise<RunResult>;
-  static unresolvedCalls(messages: readonly Message[]): ToolCall[];
+  constructor(o: AgentOptions);                // model, tools, limits, toolExecution, gate, resultFilter, steering, context, overflow, selector, observers, request, stopGraceMs, finalTurnNote, clock
+  run(input: RunInput): Promise<RunResult>;    // { system?, messages, checkpointer, signal, resume?, operationScope? } -> { messages, added, usage, end }
+  static unresolvedCalls(messages): ToolCallPart[];
+  readonly tools: ToolRegistry;
 }
-export type AgentEvent = /* turn_start | turn_end | text | reasoning | reasoning_reset | message | usage
-  | tool_start | tool_progress | tool_end | end, as in audit §2 */;
-export class MemoryCheckpointer implements Checkpointer { readonly messages: readonly Message[] }
-export function agentConformance(): void;                                         // '/testing': shared tests for ToolGate and Checkpointer implementations
-```
-
-Collaborators inside the package, not exported: `TurnRunner` (one model call), `ToolExecutor`
-(concurrency, ordering, the grace period on stop), `BudgetTracker` and `ResumePlanner`. `Agent`
-coordinates them. Behavior carried over from the sources:
-
-- A reply cut off at `length` fails all of its tool calls.
-- Results are saved in call order.
-- On resume, calls marked `replaySafe` run again. Every other call gets an "interrupted" result.
-
-`/wire` turns agent events into versioned frames for UIs:
-
-```ts
-export class WireEncoder implements AgentObserver {                    // AgentEvent → RunEvent → Frame, kept in a ReplayBuffer
-  constructor(o: { buffer: ReplayBuffer }); onEvent(e: AgentEvent): void; approvalRequired(...): void; error(code: string, message: string): void;
-}
-export class ReplayBuffer { constructor(o: { maxEvents: number; maxBytes: number }); push(e: RunEvent): Frame; since(pos?: string): Frame[] }  // starts with a gap frame when older frames were dropped
-export class SseCodec { encode(f: Frame): string; decode(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncIterable<Frame>; response(frames: AsyncIterable<Frame>, init?: ResponseInit): Response }
-export class FrameParser { static parse(value: unknown): Frame }        // strict; unknown event types rejected
+export abstract class BaseTool<I> implements Tool;   // validates input against its schema; normalizes string results
+export class FunctionTool<S extends Schema> extends BaseTool<Static<S>>;
+export class ToolRegistry;
+export class MemoryCheckpointer implements Checkpointer;
+// ports: Checkpointer, ToolGate, ToolResultFilter, SteeringSource, ContextPreparer, OverflowRecovery, ToolSelector, AgentObserver
+// internal collaborators: ToolExecutor, TurnRunner, BudgetTracker, EventDispatcher, Transcript
+// '/wire':    RunEvent, Frame, parseFrame, toRunEvent, ReplayBuffer (subscribe, since, gap), WireObserver, SseCodec
+// '/testing': RecordingObserver, checkpointerConformance
 ```
 
 ### `@tokenfold/harness`

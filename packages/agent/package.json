@@ -1,0 +1,41 @@
+{
+  "name": "@tokenfold/agent",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "The agent tool loop: tools, gates, budgets, checkpoints, resume, and a versioned run-event stream for UIs.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./wire": "./src/wire/index.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./wire": {
+        "types": "./dist/wire/index.d.ts",
+        "default": "./dist/wire/index.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/schema": "workspace:*",
+    "@tokenfold/util": "workspace:*"
+  }
+}

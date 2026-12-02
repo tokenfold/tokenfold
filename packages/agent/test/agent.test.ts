@@ -1,0 +1,581 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  type AssistantMessage,
+  ContextOverflowError,
+  type Message,
+  messageText,
+  ProviderError,
+  type ToolMessage,
+  userMessage,
+} from '@tokenfold/ai';
+import { ScriptedModel, type ScriptedReply, textReply, toolCallReply } from '@tokenfold/ai/testing';
+import { s } from '@tokenfold/schema';
+import {
+  Agent,
+  type AgentOptions,
+  FunctionTool,
+  MemoryCheckpointer,
+  type Tool,
+  type ToolContext,
+} from '../src/index.ts';
+import { checkpointerConformance, RecordingObserver } from '../src/testing.ts';
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+/** A reply that calls several tools at once. */
+function callsReply(
+  calls: readonly { id: string; name: string; args: Record<string, unknown> }[],
+): ScriptedReply {
+  const message: AssistantMessage = {
+    role: 'assistant',
+    stopReason: 'tool_calls',
+    content: calls.map((c) => ({
+      type: 'tool_call',
+      id: c.id,
+      name: c.name,
+      arguments: c.args as never,
+    })),
+  };
+  return { events: [{ type: 'done', message, usage: { inputTokens: 10, outputTokens: 5 } }] };
+}
+
+function echoTool(
+  log: string[] = [],
+  extra: Partial<ConstructorParameters<typeof FunctionTool>[0]> = {},
+): Tool {
+  return new FunctionTool({
+    name: 'echo',
+    description: 'Echo text back',
+    input: s.object({ text: s.string({ maxLength: 20 }) }),
+    run: async ({ text }) => {
+      log.push(text);
+      return `echo: ${text}`;
+    },
+    ...extra,
+  });
+}
+
+function setup(
+  replies: ScriptedReply[] | ((r: never, call: number) => ScriptedReply),
+  options: Partial<AgentOptions> = {},
+) {
+  const model = new ScriptedModel(replies as never);
+  const observer = new RecordingObserver();
+  const checkpointer = new MemoryCheckpointer();
+  const agent = new Agent({ model, limits: { maxTurns: 5 }, observers: [observer], ...options });
+  const run = (
+    messages: readonly Message[] = [userMessage('hi')],
+    extra: Record<string, unknown> = {},
+  ) => agent.run({ messages, checkpointer, signal: signal(), ...extra });
+  return { model, observer, checkpointer, agent, run };
+}
+
+const toolResults = (messages: readonly Message[]): ToolMessage[] =>
+  messages.filter((m): m is ToolMessage => m.role === 'tool');
+
+describe('Agent loop', () => {
+  it('answers without tools in one turn, saving the reply', async () => {
+    const { run, checkpointer, observer } = setup([
+      textReply('Hello there', { inputTokens: 3, outputTokens: 2 }),
+    ]);
+    const result = await run();
+    assert.equal(result.end.reason, 'complete');
+    assert.equal(result.added.length, 1);
+    assert.equal(messageText(result.added[0]!), 'Hello there');
+    assert.deepEqual(checkpointer.messages, result.added);
+    assert.deepEqual(result.usage, { inputTokens: 3, outputTokens: 2 });
+    assert.deepEqual(
+      observer.events.map((e) => e.type),
+      ['turn_start', 'text', 'message', 'usage', 'turn_end', 'end'],
+    );
+  });
+
+  it('runs a tool, saves its result, and sends it to the next turn', async () => {
+    const log: string[] = [];
+    const { run, model, checkpointer } = setup(
+      [toolCallReply('echo', { text: 'ping' }), textReply('done')],
+      {
+        tools: [echoTool(log)],
+      },
+    );
+    const result = await run();
+    assert.equal(result.end.reason, 'complete');
+    assert.deepEqual(log, ['ping']);
+    assert.deepEqual(
+      checkpointer.messages.map((m) => m.role),
+      ['assistant', 'tool', 'assistant'],
+    );
+    const second = model.requests[1]!;
+    assert.equal(messageText(second.messages.at(-1)!), 'echo: ping');
+    assert.deepEqual(
+      model.requests[0]!.tools?.map((t) => t.name),
+      ['echo'],
+    );
+  });
+
+  it('reports unknown tools, malformed arguments and invalid input to the model', async () => {
+    const log: string[] = [];
+    const malformed: AssistantMessage = {
+      role: 'assistant',
+      content: [
+        { type: 'tool_call', id: 'a', name: 'nope', arguments: {} },
+        {
+          type: 'tool_call',
+          id: 'b',
+          name: 'echo',
+          arguments: {},
+          argumentsError: 'The tool arguments are not valid JSON.',
+        },
+        { type: 'tool_call', id: 'c', name: 'echo', arguments: { text: 'x'.repeat(50) } },
+      ],
+    };
+    const { run } = setup([{ events: [{ type: 'done', message: malformed }] }, textReply('ok')], {
+      tools: [echoTool(log)],
+    });
+    const result = await run();
+    const [unknown, badJson, invalid] = toolResults(result.messages);
+    assert.match(messageText(unknown!), /Unknown tool: nope\. Available tools: echo/);
+    assert.match(messageText(badJson!), /not valid JSON/);
+    assert.match(
+      messageText(invalid!),
+      /Invalid input for echo: \/text: expected at most 20 characters/,
+    );
+    assert.ok([unknown, badJson, invalid].every((m) => m!.isError));
+    assert.deepEqual(log, []);
+  });
+
+  it('ends at the turn limit, refusing calls on a final turn with a note', async () => {
+    const { run, model } = setup(() => toolCallReply('echo', { text: 'again' }), {
+      tools: [echoTool()],
+      limits: { maxTurns: 2 },
+      finalTurnNote: 'Last turn: answer now.',
+    });
+    const result = await run([userMessage('loop')], { system: 'You are helpful.' });
+    assert.equal(result.end.reason, 'limit');
+    assert.equal(result.end.limit, 'turns');
+    assert.equal(model.requests[0]!.system, 'You are helpful.');
+    assert.equal(model.requests[1]!.system, 'You are helpful.\n\nLast turn: answer now.');
+    const last = toolResults(result.messages).at(-1)!;
+    assert.match(messageText(last), /turn limit/);
+  });
+
+  it('stops running tools once the tool-call budget is spent', async () => {
+    const log: string[] = [];
+    const { run } = setup(
+      [
+        callsReply([
+          { id: '1', name: 'echo', args: { text: 'a' } },
+          { id: '2', name: 'echo', args: { text: 'b' } },
+        ]),
+        textReply('ok'),
+      ],
+      { tools: [echoTool(log)], limits: { maxTurns: 3, maxToolCalls: 1 } },
+    );
+    const result = await run();
+    assert.deepEqual(log, ['a']);
+    assert.match(messageText(toolResults(result.messages)[1]!), /tool-call budget/);
+  });
+
+  it('ends the run when a tool asks to, unless steering arrived', async () => {
+    const finalTool = new FunctionTool({
+      name: 'submit',
+      description: 'Submit the answer',
+      input: s.object({ answer: s.string() }),
+      run: async ({ answer }, ctx) => {
+        ctx.endRun();
+        return { content: [{ type: 'text', text: 'submitted' }], structured: { answer } };
+      },
+    });
+    const { run, model } = setup([toolCallReply('submit', { answer: '42' }), textReply('never')], {
+      tools: [finalTool],
+    });
+    const result = await run();
+    assert.equal(result.end.reason, 'ended_by_tool');
+    assert.equal(model.requests.length, 1);
+    assert.deepEqual(toolResults(result.messages)[0]!.structured, { answer: '42' });
+
+    let given = false;
+    const steered = setup([toolCallReply('submit', { answer: '42' }), textReply('saw the steer')], {
+      tools: [finalTool],
+      steering: {
+        take: async () => {
+          if (given || steered.model.requests.length === 0) return [];
+          given = true;
+          return [userMessage('one more thing')];
+        },
+      },
+    });
+    const continued = await steered.run();
+    assert.equal(continued.end.reason, 'complete');
+    assert.equal(messageText(steered.model.requests[1]!.messages.at(-1)!), 'one more thing');
+  });
+});
+
+describe('gates', () => {
+  it('denies with a reason, rewrites input, and validates the rewrite', async () => {
+    const log: string[] = [];
+    const { run, observer } = setup(
+      [
+        callsReply([
+          { id: '1', name: 'echo', args: { text: 'secret' } },
+          { id: '2', name: 'echo', args: { text: 'fine' } },
+          { id: '3', name: 'echo', args: { text: 'edit me' } },
+          { id: '4', name: 'echo', args: { text: 'bad edit' } },
+        ]),
+        textReply('ok'),
+      ],
+      {
+        tools: [echoTool(log)],
+        gate: {
+          check: async (call) => {
+            const text = call.input.text as string;
+            if (text === 'secret')
+              return {
+                allow: false,
+                reason: 'Not allowed: secrets.',
+                reasonCode: 'secret',
+                decisionId: 'd1',
+              };
+            if (text === 'edit me') return { allow: true, input: { text: 'edited' } };
+            if (text === 'bad edit') return { allow: true, input: { text: 7 } };
+            return { allow: true };
+          },
+        },
+      },
+    );
+    const result = await run();
+    assert.deepEqual(log, ['fine', 'edited']);
+    const results = toolResults(result.messages);
+    assert.equal(messageText(results[0]!), 'Not allowed: secrets.');
+    assert.match(messageText(results[3]!), /Invalid input for echo/);
+    const denied = observer.of('tool_end')[0]!;
+    assert.equal(denied.blocked, true);
+    assert.equal(denied.decisionId, 'd1');
+    assert.equal(denied.reasonCode, 'secret');
+  });
+
+  it('stops the run when a gate says stop, marking the rest not run', async () => {
+    const log: string[] = [];
+    const { run, model } = setup(
+      [
+        callsReply([
+          { id: '1', name: 'echo', args: { text: 'a' } },
+          { id: '2', name: 'echo', args: { text: 'b' } },
+        ]),
+        textReply('never'),
+      ],
+      {
+        tools: [echoTool(log)],
+        gate: { check: async () => ({ allow: false, reason: 'The user said stop.', stop: true }) },
+      },
+    );
+    const result = await run();
+    assert.equal(result.end.reason, 'stopped');
+    assert.equal(model.requests.length, 1);
+    assert.deepEqual(log, []);
+    assert.match(messageText(toolResults(result.messages)[1]!), /Not run/);
+  });
+
+  it('fails closed: a gate that throws stops the run and the call is not run', async () => {
+    const log: string[] = [];
+    const { run, observer } = setup([toolCallReply('echo', { text: 'x' }), textReply('never')], {
+      tools: [echoTool(log)],
+      gate: {
+        check: async () => {
+          throw new Error('policy service down');
+        },
+      },
+    });
+    await assert.rejects(run(), /policy service down/);
+    assert.deepEqual(log, []);
+    assert.equal(observer.of('end')[0]?.reason, 'error');
+  });
+});
+
+describe('parallel execution', () => {
+  it('runs up to maxConcurrency at once and saves results in call order', async () => {
+    let active = 0;
+    let peak = 0;
+    const slow = new FunctionTool({
+      name: 'wait',
+      description: 'Wait',
+      input: s.object({ ms: s.integer() }),
+      traits: { readOnly: true },
+      run: async ({ ms }) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, ms));
+        active--;
+        return `waited ${ms}`;
+      },
+    });
+    const calls = [40, 5, 25, 10, 1].map((ms, i) => ({ id: `c${i}`, name: 'wait', args: { ms } }));
+    const { run } = setup([callsReply(calls), textReply('ok')], {
+      tools: [slow],
+      toolExecution: 'parallel',
+      limits: { maxTurns: 3, maxConcurrency: 2 },
+    });
+    const result = await run();
+    assert.equal(peak, 2);
+    assert.deepEqual(
+      toolResults(result.messages).map((m) => messageText(m)),
+      ['waited 40', 'waited 5', 'waited 25', 'waited 10', 'waited 1'],
+    );
+  });
+
+  it('runs a batch one at a time when any tool is sequential', async () => {
+    let active = 0;
+    let peak = 0;
+    const tool = (name: string, sequential: boolean) =>
+      new FunctionTool({
+        name,
+        description: name,
+        input: s.object({}),
+        traits: { sequential },
+        run: async () => {
+          active++;
+          peak = Math.max(peak, active);
+          await new Promise((r) => setTimeout(r, 5));
+          active--;
+          return 'ok';
+        },
+      });
+    const { run } = setup(
+      [
+        callsReply([
+          { id: '1', name: 'a', args: {} },
+          { id: '2', name: 'b', args: {} },
+        ]),
+        textReply('ok'),
+      ],
+      { tools: [tool('a', false), tool('b', true)], toolExecution: 'parallel' },
+    );
+    await run();
+    assert.equal(peak, 1);
+  });
+});
+
+describe('stopping and recovery', () => {
+  it('closes unanswered calls honestly when stopped mid-tool', async () => {
+    const controller = new AbortController();
+    const stubborn = new FunctionTool({
+      name: 'slow',
+      description: 'Ignores the signal',
+      input: s.object({}),
+      run: async () => {
+        controller.abort(new Error('user stop'));
+        await new Promise((r) => setTimeout(r, 200));
+        return 'too late';
+      },
+    });
+    const model = new ScriptedModel([
+      callsReply([
+        { id: '1', name: 'slow', args: {} },
+        { id: '2', name: 'slow', args: {} },
+      ]),
+    ]);
+    const checkpointer = new MemoryCheckpointer();
+    const observer = new RecordingObserver();
+    const agent = new Agent({
+      model,
+      tools: [stubborn],
+      limits: { maxTurns: 3 },
+      stopGraceMs: 20,
+      observers: [observer],
+    });
+    await assert.rejects(
+      agent.run({ messages: [userMessage('go')], checkpointer, signal: controller.signal }),
+      /user stop/,
+    );
+    const results = toolResults(checkpointer.messages);
+    assert.equal(results.length, 2);
+    assert.match(messageText(results[0]!), /may have partly taken effect/);
+    assert.match(messageText(results[1]!), /Not run: the run was stopped before this call started/);
+    assert.equal(observer.of('end')[0]?.reason, 'stopped');
+  });
+
+  it('resumes replay-safe calls a lost run left unanswered, and refuses others', async () => {
+    const log: string[] = [];
+    const pending: AssistantMessage = {
+      role: 'assistant',
+      content: [
+        { type: 'tool_call', id: 'done', name: 'echo', arguments: { text: 'first' } },
+        { type: 'tool_call', id: 'lost', name: 'echo', arguments: { text: 'second' } },
+      ],
+    };
+    const history: Message[] = [
+      userMessage('go'),
+      pending,
+      { role: 'tool', callId: 'done', content: [{ type: 'text', text: 'echo: first' }] },
+    ];
+    const safe = setup([textReply('all done')], {
+      tools: [echoTool(log, { traits: { replaySafe: true } })],
+    });
+    const result = await safe.run(history, { resume: true, operationScope: 'thread-1' });
+    assert.deepEqual(log, ['second']);
+    assert.equal(result.end.reason, 'complete');
+    assert.equal(toolResults(result.added)[0]!.callId, 'lost');
+    await assert.rejects(safe.run(history), /resume: true/);
+    const unsafe = setup([textReply('x')], { tools: [echoTool()] });
+    await assert.rejects(unsafe.run(history, { resume: true }), /only replay-safe tools/);
+  });
+
+  it('passes a stable operation id to tools', async () => {
+    const seen: string[] = [];
+    const tool = new FunctionTool({
+      name: 'pay',
+      description: 'Pay',
+      input: s.object({}),
+      run: async (_input, ctx: ToolContext) => {
+        seen.push(ctx.operationId);
+        return 'paid';
+      },
+    });
+    const { run } = setup([toolCallReply('pay', {}, 'call_9'), textReply('ok')], { tools: [tool] });
+    await run([userMessage('x')], { operationScope: 'thread-7' });
+    assert.deepEqual(seen, ['thread-7:call_9']);
+  });
+
+  it('recovers once from a context overflow with a smaller context', async () => {
+    let calls = 0;
+    const { run, model, observer } = setup(
+      () => (calls++ === 0 ? { error: new ContextOverflowError('p') } : textReply('fits now')),
+      { overflow: { recover: async (messages) => messages.slice(-1) } },
+    );
+    const result = await run([userMessage('old'), userMessage('older'), userMessage('newest')]);
+    assert.equal(result.end.reason, 'complete');
+    assert.equal(model.requests[1]!.messages.length, 1);
+    assert.deepEqual(observer.of('context_overflow')[0], {
+      type: 'context_overflow',
+      turn: 1,
+      recovered: true,
+    });
+    const failing = setup(() => ({ error: new ContextOverflowError('p') }));
+    await assert.rejects(failing.run(), ContextOverflowError);
+  });
+
+  it('keeps text that streamed before a provider failure as an interrupted reply', async () => {
+    const failure = new ProviderError('p', 'unavailable', 'down', { retryable: true });
+    const { run, checkpointer } = setup([
+      { events: [{ type: 'text', index: 0, text: 'Half an ans' }], error: failure },
+    ]);
+    await assert.rejects(run(), failure);
+    const saved = checkpointer.messages[0] as AssistantMessage;
+    assert.equal(saved.interrupted, true);
+    assert.equal(messageText(saved), 'Half an ans');
+  });
+});
+
+describe('results, selection and observers', () => {
+  it('filters results and cuts long text', async () => {
+    const long = new FunctionTool({
+      name: 'dump',
+      description: 'Dump',
+      input: s.object({}),
+      run: async () => 'x'.repeat(500),
+    });
+    const { run } = setup([toolCallReply('dump', {}), textReply('ok')], {
+      tools: [long],
+      limits: { maxTurns: 3, maxToolResultChars: 100 },
+      resultFilter: {
+        filter: async (_call, result) => ({
+          ...result,
+          content: [...result.content, { type: 'text', text: '[filtered]' }],
+        }),
+      },
+    });
+    const result = await run();
+    const text = messageText(toolResults(result.messages)[0]!);
+    assert.ok(text.startsWith('x'.repeat(100)));
+    assert.match(text, /Output cut at 100 characters/);
+  });
+
+  it('declares only active tools and refuses calls to the others', async () => {
+    const log: string[] = [];
+    const hidden = new FunctionTool({
+      name: 'hidden',
+      description: 'Hidden',
+      input: s.object({}),
+      run: async () => 'ran',
+    });
+    const { run, model } = setup([toolCallReply('hidden', {}), textReply('ok')], {
+      tools: [echoTool(log), hidden],
+      selector: { active: () => new Set(['echo']) },
+    });
+    const result = await run();
+    assert.deepEqual(
+      model.requests[0]!.tools?.map((t) => t.name),
+      ['echo'],
+    );
+    assert.match(messageText(toolResults(result.messages)[0]!), /not available in this turn/);
+  });
+
+  it('delivers progress and ignores observers that throw', async () => {
+    const progressing = new FunctionTool({
+      name: 'work',
+      description: 'Work',
+      input: s.object({}),
+      run: async (_i, ctx) => {
+        ctx.progress('50%');
+        await new Promise((r) => setTimeout(r, 1));
+        return 'done';
+      },
+    });
+    const recorder = new RecordingObserver();
+    const { run } = setup([toolCallReply('work', {}), textReply('ok')], {
+      tools: [progressing],
+      observers: [
+        {
+          onEvent: () => {
+            throw new Error('observer bug');
+          },
+        },
+        { onEvent: async () => Promise.reject(new Error('async observer bug')) },
+        recorder,
+      ],
+    });
+    const result = await run();
+    assert.equal(result.end.reason, 'complete');
+    assert.deepEqual(
+      recorder.of('tool_progress').map((e) => e.text),
+      ['50%'],
+    );
+  });
+
+  it('validates options', () => {
+    const model = new ScriptedModel([]);
+    assert.throws(() => new Agent({ model, limits: { maxTurns: 0 } }), /maxTurns/);
+    assert.throws(
+      () => new Agent({ model, limits: { maxTurns: 1, maxConcurrency: 0 } }),
+      /maxConcurrency/,
+    );
+    assert.throws(
+      () => new Agent({ model, limits: { maxTurns: 1 }, tools: [echoTool(), echoTool()] }),
+      /Duplicate tool name/,
+    );
+    assert.throws(
+      () => new Agent({ model, limits: { maxTurns: 1 }, toolExecution: 'fast' as never }),
+      /toolExecution/,
+    );
+    assert.throws(
+      () =>
+        new FunctionTool({
+          name: 'bad name',
+          description: 'x',
+          input: s.object({}),
+          run: async () => '',
+        }),
+      /tool name/,
+    );
+  });
+});
+
+describe('MemoryCheckpointer conformance', () => {
+  for (const check of checkpointerConformance(() => {
+    const checkpointer = new MemoryCheckpointer();
+    return { checkpointer, read: async () => checkpointer.messages };
+  })) {
+    it(check.name, () => check.run());
+  }
+});

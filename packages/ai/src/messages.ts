@@ -41,6 +41,7 @@ export function parseMessage(value: unknown): Message {
         ...(replay === undefined
           ? {}
           : { replay: { provider: replay.provider as string, data: replay.data ?? null } }),
+        ...(value.interrupted === true ? { interrupted: true } : {}),
       };
     }
     case 'tool': {
@@ -55,6 +56,7 @@ export function parseMessage(value: unknown): Message {
         callId: value.callId,
         content,
         ...(value.isError === true ? { isError: true } : {}),
+        ...(value.structured === undefined ? {} : { structured: value.structured }),
       };
     }
     default:

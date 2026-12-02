@@ -1,0 +1,119 @@
+# @tokenfold/agent
+
+The agent tool loop: ask a model, run the tools it calls, save every message, repeat until it
+answers. Runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and browsers.
+
+```sh
+pnpm add @tokenfold/agent @tokenfold/ai @tokenfold/schema
+```
+
+```ts
+import { userMessage } from '@tokenfold/ai';
+import { CloudflareAiModel } from '@tokenfold/ai/cloudflare';
+import { s } from '@tokenfold/schema';
+import { Agent, FunctionTool, MemoryCheckpointer } from '@tokenfold/agent';
+
+const weather = new FunctionTool({
+  name: 'weather',
+  description: 'Current weather for a city',
+  input: s.object({ city: s.string({ maxLength: 100 }) }),
+  traits: { readOnly: true, replaySafe: true },
+  run: async ({ city }) => `It is sunny in ${city}.`,
+});
+
+const agent = new Agent({
+  model: new CloudflareAiModel({ accountId, apiToken, model: '@cf/moonshotai/kimi-k2.6' }),
+  tools: [weather],
+  limits: { maxTurns: 10, maxToolCalls: 20, deadlineMs: 120_000 },
+});
+
+const result = await agent.run({
+  system: 'You are a helpful assistant.',
+  messages: [userMessage('What is the weather in Lisbon?')],
+  checkpointer: new MemoryCheckpointer(),
+  signal: AbortSignal.timeout(180_000),
+});
+result.end.reason; // 'complete'
+```
+
+An `Agent` holds configuration, not a conversation, so one instance serves many runs. For a
+conversation that persists across runs, use `@tokenfold/harness`.
+
+## What the loop guarantees
+
+- **Every message is saved before the loop acts on it.** The `Checkpointer` is awaited for each
+  assistant reply and tool result, so storage never lags what has happened.
+- **Results are saved in call order**, even when calls run in parallel (`toolExecution: 'parallel'`,
+  at most `limits.maxConcurrency` at once). A tool with `traits.sequential` makes its whole batch
+  run one call at a time.
+- **Bad calls become results, not crashes.** An unknown tool, malformed arguments, input that fails
+  the tool's schema, a spent budget, or a tool that throws all become error results the model reads
+  and can correct.
+- **Stopping is honest.** When the signal aborts, a running tool gets `stopGraceMs` to finish. Then
+  every unanswered call gets a result that says what is known: "not run", or "may have partly taken
+  effect". Text that had streamed is kept as an `interrupted` reply.
+- **Resume repeats only what is safe.** `run({ resume: true })` runs the calls a lost run left
+  unanswered, and only if their tools are `replaySafe`. Each call's `context.operationId` is stable
+  across runs, so a tool with side effects can pass it on as an idempotency key.
+
+## Ports
+
+Each is a small interface passed as an option. All are optional except the checkpointer.
+
+| Port | Purpose |
+|---|---|
+| `Checkpointer` | Saves each message (`save(message, signal)`) |
+| `ToolGate` | Allows, denies (optionally stopping the run) or rewrites a call. Fails closed: a gate that throws stops the run and the call does not run |
+| `ToolResultFilter` | Rewrites a result before it is saved (redaction, for example) |
+| `SteeringSource` | Messages a person sent mid-run, delivered between turns |
+| `ContextPreparer` | Builds the model-visible context before each turn (compaction, for example) |
+| `OverflowRecovery` | Returns a smaller context when the provider says it is too large; the turn is retried once |
+| `ToolSelector` | Which tools are declared to the next turn (deferred tools) |
+| `AgentObserver` | Receives events. Guarded: an observer that throws cannot change the run |
+
+Retries and fallback between models are not part of the loop. Wrap the model in `RetryingModel` and
+`FallbackModel` from `@tokenfold/ai` instead.
+
+## Limits
+
+| `limits` field | Effect |
+|---|---|
+| `maxTurns` (required) | Model turns. With `finalTurnNote`, the last turn is asked to answer instead of calling tools |
+| `maxToolCalls` | Tool executions. Later calls get a "not run" result |
+| `maxInputTokens`, `maxOutputTokens` | Provider-reported token totals |
+| `deadlineMs` | Wall-clock budget from the start of the run |
+| `maxConcurrency` | Parallel calls at once (default 4) |
+| `maxToolResultChars` | Longest text a result keeps; longer text is cut with a note (default 50,000) |
+
+## Tools
+
+`FunctionTool` wraps one function. Subclass `BaseTool` for a tool with state or dependencies. Both
+validate input against the schema before the gate sees it. A tool returns text, or
+`{ content, structured?, isError? }`. `structured` is saved on the tool message for the
+application and never sent to a model.
+
+`context.endRun()` ends the run after the batch without another turn, unless steering arrived.
+`context.progress(text)` reports progress to observers.
+
+## Streaming a run to a UI
+
+`@tokenfold/agent/wire` turns a run's events into versioned frames, served as server-sent events:
+
+```ts
+import { ReplayBuffer, SseCodec, WireObserver } from '@tokenfold/agent/wire';
+
+const buffer = new ReplayBuffer({ maxEvents: 5_000, maxBytes: 2_000_000 });
+const agent = new Agent({ model, tools, limits, observers: [new WireObserver(buffer)] });
+
+// In a fetch handler: resume from the client's Last-Event-ID.
+return new SseCodec().response(buffer.subscribe(request.headers.get('last-event-id') ?? undefined, request.signal));
+```
+
+A client that reconnects after older frames were dropped first receives a `gap` frame, so it knows
+to reload instead of silently missing events. `parseFrame` validates frames strictly and refuses
+unknown versions and event types.
+
+## Testing
+
+`@tokenfold/agent/testing` provides `RecordingObserver` and `checkpointerConformance(create)`, the
+checks every `Checkpointer` implementation should pass.

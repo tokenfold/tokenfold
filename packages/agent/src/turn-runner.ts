@@ -1,0 +1,144 @@
+import {
+  type AssistantMessage,
+  ContextOverflowError,
+  type Message,
+  type Model,
+  type ModelRequest,
+  ProviderError,
+  type ToolSpec,
+  type Usage,
+} from '@tokenfold/ai';
+import type { BudgetTracker, EventDispatcher, Transcript } from './support.ts';
+import type { ContextPreparer, OverflowRecovery } from './types.ts';
+
+export interface TurnRunnerOptions {
+  readonly model: Model;
+  readonly transcript: Transcript;
+  readonly events: EventDispatcher;
+  readonly budget: BudgetTracker;
+  readonly signal: AbortSignal;
+  readonly context: ContextPreparer | undefined;
+  readonly overflow: OverflowRecovery | undefined;
+  readonly request: Omit<ModelRequest, 'messages' | 'signal' | 'tools' | 'system'>;
+}
+
+/**
+ * One model turn. Streams deltas to observers and returns the completed reply. When the provider
+ * says the context is too large before anything streamed, it asks `OverflowRecovery` once for a
+ * smaller context and tries again. Text that streamed before a stop or a failure is saved as an
+ * interrupted reply, so the next turn knows what was said.
+ */
+export class TurnRunner {
+  readonly #o: TurnRunnerOptions;
+
+  constructor(options: TurnRunnerOptions) {
+    this.#o = options;
+  }
+
+  async run(
+    turn: number,
+    system: string | undefined,
+    tools: readonly ToolSpec[],
+  ): Promise<{ message: AssistantMessage; usage?: Usage } | undefined> {
+    const { signal, transcript, events, budget } = this.#o;
+    let visible: readonly Message[] = await this.#prepare();
+    let recovered = false;
+    while (true) {
+      if (budget.deadlineReached()) return undefined;
+      let streamed = false;
+      let partial = '';
+      let reported: Usage | undefined;
+      try {
+        for await (const event of this.#o.model.stream({
+          ...this.#o.request,
+          ...(system === undefined ? {} : { system }),
+          messages: visible,
+          ...(tools.length > 0 ? { tools } : {}),
+          signal,
+        })) {
+          switch (event.type) {
+            case 'text':
+              streamed = true;
+              partial += event.text;
+              await events.emit({ type: 'text', turn, text: event.text });
+              break;
+            case 'reasoning':
+              await events.emit({ type: 'reasoning', turn, text: event.text });
+              break;
+            case 'tool_call_delta':
+              streamed = true;
+              await events.emit({
+                type: 'tool_call_delta',
+                turn,
+                index: event.index,
+                name: event.name,
+                ...(event.id === undefined ? {} : { callId: event.id }),
+                text: event.text,
+              });
+              break;
+            case 'usage':
+              reported = event.usage;
+              break;
+            case 'done':
+              return {
+                message: event.message,
+                ...(event.usage === undefined ? {} : { usage: event.usage }),
+              };
+          }
+        }
+        signal.throwIfAborted();
+        throw new ProviderError(
+          this.#o.model.provider,
+          'incomplete',
+          `${this.#o.model.provider}: the stream ended without a reply.`,
+          {
+            retryable: true,
+          },
+        );
+      } catch (error) {
+        // The provider counted this turn's input even though it never completed.
+        if (reported !== undefined) budget.add(reported);
+        if (partial.trim() !== '' && (signal.aborted || error instanceof ProviderError)) {
+          const interrupted: AssistantMessage = {
+            role: 'assistant',
+            content: [{ type: 'text', text: partial }],
+            model: this.#o.model.id,
+            interrupted: true,
+          };
+          try {
+            await transcript.save(interrupted, signal.aborted ? AbortSignal.timeout(1000) : signal);
+          } catch {
+            // Keeping the partial reply is best effort; the original failure is what matters.
+          }
+        }
+        signal.throwIfAborted();
+        if (
+          !(error instanceof ContextOverflowError) ||
+          streamed ||
+          recovered ||
+          this.#o.overflow === undefined
+        ) {
+          throw error;
+        }
+        recovered = true;
+        const smaller = await this.#o.overflow.recover(
+          structuredClone(transcript.messages),
+          signal,
+        );
+        signal.throwIfAborted();
+        await events.emit({ type: 'context_overflow', turn, recovered: smaller !== undefined });
+        if (smaller === undefined) throw error;
+        visible = smaller;
+      }
+    }
+  }
+
+  async #prepare(): Promise<readonly Message[]> {
+    const { context, transcript, signal } = this.#o;
+    // A snapshot: the transcript keeps growing while a provider may still read its request.
+    if (context === undefined) return [...transcript.messages];
+    const prepared = await context.prepare(structuredClone(transcript.messages), signal);
+    signal.throwIfAborted();
+    return prepared;
+  }
+}

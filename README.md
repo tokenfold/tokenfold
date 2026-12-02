@@ -8,7 +8,7 @@ dependencies, and runs unchanged on Node 24+, Deno, Bun, Cloudflare Workers and 
 | [`@tokenfold/util`](packages/util) | ready | Errors, canonical JSON, sha256, globs, a semaphore, a bounded queue, clocks |
 | [`@tokenfold/schema`](packages/schema) | ready | JSON Schema validation, typed builders, strict tool mode |
 | [`@tokenfold/ai`](packages/ai) | ready | Messages, streaming models; Cloudflare Workers AI and AI Gateway, Anthropic, Gemini, Bedrock and OpenAI-compatible providers; retry and fallback |
-| `@tokenfold/agent` | planned | The agent loop: tools, gates, budgets, checkpoints, resume |
+| [`@tokenfold/agent`](packages/agent) | ready | The agent loop: tools, gates, budgets, checkpoints, resume, a run-event stream for UIs |
 | `@tokenfold/harness` | planned | Sessions, compaction, system prompts, tool policy and approvals |
 | `@tokenfold/runtime` | planned | Workspace, shell, script engine and durable-step interfaces |
 | `@tokenfold/skills` | planned | SKILL.md loading, discovery, signed bundles |

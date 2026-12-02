@@ -1,0 +1,212 @@
+import { type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
+import { requireInteger, SystemClock } from '@tokenfold/util';
+import { BudgetTracker, EventDispatcher, limitText, Transcript } from './support.ts';
+import { ToolExecutor } from './tool-executor.ts';
+import { ToolRegistry } from './tools.ts';
+import { TurnRunner } from './turn-runner.ts';
+import type {
+  AgentEvent,
+  AgentOptions,
+  EndReason,
+  LimitKind,
+  RunInput,
+  RunResult,
+} from './types.ts';
+
+const DEFAULT_CONCURRENCY = 4;
+const DEFAULT_RESULT_CHARS = 50_000;
+const DEFAULT_STOP_GRACE_MS = 5_000;
+
+/**
+ * Runs the tool loop: ask the model, run the calls it makes, save every message, repeat until the
+ * model answers without calls or a budget is spent. An `Agent` holds configuration and ports but no
+ * conversation, so one instance serves many runs. Each `run` is independent.
+ */
+export class Agent {
+  readonly #o: AgentOptions;
+  readonly #registry: ToolRegistry;
+
+  constructor(options: AgentOptions) {
+    if (typeof options?.model?.stream !== 'function') throw new TypeError('model must be a Model.');
+    const limits = options.limits;
+    if (typeof limits !== 'object' || limits === null) throw new TypeError('limits is required.');
+    requireInteger(limits.maxTurns, 'limits.maxTurns', { min: 1, max: 10_000 });
+    for (const key of [
+      'maxToolCalls',
+      'maxInputTokens',
+      'maxOutputTokens',
+      'deadlineMs',
+    ] as const) {
+      if (limits[key] !== undefined) requireInteger(limits[key], `limits.${key}`);
+    }
+    if (limits.maxConcurrency !== undefined)
+      requireInteger(limits.maxConcurrency, 'limits.maxConcurrency', { min: 1, max: 64 });
+    if (limits.maxToolResultChars !== undefined) {
+      requireInteger(limits.maxToolResultChars, 'limits.maxToolResultChars', { min: 100 });
+    }
+    if (
+      options.toolExecution !== undefined &&
+      options.toolExecution !== 'sequential' &&
+      options.toolExecution !== 'parallel'
+    ) {
+      throw new TypeError('toolExecution must be sequential or parallel.');
+    }
+    if (options.stopGraceMs !== undefined) requireInteger(options.stopGraceMs, 'stopGraceMs');
+    if (
+      options.finalTurnNote !== undefined &&
+      (typeof options.finalTurnNote !== 'string' || options.finalTurnNote.trim() === '')
+    ) {
+      throw new TypeError('finalTurnNote must be non-empty text.');
+    }
+    this.#o = options;
+    this.#registry = new ToolRegistry(options.tools ?? []);
+  }
+
+  get tools(): ToolRegistry {
+    return this.#registry;
+  }
+
+  async run(input: RunInput): Promise<RunResult> {
+    if (!(input?.signal instanceof AbortSignal)) throw new TypeError('input.signal is required.');
+    if (typeof input.checkpointer?.save !== 'function')
+      throw new TypeError('input.checkpointer is required.');
+    if (!Array.isArray(input.messages)) throw new TypeError('input.messages must be an array.');
+    const { signal } = input;
+    signal.throwIfAborted();
+    const o = this.#o;
+    const events = new EventDispatcher(o.observers ?? [], signal);
+    const budget = new BudgetTracker(o.limits, o.clock ?? new SystemClock());
+    const transcript = new Transcript(input.messages, input.checkpointer, events, signal);
+    const executor = new ToolExecutor({
+      registry: this.#registry,
+      transcript,
+      events,
+      budget,
+      signal,
+      gate: o.gate,
+      filter: o.resultFilter,
+      parallel: o.toolExecution === 'parallel',
+      maxConcurrency: o.limits.maxConcurrency ?? DEFAULT_CONCURRENCY,
+      maxResultChars: o.limits.maxToolResultChars ?? DEFAULT_RESULT_CHARS,
+      stopGraceMs: o.stopGraceMs ?? DEFAULT_STOP_GRACE_MS,
+      operationScope: input.operationScope,
+    });
+    const runner = new TurnRunner({
+      model: o.model,
+      transcript,
+      events,
+      budget,
+      signal,
+      context: o.context,
+      overflow: o.overflow,
+      request: o.request ?? {},
+    });
+    const finish = async (reason: EndReason, limit?: LimitKind): Promise<RunResult> => {
+      if (limit !== undefined) await events.emit({ type: 'limit', limit });
+      const end: Extract<AgentEvent, { type: 'end' }> = {
+        type: 'end',
+        reason,
+        ...(limit === undefined ? {} : { limit }),
+      };
+      await events.emit(end);
+      return { messages: transcript.messages, added: transcript.added, usage: budget.usage, end };
+    };
+    const steer = async (): Promise<boolean> => {
+      if (o.steering === undefined) return false;
+      const taken = await o.steering.take(signal);
+      signal.throwIfAborted();
+      if (!Array.isArray(taken)) throw new TypeError('SteeringSource.take must return an array.');
+      for (const message of taken) {
+        if (message?.role !== 'user')
+          throw new TypeError('Steering messages must be user messages.');
+        await transcript.save(message);
+      }
+      if (taken.length > 0) await events.emit({ type: 'steer', count: taken.length });
+      return taken.length > 0;
+    };
+
+    try {
+      const open = Agent.unresolvedCalls(transcript.messages);
+      if (open.length > 0) {
+        if (input.resume !== true) {
+          throw new TypeError(
+            'The conversation ends with unanswered tool calls. Pass resume: true to run them, or answer them first.',
+          );
+        }
+        const unsafe = open.filter(
+          (call) => this.#registry.get(call.name)?.traits?.replaySafe !== true,
+        );
+        if (unsafe.length > 0) {
+          throw new TypeError(
+            `Cannot resume ${unsafe.map((c) => c.name).join(', ')}: only replay-safe tools run again.`,
+          );
+        }
+        const outcome = await executor.run(open, undefined);
+        if (outcome.stopped) return await finish('stopped');
+        if (outcome.endRun && !(await steer())) return await finish('ended_by_tool');
+      }
+      let steered = false;
+      const { maxTurns } = o.limits;
+      for (let turn = 1; turn <= maxTurns; turn++) {
+        signal.throwIfAborted();
+        const spent = budget.runLimit();
+        if (spent !== undefined) return await finish('limit', spent);
+        await events.emit({ type: 'turn_start', turn });
+        if (!steered) await steer();
+        steered = false;
+        const final = o.finalTurnNote !== undefined && turn === maxTurns;
+        const system = final
+          ? [input.system, o.finalTurnNote].filter(Boolean).join('\n\n')
+          : input.system;
+        const active = o.selector?.active(transcript.messages, this.#registry.list());
+        const completion = await runner.run(turn, system, this.#registry.specs(active));
+        if (completion === undefined) return await finish('limit', 'deadline');
+        await transcript.save(completion.message);
+        if (completion.usage !== undefined) {
+          budget.add(completion.usage);
+          await events.emit({ type: 'usage', turn, usage: completion.usage });
+        }
+        const calls = toolCalls(completion.message);
+        if (calls.length === 0) {
+          await events.emit({ type: 'turn_end', turn });
+          return await finish('complete');
+        }
+        if (final) {
+          // No turn remains to read results; each call is recorded as not run.
+          await executor.refuseAll(calls, limitText('turns'));
+          await events.emit({ type: 'turn_end', turn });
+          return await finish('limit', 'turns');
+        }
+        const outcome = await executor.run(calls, active);
+        await events.emit({ type: 'turn_end', turn });
+        if (outcome.stopped) return await finish('stopped');
+        if (turn < maxTurns && budget.runLimit() === undefined) steered = await steer();
+        if (outcome.endRun && !steered) return await finish('ended_by_tool');
+      }
+      return await finish('limit', 'turns');
+    } catch (error) {
+      if (signal.aborted) {
+        await events.emit({ type: 'end', reason: 'stopped' });
+        throw signal.reason;
+      }
+      await events.emit({
+        type: 'end',
+        reason: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error;
+    }
+  }
+
+  /** The calls of the last assistant message that have no result yet. */
+  static unresolvedCalls(messages: readonly Message[]): ToolCallPart[] {
+    let index = messages.length - 1;
+    while (index >= 0 && messages[index]!.role === 'tool') index--;
+    const last = messages[index];
+    if (last?.role !== 'assistant') return [];
+    const answered = new Set<string>();
+    for (const message of messages.slice(index + 1))
+      if (message.role === 'tool') answered.add(message.callId);
+    return toolCalls(last).filter((call) => !answered.has(call.id));
+  }
+}

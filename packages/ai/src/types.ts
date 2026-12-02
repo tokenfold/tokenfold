@@ -55,6 +55,11 @@ export interface AssistantMessage {
   readonly model?: string;
   /** Provider-owned data needed to send the reply back exactly as produced. Opaque elsewhere. */
   readonly replay?: { readonly provider: string; readonly data: Json };
+  /**
+   * The reply ended while it was being written (the run was stopped, or the provider failed partway).
+   * Its content is what had streamed by then, without tool calls.
+   */
+  readonly interrupted?: true;
 }
 
 export interface ToolMessage {
@@ -62,6 +67,8 @@ export interface ToolMessage {
   readonly callId: string;
   readonly content: readonly Part[];
   readonly isError?: boolean;
+  /** Output for the application alongside the content. Never sent to a model. */
+  readonly structured?: Json;
 }
 
 export type Message = UserMessage | AssistantMessage | ToolMessage;

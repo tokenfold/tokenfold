@@ -1,0 +1,252 @@
+import type {
+  AssistantMessage,
+  ImagePart,
+  Message,
+  Model,
+  ModelRequest,
+  TextPart,
+  ToolMessage,
+  Usage,
+  UserMessage,
+} from '@tokenfold/ai';
+import type { Clock, Json, JsonObject } from '@tokenfold/util';
+
+// ── Tools ───────────────────────────────────────────────────────────────────
+
+/** Services the loop offers a running tool. */
+export interface ToolContext {
+  /** The call being run, as the model named it. */
+  readonly callId: string;
+  /**
+   * The call's stable identity: the same every time this call runs, including when a lost run is
+   * resumed. A tool with external effects passes it to the service as an idempotency key.
+   */
+  readonly operationId: string;
+  /** Aborts when the run is stopped. A tool should end promptly when it does. */
+  readonly signal: AbortSignal;
+  /** Reports progress for display (recent output, a percentage). Never shown to the model. */
+  progress(text: string): void;
+  /** Asks for the run to end after this batch without another model turn. Honored only on success. */
+  endRun(): void;
+  /** Relays a nested gate's stop: remaining calls are refused and no further turn runs. */
+  stopRun(): void;
+}
+
+/** What a tool returns. Content is text and images only. */
+export interface ToolResult {
+  readonly content: readonly (TextPart | ImagePart)[];
+  /** Output for the application. Recorded on the tool message, never sent to a model. */
+  readonly structured?: Json;
+  readonly isError?: boolean;
+}
+
+/** How a tool may be run. */
+export interface ToolTraits {
+  /** Never runs alongside other calls; its whole batch runs one at a time. */
+  readonly sequential?: boolean;
+  /** Running it again with the same input has no further effect, so a resumed run may repeat it. */
+  readonly replaySafe?: boolean;
+  /** Changes nothing outside itself. For policy and display. */
+  readonly readOnly?: boolean;
+}
+
+/** An executable tool. `BaseTool` and `FunctionTool` implement it. */
+export interface Tool {
+  readonly name: string;
+  readonly description: string;
+  /** A JSON Schema object for the input. */
+  readonly parameters: JsonObject;
+  readonly traits?: ToolTraits | undefined;
+  readonly strict?: 'prefer' | 'require' | undefined;
+  /** Validates and normalizes input before gating. Throwing reports the message to the model. */
+  parse?(input: JsonObject): JsonObject;
+  execute(input: JsonObject, context: ToolContext): Promise<ToolResult | string>;
+}
+
+/** A call the loop is about to run, as gates and filters see it. */
+export interface ToolCall {
+  readonly callId: string;
+  readonly name: string;
+  readonly input: JsonObject;
+}
+
+// ── Ports ───────────────────────────────────────────────────────────────────
+
+/** Persists each message before the loop moves on. The only required port. */
+export interface Checkpointer {
+  save(message: Message, signal: AbortSignal): Promise<void>;
+}
+
+/** A gate's answer for one call. */
+export type GateDecision =
+  | { readonly allow: true; readonly input?: JsonObject; readonly decisionId?: string }
+  | {
+      readonly allow: false;
+      readonly reason: string;
+      readonly reasonCode?: string;
+      readonly decisionId?: string;
+      /** Also end the run after this batch. */
+      readonly stop?: boolean;
+    };
+
+/**
+ * Decides whether a call runs, possibly with edited input. Fails closed: when `check` throws, the
+ * call does not run and the run stops with that error.
+ */
+export interface ToolGate {
+  check(call: ToolCall, signal: AbortSignal): Promise<GateDecision>;
+}
+
+/** Rewrites a result before it is saved (truncation, redaction). Throwing stops the run. */
+export interface ToolResultFilter {
+  filter(call: ToolCall, result: ToolResult, signal: AbortSignal): Promise<ToolResult>;
+}
+
+/** Messages a person sent while the run was working, delivered between turns. */
+export interface SteeringSource {
+  take(signal: AbortSignal): Promise<readonly UserMessage[]>;
+}
+
+/** Derives the model-visible context before each turn (compaction, for example). */
+export interface ContextPreparer {
+  prepare(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[]>;
+}
+
+/**
+ * Called once per turn when the provider says the context is too large. Return a smaller
+ * model-visible context to retry that turn with, or `undefined` to fail the run.
+ */
+export interface OverflowRecovery {
+  recover(
+    messages: readonly Message[],
+    signal: AbortSignal,
+  ): Promise<readonly Message[] | undefined>;
+}
+
+/** Which tools are declared to the next turn. Others stay executable but calls to them are refused. */
+export interface ToolSelector {
+  active(messages: readonly Message[], tools: readonly Tool[]): ReadonlySet<string>;
+}
+
+/** Watches a run. Guarded: an observer that throws or rejects cannot change the run. */
+export interface AgentObserver {
+  onEvent(event: AgentEvent): void | Promise<void>;
+}
+
+// ── Events ──────────────────────────────────────────────────────────────────
+
+export type EndReason = 'complete' | 'limit' | 'stopped' | 'ended_by_tool' | 'error';
+export type LimitKind = 'turns' | 'toolCalls' | 'inputTokens' | 'outputTokens' | 'deadline';
+
+export type AgentEvent =
+  | { readonly type: 'turn_start'; readonly turn: number }
+  | { readonly type: 'turn_end'; readonly turn: number }
+  | { readonly type: 'text'; readonly turn: number; readonly text: string }
+  | { readonly type: 'reasoning'; readonly turn: number; readonly text: string }
+  | {
+      readonly type: 'tool_call_delta';
+      readonly turn: number;
+      readonly index: number;
+      readonly name: string;
+      readonly callId?: string;
+      readonly text: string;
+    }
+  | { readonly type: 'message'; readonly message: Message }
+  | { readonly type: 'usage'; readonly turn: number; readonly usage: Usage }
+  | {
+      readonly type: 'tool_start';
+      readonly callId: string;
+      readonly name: string;
+      readonly input: JsonObject;
+    }
+  | {
+      readonly type: 'tool_progress';
+      readonly callId: string;
+      readonly name: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: 'tool_end';
+      readonly callId: string;
+      readonly name: string;
+      readonly isError: boolean;
+      readonly blocked: boolean;
+      readonly durationMs?: number;
+      readonly decisionId?: string;
+      readonly reasonCode?: string;
+    }
+  | { readonly type: 'steer'; readonly count: number }
+  | { readonly type: 'context_overflow'; readonly turn: number; readonly recovered: boolean }
+  | { readonly type: 'limit'; readonly limit: LimitKind }
+  | {
+      readonly type: 'end';
+      readonly reason: EndReason;
+      readonly limit?: LimitKind;
+      readonly error?: string;
+    };
+
+// ── Options ─────────────────────────────────────────────────────────────────
+
+/** Budgets for one run. Token budgets count provider-reported usage. */
+export interface RunLimits {
+  /** Model turns. Required. */
+  readonly maxTurns: number;
+  /** Tool executions. Later calls get a "not run" result and the model answers with what it has. */
+  readonly maxToolCalls?: number;
+  readonly maxInputTokens?: number;
+  readonly maxOutputTokens?: number;
+  /** Wall-clock budget from the run's start, in milliseconds. */
+  readonly deadlineMs?: number;
+  /** Most calls running at once when tools run in parallel. Defaults to 4. */
+  readonly maxConcurrency?: number;
+  /** Longest text a tool result keeps; longer text is cut with a note. Defaults to 50,000. */
+  readonly maxToolResultChars?: number;
+}
+
+export interface AgentOptions {
+  readonly model: Model;
+  readonly tools?: readonly Tool[];
+  readonly limits: RunLimits;
+  /** `sequential` (default) runs calls one at a time; `parallel` runs a batch concurrently, up to `maxConcurrency`. */
+  readonly toolExecution?: 'sequential' | 'parallel';
+  readonly gate?: ToolGate;
+  readonly resultFilter?: ToolResultFilter;
+  readonly steering?: SteeringSource;
+  readonly context?: ContextPreparer;
+  readonly overflow?: OverflowRecovery;
+  readonly selector?: ToolSelector;
+  readonly observers?: readonly AgentObserver[];
+  /** Request settings passed to every turn. */
+  readonly request?: Pick<
+    ModelRequest,
+    'reasoning' | 'temperature' | 'toolChoice' | 'cacheKey' | 'maxOutputTokens'
+  >;
+  /** How long a running tool may take to settle after the run is stopped. Defaults to 5,000 ms. */
+  readonly stopGraceMs?: number;
+  /** Added to the system prompt on the last allowed turn, asking for an answer instead of more calls. */
+  readonly finalTurnNote?: string;
+  readonly clock?: Clock;
+}
+
+export interface RunInput {
+  readonly system?: string;
+  /** The conversation so far, ending with the new user message (or with calls to resume). */
+  readonly messages: readonly Message[];
+  readonly checkpointer: Checkpointer;
+  readonly signal: AbortSignal;
+  /** Run the replay-safe calls a lost run left unanswered before the first turn. */
+  readonly resume?: boolean;
+  /** Names the conversation in each call's `operationId`, such as a thread id. */
+  readonly operationScope?: string;
+}
+
+export interface RunResult {
+  /** The whole conversation after the run. */
+  readonly messages: readonly Message[];
+  /** The messages this run added, in order. */
+  readonly added: readonly Message[];
+  readonly usage: Usage;
+  readonly end: Extract<AgentEvent, { type: 'end' }>;
+}
+
+export type { AssistantMessage, ToolMessage };
