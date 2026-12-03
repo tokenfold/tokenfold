@@ -1,0 +1,26 @@
+name: Downstream
+
+# After CI passes on main, run tokenfold-platform's CI against the same tokenfold commit.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  platform:
+    name: Start tokenfold-platform CI
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch
+        env:
+          # A fine-grained token for blakebauman/tokenfold-platform only, with Actions: read and write.
+          GH_TOKEN: ${{ secrets.PLATFORM_DISPATCH_TOKEN }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh workflow run ci.yml --repo blakebauman/tokenfold-platform --ref main -f tokenfold-ref="$SHA"
+          echo "Started tokenfold-platform CI against $SHA" >> "$GITHUB_STEP_SUMMARY"
