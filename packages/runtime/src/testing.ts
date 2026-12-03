@@ -1,6 +1,8 @@
-// Test helpers: a script engine that runs functions, and conformance checks for `Workspace`.
+// Test helpers: a script engine that runs functions, and conformance checks for `Workspace` and
+// `DurableStep`.
 
 import type { Json } from '@tokenfold/util';
+import type { DurableStep } from './durable.ts';
 import { WorkspaceError } from './errors.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
 import type { Workspace } from './workspace.ts';
@@ -146,6 +148,193 @@ export function workspaceConformance(
         await ws.write('big', 'x'.repeat(100));
         await rejectsWith(ws.read('big', { maxBytes: 10 }), 'too_large', 'reading past maxBytes');
         await rejectsWith(ws.read('nope'), 'not_found', 'reading a missing file');
+      },
+    },
+  ];
+}
+
+/** A durable run as `durableStepConformance` drives it. */
+export interface DurableStepSubject {
+  /** The step for the run. */
+  readonly step: DurableStep;
+  /**
+   * A step for the same run after a simulated crash and restart: it keeps what was recorded and
+   * nothing else. Each call restarts from the step returned last.
+   */
+  restart(): DurableStep | Promise<DurableStep>;
+  /** Delivers an event to the run, as the engine's own event API would. */
+  send(type: string, payload: Json): void | Promise<void>;
+}
+
+/**
+ * Checks every `DurableStep` should pass. `create` returns a new, empty run each time. The checks
+ * use short real timeouts (tens of milliseconds) and never wait on a sleep in the future.
+ */
+export function durableStepConformance(
+  create: () => DurableStepSubject | Promise<DurableStepSubject>,
+): ConformanceCase[] {
+  const fail = (message: string): never => {
+    throw new Error(`DurableStep contract: ${message}`);
+  };
+  const rejects = async (work: Promise<unknown>, what: string): Promise<void> => {
+    try {
+      await work;
+    } catch {
+      return;
+    }
+    fail(`${what} must reject`);
+  };
+  const counter = (): { count: () => number; fn: <T>(value: T) => () => Promise<T> } => {
+    let n = 0;
+    return {
+      count: () => n,
+      fn: (value) => async () => {
+        n++;
+        return value;
+      },
+    };
+  };
+  return [
+    {
+      name: 'runs a step once and returns its recorded result after a restart',
+      async run() {
+        const subject = await create();
+        const runs = counter();
+        const first = await subject.step.do('charge', runs.fn({ id: 'ch_1', amount: 5 }));
+        if (JSON.stringify(first) !== '{"id":"ch_1","amount":5}') fail('do must return the result');
+        const again = await subject.step.do('charge', runs.fn({ id: 'ch_2', amount: 9 }));
+        if ((again as { id: string }).id !== 'ch_1') fail('a completed step must not run again');
+        const replay = await subject.restart();
+        const replayed = await replay.do('charge', runs.fn({ id: 'ch_3', amount: 1 }));
+        if ((replayed as { id: string }).id !== 'ch_1')
+          fail('a completed step must return its recorded result after a restart');
+        if (runs.count() !== 1) fail(`the step ran ${runs.count()} times, not once`);
+      },
+    },
+    {
+      name: 'keeps steps with different names apart',
+      async run() {
+        const subject = await create();
+        const a = await subject.step.do('a', async () => 'A');
+        const b = await subject.step.do('b', async () => 'B');
+        if (a !== 'A' || b !== 'B') fail('each name must record its own result');
+      },
+    },
+    {
+      name: 'records null results',
+      async run() {
+        const subject = await create();
+        const runs = counter();
+        await subject.step.do('nothing', runs.fn(null));
+        const replay = await subject.restart();
+        if ((await replay.do('nothing', runs.fn(null))) !== null) fail('null must round-trip');
+        if (runs.count() !== 1) fail('a step that returned null must count as completed');
+      },
+    },
+    {
+      name: 'returns copies, so changing a result does not change the record',
+      async run() {
+        const subject = await create();
+        const value = (await subject.step.do('list', async () => [1, 2])) as number[];
+        value.push(3);
+        const again = (await subject.step.do('list', async () => [9])) as number[];
+        if (again.length !== 2) fail('the recorded result must not share memory with the caller');
+      },
+    },
+    {
+      name: 'does not record a step that failed, so it runs again after a restart',
+      async run() {
+        const subject = await create();
+        await rejects(
+          subject.step.do('flaky', async () => {
+            throw new Error('down');
+          }),
+          'a step whose function throws',
+        );
+        const replay = await subject.restart();
+        if ((await replay.do('flaky', async () => 'up')) !== 'up')
+          fail('a failed step must run again');
+      },
+    },
+    {
+      name: 'retries with increasing attempt numbers, starting at 1',
+      async run() {
+        const subject = await create();
+        const attempts: number[] = [];
+        const value = await subject.step.do(
+          'retry',
+          async ({ attempt }) => {
+            attempts.push(attempt);
+            if (attempt < 3) throw new Error(`attempt ${attempt} failed`);
+            return 'ok';
+          },
+          { retries: { limit: 2, delayMs: 1 } },
+        );
+        if (value !== 'ok') fail('a retried step must return the successful result');
+        if (attempts.join(',') !== '1,2,3')
+          fail(`attempts must be 1,2,3, got ${attempts.join(',')}`);
+        await rejects(
+          subject.step.do(
+            'exhausted',
+            async () => {
+              throw new Error('always');
+            },
+            { retries: { limit: 1, delayMs: 1 } },
+          ),
+          'a step that fails past its retry limit',
+        );
+      },
+    },
+    {
+      name: 'fails an attempt that runs past timeoutMs',
+      async run() {
+        const subject = await create();
+        await rejects(
+          subject.step.do('hang', () => new Promise<Json>(() => undefined), { timeoutMs: 20 }),
+          'an attempt past its timeout',
+        );
+      },
+    },
+    {
+      name: 'returns from sleepUntil a time already past, once',
+      async run() {
+        const subject = await create();
+        await subject.step.sleepUntil('nap', 0);
+        const replay = await subject.restart();
+        await replay.sleepUntil('nap', 0);
+      },
+    },
+    {
+      name: 'delivers an event sent before or after the wait, and records it',
+      async run() {
+        const subject = await create();
+        const waiting = subject.step.waitForEvent<Json>('approval', {
+          type: 'approved',
+          timeoutMs: 5_000,
+        });
+        await subject.send('approved', { by: 'ada' });
+        if (((await waiting) as { by: string }).by !== 'ada')
+          fail('the waiting step must get the event');
+        await subject.send('early', 1);
+        if ((await subject.step.waitForEvent('later', { type: 'early', timeoutMs: 5_000 })) !== 1)
+          fail('an event sent before the wait must be kept for it');
+        const replay = await subject.restart();
+        const replayed = await replay.waitForEvent<Json>('approval', {
+          type: 'approved',
+          timeoutMs: 20,
+        });
+        if ((replayed as { by: string }).by !== 'ada')
+          fail('a received event must be returned after a restart without waiting');
+      },
+    },
+    {
+      name: 'fails a wait for an event that never comes',
+      async run() {
+        const subject = await create();
+        await rejects(
+          subject.step.waitForEvent('never', { type: 'nothing', timeoutMs: 20 }),
+          'a wait past its timeout',
+        );
       },
     },
   ];

@@ -32,7 +32,7 @@ import {
   WorkspaceError,
   WorkspaceToolkit,
 } from '../src/index.ts';
-import { FakeScriptEngine, workspaceConformance } from '../src/testing.ts';
+import { durableStepConformance, FakeScriptEngine, workspaceConformance } from '../src/testing.ts';
 
 const ctx = (overrides: Partial<ToolContext> = {}): ToolContext => ({
   callId: 'c1',
@@ -498,6 +498,23 @@ describe('CodemodeTool', () => {
     );
     assert.match(text(await call(tool, { script: 'unknown' })), /Unknown tool: run_script/);
   });
+});
+
+describe('MemoryStep conformance', () => {
+  for (const check of durableStepConformance(() => {
+    let step = new MemoryStep();
+    return {
+      get step() {
+        return step;
+      },
+      restart() {
+        step = new MemoryStep({ completed: step.snapshot() });
+        return step;
+      },
+      send: (type, payload) => step.send(type, payload),
+    };
+  }))
+    it(check.name, () => check.run());
 });
 
 describe('MemoryStep', () => {

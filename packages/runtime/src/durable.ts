@@ -27,7 +27,8 @@ export interface StepOptions {
  * instead of running again. Names must be deterministic (never derived from the time).
  *
  * A durable-execution engine with `do`, `sleepUntil` and `waitForEvent` satisfies this;
- * `MemoryStep` is the in-memory version.
+ * `MemoryStep` is the in-memory version. Every implementation should pass `durableStepConformance`
+ * from `@tokenfold/runtime/testing`.
  */
 export interface DurableStep {
   do<T extends Json>(

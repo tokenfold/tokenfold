@@ -314,7 +314,7 @@ export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, 
 export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onOutput?, cwd?, env? }) } ; export class ShellTool
 export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, seed?, startedAt? }): Promise<Json> }
 export class CodemodeTool;                            // gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript
-export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send) ; TransientStepError
+export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send) ; TransientStepError ; durableStepConformance (from /testing)
 export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one prompt = message step + run step
 // '/testing': workspaceConformance, FakeScriptEngine
 ```
