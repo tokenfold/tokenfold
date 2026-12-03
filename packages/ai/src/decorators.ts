@@ -141,7 +141,7 @@ export class TimeoutModel implements Model {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timeout: ModelTimeoutError | undefined;
     const arm = (which: 'first_event' | 'idle', ms: number | undefined): void => {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       if (ms === undefined) return;
       timer = setTimeout(() => {
         timeout = new ModelTimeoutError(this.provider, which, ms);
@@ -161,7 +161,7 @@ export class TimeoutModel implements Model {
       if (timeout !== undefined && !request.signal.aborted) throw timeout;
       throw error;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       await iterator.return?.().catch(() => undefined);
     }
   }

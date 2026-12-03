@@ -160,7 +160,7 @@ export function settleAfterStop<T>(
     timer = setTimeout(() => reject(signal.reason), graceMs);
   };
   const cleanup = (): void => {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     signal.removeEventListener('abort', onStop);
   };
   if (signal.aborted) onStop();
