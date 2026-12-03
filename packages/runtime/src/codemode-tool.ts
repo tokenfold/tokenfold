@@ -124,6 +124,7 @@ export class CodemodeTool extends BaseTool<Input> {
       this.#maxTimeoutSeconds,
     );
     const startedAt = this.#clock.now();
+    const deadline = startedAt + seconds * 1000;
     const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(seconds * 1000)]);
     const pool = new Semaphore({ limit: this.#maxParallel, maxWaiting: this.#maxCalls });
     const printed: string[] = [];
@@ -163,14 +164,16 @@ export class CodemodeTool extends BaseTool<Input> {
     let returned: Json;
     try {
       returned = await this.#engine.run(input.script, host, {
-        deadline: startedAt + seconds * 1000,
+        deadline,
         signal,
         seed: seedOf(ctx.operationId),
         startedAt,
       });
     } catch (error) {
       ctx.signal.throwIfAborted();
-      const reason = signal.aborted
+      // The engine enforces the deadline too, and its timer may fire before ours does.
+      const timedOut = signal.aborted || this.#clock.now() >= deadline;
+      const reason = timedOut
         ? `The script ran past ${seconds} seconds.`
         : error instanceof Error
           ? error.message

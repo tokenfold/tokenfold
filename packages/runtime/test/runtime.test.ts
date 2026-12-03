@@ -498,6 +498,29 @@ describe('CodemodeTool', () => {
     );
     assert.match(text(await call(tool, { script: 'unknown' })), /Unknown tool: run_script/);
   });
+
+  it('reports a timeout the same way when the engine stops the script first', async () => {
+    const clock = new ManualClock(0);
+    const engine = new FakeScriptEngine({
+      // The engine's own deadline fires before the tool's timer does.
+      overdue: async () => {
+        clock.advance(1000);
+        throw new Error('The script ran past its deadline.');
+      },
+      broken: async () => {
+        throw new Error('ReferenceError: x is not defined');
+      },
+    });
+    const tool = new CodemodeTool({ engine, tools: [add], gate: null, clock });
+    assert.match(
+      text(await call(tool, { script: 'overdue', timeout_seconds: 1 })),
+      /^Error: The script ran past 1 seconds\.$/,
+    );
+    assert.match(
+      text(await call(tool, { script: 'broken', timeout_seconds: 1 })),
+      /ReferenceError: x is not defined/,
+    );
+  });
 });
 
 describe('MemoryStep conformance', () => {
