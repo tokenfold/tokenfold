@@ -56,7 +56,9 @@ export interface HarnessOptions {
   readonly operationScope?: string;
   /**
    * When a previous run was lost with calls unanswered, run the replay-safe ones again instead of
-   * recording their outcome as unknown. Use only when resumes are bounded.
+   * recording their outcome as unknown. Use only when resumes are bounded: the harness keeps no
+   * count of them. For crash-safe runs with bounded retries and deduplicated prompts, use
+   * `DurableAgent` from `@tokenfold/runtime`.
    */
   readonly replayInterrupted?: boolean;
   readonly clock?: Clock;
