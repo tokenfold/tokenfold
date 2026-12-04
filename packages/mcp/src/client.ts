@@ -310,6 +310,7 @@ export class McpClient {
         let outcome: StreamOutcome = 'dropped';
         let failure: unknown;
         let delivered = false;
+        let opened = false;
         const started = this.#clock.now();
         try {
           const hello = await this.connect(signal);
@@ -318,6 +319,7 @@ export class McpClient {
             signal,
             lastEventId,
             opened: () => {
+              opened = true;
               // A stream that cannot resume may have missed changes while it was down.
               if (everOpened && (hello.era === 'modern' || lastEventId === undefined))
                 this.#reportMissed(watched);
@@ -342,8 +344,9 @@ export class McpClient {
         }
         if (outcome !== 'dropped') return outcome;
         if (signal.aborted) break;
-        // A stream that delivered something, or stayed up a while, was healthy: start counting again.
-        const healthy = delivered || this.#clock.now() - started >= maxDelay;
+        // A stream that opened and then delivered something, or stayed up a while, was healthy:
+        // start counting again. A failed attempt never counts, however long it took.
+        const healthy = opened && (delivered || this.#clock.now() - started >= maxDelay);
         failures = healthy ? 0 : failures + 1;
         if (failures >= maxAttempts)
           throw failure ?? new McpProtocolError('the notification stream kept closing.');
