@@ -42,7 +42,7 @@ console.log(`\nRefunds that moved money: ${payments.executed}`);
 
 function describe(message: Message): string {
   if (message.role === 'tool') {
-    const text = messageText(message).split('\n')[0]!.slice(0, 90);
+    const text = messageText(message);
     return `${message.isError ? '✗' : '✓'} ${message.callId}: ${text}`;
   }
   const calls = message.content.flatMap((p) => (p.type === 'tool_call' ? [`${p.name}()`] : []));
