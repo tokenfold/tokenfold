@@ -84,6 +84,24 @@ importers:
         specifier: workspace:*
         version: link:../../packages/util
 
+  examples/durable:
+    dependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
+      '@tokenfold/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../../packages/schema
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../../packages/util
+
   examples/evals:
     dependencies:
       '@tokenfold-examples/agent':

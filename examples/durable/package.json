@@ -1,0 +1,20 @@
+{
+  "name": "@tokenfold-examples/durable",
+  "private": true,
+  "version": "0.0.0",
+  "description": "A refund assistant that survives a crash without refunding twice, built on DurableAgent. Runs offline with a scripted model.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "@tokenfold/ai": "workspace:*",
+    "@tokenfold/agent": "workspace:*",
+    "@tokenfold/runtime": "workspace:*",
+    "@tokenfold/schema": "workspace:*",
+    "@tokenfold/util": "workspace:*"
+  }
+}
