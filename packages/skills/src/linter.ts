@@ -11,7 +11,7 @@ const FILE_REFERENCE = /(?:^|[\s(`'"])((?:scripts|references|assets)\/[A-Za-z0-9
 export class SkillLinter {
   lint(skill: Skill): Diagnostic[] {
     const out: Diagnostic[] = [];
-    const path = skill.dir === '' ? 'SKILL.md' : `${skill.dir}/SKILL.md`;
+    const path = skill.dir === '' ? skill.entry : `${skill.dir}/${skill.entry}`;
     const warn = (code: string, message: string): void => {
       out.push({ level: 'warning', code, message, path });
     };

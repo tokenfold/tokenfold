@@ -20,6 +20,7 @@ export {
   FrontmatterParser,
   type ParsedSkillMarkdown,
 } from './frontmatter.ts';
+export { GitignoreMatcher, type GitignoreOptions } from './gitignore.ts';
 export { SkillLinter } from './linter.ts';
 export {
   DEFAULT_SKILL_LIMITS,
@@ -29,6 +30,14 @@ export {
   type SkillLoaderOptions,
 } from './loader.ts';
 export { skillPathProblem } from './paths.ts';
+export {
+  type PromotionDecision,
+  type PromotionEvidence,
+  type PromotionPolicy,
+  type PromotionReason,
+  type PromotionReport,
+  SkillPromotion,
+} from './promotion.ts';
 export { type DiscoverOptions, type IndexOptions, SkillRegistry, skillIndex } from './registry.ts';
 export { Skill, type SkillInit } from './skill.ts';
 export { SkillTool, type SkillToolContext, type SkillToolResult } from './skill-tool.ts';
