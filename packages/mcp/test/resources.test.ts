@@ -310,8 +310,13 @@ describe('McpClient.listen on the GET stream (2025 revisions)', () => {
     client.onResourcesChanged(() => seen.push('resources'));
     client.onPromptsChanged(() => seen.push('prompts'));
     client.onResourceUpdated((uri) => seen.push(`updated ${uri}`));
+    let opens = 0;
     const listening = client.listen({
       resources: ['file:///a'],
+      onOpen: () => {
+        opens++;
+        throw new Error('an onOpen that throws changes nothing');
+      },
       reconnect: { initialDelayMs: 1, maxDelayMs: 5 },
     });
     await until(() => server.requests('resources/subscribe').length === 1, 'the subscribe');
@@ -325,6 +330,7 @@ describe('McpClient.listen on the GET stream (2025 revisions)', () => {
     first.send(note('notifications/prompts/list_changed'), 'e3');
     first.send(note('notifications/resources/updated', { uri: 'file:///a' }), 'e4');
     await until(() => seen.length === 4, 'four notifications');
+    assert.equal(opens, 1, 'onOpen runs when the stream opens');
     first.close();
     await until(
       () => server.received.filter((r) => r.method === 'GET').length === 2,
@@ -339,6 +345,7 @@ describe('McpClient.listen on the GET stream (2025 revisions)', () => {
     assert.deepEqual(seen, ['tools', 'resources', 'prompts', 'updated file:///a']);
     second.send(note('notifications/tools/list_changed'), 'e5');
     await until(() => seen.length === 5, 'a notification on the new stream');
+    assert.equal(opens, 2, 'onOpen runs again after a reconnect');
     await client.close();
     assert.equal(await listening, 'closed');
     assert.ok(second.cancelled, 'closing cancels the open stream');

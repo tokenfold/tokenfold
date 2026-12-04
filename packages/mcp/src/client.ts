@@ -84,6 +84,11 @@ export interface ListenOptions {
   readonly resources?: readonly string[];
   /** Ends listening when it aborts. */
   readonly signal?: AbortSignal;
+  /**
+   * Called each time the stream opens, including after a reconnect. Changes are delivered from then
+   * on, so read anything the listeners keep current here, not before calling `listen`.
+   */
+  readonly onOpen?: () => void;
   readonly reconnect?: {
     /** First wait after a drop, doubled after each failure. Defaults to 1 s. */
     readonly initialDelayMs?: number;
@@ -324,6 +329,7 @@ export class McpClient {
               if (everOpened && (hello.era === 'modern' || lastEventId === undefined))
                 this.#reportMissed(watched);
               everOpened = true;
+              if (options.onOpen !== undefined) safeCall(options.onOpen, []);
             },
             delivered: (id) => {
               delivered = true;

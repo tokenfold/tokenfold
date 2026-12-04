@@ -38,7 +38,7 @@ transparently, since the server didn't run the request it rejected.
 | `readResource(uri, { signal, timeoutMs })` | The resource's contents: `{ type: 'text', text }` or `{ type: 'blob', blob }` (base64). Refuses more than `maxResourceBytes` (8 MiB by default) |
 | `listPrompts()` | Every prompt across pages, up to `maxPrompts` (1,000 by default) |
 | `getPrompt(name, args, { signal, timeoutMs })` | The prompt filled in with string arguments: `{ description?, messages }` |
-| `listen({ resources, signal, reconnect })` | Keeps a notification stream open; see below |
+| `listen({ resources, signal, onOpen, reconnect })` | Keeps a notification stream open; see below |
 | `ping()` | Liveness check (`server/discover` on the modern revision, which has no ping) |
 | `onToolsChanged`, `onResourcesChanged`, `onPromptsChanged` | Called when the server says that list changed |
 | `onResourceUpdated(listener)` | Called with the URI of a watched resource that changed |
@@ -52,9 +52,16 @@ notifications can arrive on any reply, but `listen` keeps a stream open for them
 ```ts
 client.onToolsChanged(() => void refreshTools());
 client.onResourceUpdated((uri) => void reload(uri));
-const ended = await client.listen({ resources: ['file:///notes.md'] });
+const ended = await client.listen({
+  resources: ['file:///notes.md'],
+  // Read what the listeners keep current once the stream is open, so no change falls in between.
+  onOpen: () => void reload('file:///notes.md'),
+});
 // 'closed' | 'aborted' | 'unsupported' | 'ended'
 ```
+
+`onOpen` runs each time the stream opens, after a reconnect too. Changes made before it runs are
+not delivered, so a client that reads first and listens after can miss one.
 
 `listen` runs until `close()`, its `signal`, or the server ending the subscription, and resolves
 with the reason. It resolves `unsupported` at once when the server has no stream. One `listen` runs
