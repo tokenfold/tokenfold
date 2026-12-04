@@ -34,9 +34,42 @@ transparently, since the server didn't run the request it rejected.
 | `connect()` | Handshakes, or returns the existing connection. Other methods connect on first use |
 | `listTools()` | Every tool across pages. Refuses repeated cursors, more than `maxPages` pages or `maxTools` tools |
 | `callTool(name, args, { signal, timeoutMs, onProgress })` | Calls a tool. Progress notifications go to `onProgress` |
+| `listResources()`, `listResourceTemplates()` | Every resource or template across pages, up to `maxResources` (1,000 by default) |
+| `readResource(uri, { signal, timeoutMs })` | The resource's contents: `{ type: 'text', text }` or `{ type: 'blob', blob }` (base64). Refuses more than `maxResourceBytes` (8 MiB by default) |
+| `listPrompts()` | Every prompt across pages, up to `maxPrompts` (1,000 by default) |
+| `getPrompt(name, args, { signal, timeoutMs })` | The prompt filled in with string arguments: `{ description?, messages }` |
+| `listen({ resources, signal, reconnect })` | Keeps a notification stream open; see below |
 | `ping()` | Liveness check (`server/discover` on the modern revision, which has no ping) |
-| `onToolsChanged(listener)` | Called on `notifications/tools/list_changed` |
-| `close()` | Ends the session (also `await using`) |
+| `onToolsChanged`, `onResourcesChanged`, `onPromptsChanged` | Called when the server says that list changed |
+| `onResourceUpdated(listener)` | Called with the URI of a watched resource that changed |
+| `close()` | Ends the session and any `listen` (also `await using`) |
+
+## Listening for changes
+
+A server tells the client when its lists change, or when a resource it watches changes. Those
+notifications can arrive on any reply, but `listen` keeps a stream open for them:
+
+```ts
+client.onToolsChanged(() => void refreshTools());
+client.onResourceUpdated((uri) => void reload(uri));
+const ended = await client.listen({ resources: ['file:///notes.md'] });
+// 'closed' | 'aborted' | 'unsupported' | 'ended'
+```
+
+`listen` runs until `close()`, its `signal`, or the server ending the subscription, and resolves
+with the reason. It resolves `unsupported` at once when the server has no stream. One `listen` runs
+at a time, and it watches at most 100 resources.
+
+- **2025 revisions:** the session's GET stream. Watched resources are subscribed with
+  `resources/subscribe` each time the stream opens, and a dropped stream resumes with
+  `Last-Event-ID`.
+- **2026-07-28:** a `subscriptions/listen` request that names the notifications and resources
+  wanted.
+
+A dropped stream opens again after `reconnect.initialDelayMs` (1 s), doubling up to `maxDelayMs`
+(30 s). When it can't resume where it left off, every list and watched resource is reported as
+changed, since changes may have been missed. After `maxAttempts` (10) failures in a row, or on an
+error retrying can't fix, `listen` rejects. Listeners that throw are ignored.
 
 `StreamableHttpTransport` posts JSON-RPC and reads JSON or server-sent-event replies, bounded by
 `maxMessageBytes` (16 MiB by default). It requires HTTPS except for localhost. It never follows a
@@ -44,6 +77,8 @@ redirect, so the bearer token can't reach another origin. A redirect fails with 
 code `redirect`. On 401 it gives the
 `AuthProvider` one chance to refresh, then retries once. Errors carry the HTTP status and never the
 response body. `McpTransport` is a public interface, so a Node app can supply a stdio transport.
+Its `openStream` method is optional; without it, `listen` on the 2025 revisions resolves
+`unsupported`.
 
 ## What the model sees
 
