@@ -340,17 +340,20 @@ Changes from the earlier sketch, made while building:
 ### `@tokenfold/skills`
 
 Built. Depends only on `util`, and signs with WebCrypto Ed25519 (checked on Node, Bun and Deno).
-About 1,700 source lines against a 1,000-line budget: the YAML-subset frontmatter parser takes
+About 2,150 source lines against a 1,000-line budget: the YAML-subset frontmatter parser takes
 about 370 of them. It is kept, because it refuses anchors, aliases, tags and merge keys, which a
-smaller parser would accept silently.
+smaller parser would accept silently. The `.gitignore` matcher and promotion added about 300, and
+raised the gzipped size budget from 11 to 12 KB.
 
 ```ts
 export class FrontmatterParser { parse(text): { fields, body, diagnostics, hasFrontmatter }; compose(fields, body) }  // YAML subset; refuses anchors, aliases, tags, merge keys, flow maps, deep nesting, multi-docs
 export interface SkillSource { list(prefix, signal?): AsyncIterable<string>; read(path, signal?): Promise<Uint8Array> }
 export class MemorySkillSource implements SkillSource;
-export class Skill { name; description; activation: 'model'|'manual'|'always'; fields; dir; files: Map<path, Digest>; digest; body(args?) }
-export class SkillLoader { constructor({ source, parser?, limits? }); load(dir, signal?): Promise<{ skill?, diagnostics }> }  // bounded; diagnostics, not throws
-export class SkillRegistry implements SkillProvider { static discover(loader, roots, { maxSkills?, maxPaths?, signal? }); get; list; always(); activate(name, args?); index({ toolName? }) }  // first root wins collisions
+export class Skill { name; description; activation: 'model'|'manual'|'always'; fields; dir; entry; files: Map<path, Digest>; digest; body(args?) }  // entry: 'SKILL.md', or '<name>.md' for a single-file skill
+export class SkillLoader { constructor({ source, parser?, limits? }); load(dir, signal?); loadFile(path, signal?): Promise<{ skill?, diagnostics }> }  // bounded; diagnostics, not throws; honors the skill's .gitignore
+export class SkillRegistry implements SkillProvider { static discover(loader, roots, { maxSkills?, maxPaths?, signal? }); get; list; always(); activate(name, args?); index({ toolName? }) }  // first root wins collisions; directories before single files
+export class GitignoreMatcher { constructor(text, { maxPatterns?, maxPatternChars? }); ignores(path): boolean }  // the common subset; no regular expressions, so matching time is bounded by pattern and path length
+export class SkillPromotion { constructor({ minTrials?, minLowerBound?, maxRegression? }); decide(candidate, current?): PromotionDecision }  // reads tokenfold.evals.report.v1 structurally; fails closed
 export class SkillLinter { lint(skill): Diagnostic[] }
 export class BundleBuilder { build(skills): { manifest, digest } }    // 'tokenfold.skills.bundle.v1'; digest = sha256(canonical JSON)
 export class BundleSigner { static importKey(jwk, use); static generateKeyPair(); sign(digest): BundleSignature }  // 'tokenfold.skills.signature.v1'; signs a domain prefix plus the digest
@@ -364,7 +367,26 @@ Changes from the earlier sketch:
 - A bundle's signature is read from `<manifest>.sig`.
 - `disable-model-invocation: true` maps to `manual`.
 
-Not built: single-file `*.md` skills at a root, promotion gated on eval results, `.gitignore` handling.
+Added after the first build:
+- **Single-file skills.** A `<name>.md` file directly under a root, with frontmatter, is a skill
+  with no other files. Its `entry` is the file name, and a manifest entry carries `entry` only when
+  it is not `SKILL.md`, so existing bundle digests do not change. Markdown files without
+  frontmatter (a README) are skipped. A root that is itself a skill has no single-file skills, and
+  in one root a directory skill hides a single file of the same name (`name_collision`).
+- **`.gitignore`.** Only the `.gitignore` at the top of a skill directory is read; one at a root or
+  in a subdirectory is not. Ignored files are left out of `files` and the digests, and are not
+  checked for path problems, so `node_modules` or build output can sit beside a skill. SKILL.md is
+  never ignored. Supported: comments, blank lines, `!` negation, a trailing `/` for directories,
+  anchoring by a leading or middle `/`, `*`, `?`, `**` and character classes, with git's rule that
+  a file in an ignored directory cannot be re-included. Not supported: escaped trailing spaces and
+  `.gitignore` files below the skill's top. More than 500 patterns, or one over 1,024 characters,
+  is an error, because ignoring less than the author meant could publish a secret.
+- **Promotion.** `SkillPromotion.decide` says whether a candidate version may replace the current
+  one, from eval reports read structurally (skills does not import evals). The suite must be run
+  with the skill's digest as its arm, so a report cannot vouch for another version. A candidate
+  needs at least `minTrials` trials (20), a lower 95% bound of at least `minLowerBound` (0.8), and,
+  when there is a current version, the same suite and cases and a pass rate no more than
+  `maxRegression` (0) below it. A malformed report is refused. The decision lists every reason.
 
 ### `@tokenfold/evals`
 
@@ -469,7 +491,8 @@ as agent tools behind an approval check, OAuth, and a server handler on the offi
 
 ```ts
 export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes? }) }  // HTTPS except localhost; redirects refused (redirect: 'manual', since Workers rejects 'error'); 401 -> one refresh + retry; bounded; body never in errors
-export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxPages?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); ping(); onToolsChanged(fn); close(); [Symbol.asyncDispose] }
+export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxResources?, maxPrompts?, maxResourceBytes?, maxPages?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); listResources(); listResourceTemplates(); readResource(uri, { signal?, timeoutMs? }); listPrompts(); getPrompt(name, args?, { signal?, timeoutMs? }); listen({ resources?, signal?, onOpen?, reconnect? }): Promise<ListenEnd>; ping(); onToolsChanged(fn); onResourcesChanged(fn); onPromptsChanged(fn); onResourceUpdated(fn); close(); [Symbol.asyncDispose] }
+// McpTransport gains an optional openStream({ signal, headers?, lastEventId? }): the session's GET stream, or undefined when the server offers none (405)
 export class McpToolset { constructor(client, { server, approval /* required, or null */, trustReadOnlyHint?, maxOutputChars?, frame?, naming?, timeoutMs? }); tools(signal?): Promise<Tool[]>; readonly withheld }
 export interface McpToolApproval { check(server, tool, digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }
 export class ApprovalCatalog implements McpToolApproval { approve(server, tool, digest); disable(server, tool); forget(server, tool) }
@@ -490,8 +513,20 @@ How it behaves:
   when trusted.
 - **OAuth:** PKCE with S256 is required, the state is checked, and the issuer in the server's
   metadata must match.
+- **Resources and prompts:** listings are paged and bounded like tools (`maxResources`,
+  `maxPrompts`, `maxPages`). `readResource` returns text or base64 blob contents and refuses
+  more than `maxResourceBytes` (8 MiB by default) in one read.
+- **Notifications:** `listen` keeps a stream open until `close`, its signal, or the server ends it,
+  and feeds the `on…Changed` and `onResourceUpdated` listeners. In the 2025 revisions it is the
+  session's GET stream, resumed with `Last-Event-ID`, and watched resources are subscribed with
+  `resources/subscribe`. In 2026-07-28 it is a `subscriptions/listen` request that names the
+  notifications and resources wanted. A server without a stream (405, or no `subscriptions/listen`)
+  ends it as `unsupported`. Drops reconnect with doubling delays; a reconnect that cannot resume
+  reports every watched list and resource as changed, since changes may have been missed. After
+  `maxAttempts` consecutive failures `listen` rejects with the last error.
 
-Not built: a long-lived GET stream for change notifications, stdio, resources and prompts.
+Not built: stdio, which is not portable (an app can supply its own `McpTransport`), and resource
+subscriptions outside `listen`.
 
 ### `@tokenfold/quickjs`
 

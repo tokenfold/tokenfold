@@ -15,6 +15,18 @@ export interface SendOptions {
   readonly headers?: Readonly<Record<string, string>>;
 }
 
+/** How the session's stream of server messages is opened. */
+export interface StreamOptions extends SendOptions {
+  /** The id of the last event received, so the server can resume after it. */
+  readonly lastEventId?: string;
+}
+
+/** A message on the session's stream, with the event id the server gave it. */
+export interface StreamEvent {
+  readonly id?: string;
+  readonly message: JsonRpcMessage;
+}
+
 /**
  * Carries JSON-RPC messages to a server and the messages that answer them. `StreamableHttpTransport`
  * is the one this package ships; a Node app can supply a stdio transport of its own.
@@ -22,6 +34,12 @@ export interface SendOptions {
 export interface McpTransport {
   /** Sends one message and returns what the server sends back for it (empty for a notification). */
   send(message: JsonRpcMessage, options: SendOptions): Promise<Replies>;
+  /**
+   * Opens the session's stream of messages the server sends on its own (the 2025 revisions' GET
+   * stream). Resolves to `undefined` when the server offers none. Optional: without it, the
+   * 2025 revisions get no notifications outside replies.
+   */
+  openStream?(options: StreamOptions): Promise<AsyncIterable<StreamEvent> | undefined>;
   /** The session the server assigned, if any. */
   readonly sessionId: string | undefined;
   /** Forgets the session, so the next exchange starts a new one. */
@@ -103,12 +121,7 @@ export class StreamableHttpTransport implements McpTransport {
     const body = JSON.stringify(message);
     if (body.length > this.maxMessageBytes)
       throw new McpProtocolError('the outgoing message is too large.');
-    let response = await this.#post(body, options);
-    if (response.status === 401 && this.#auth?.onUnauthorized !== undefined) {
-      const refreshed = await this.#auth.onUnauthorized(response, options.signal);
-      await response.body?.cancel().catch(() => undefined);
-      if (refreshed) response = await this.#post(body, options);
-    }
+    const response = await this.#authorized(() => this.#post(body, options), options.signal);
     if (!response.ok) {
       // The modern revision sends JSON-RPC errors with a matching HTTP status: read those as replies.
       const type = response.headers.get('content-type')?.toLowerCase() ?? '';
@@ -148,6 +161,31 @@ export class StreamableHttpTransport implements McpTransport {
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
+  /** Opens the GET stream. A 405 means the server offers none. */
+  async openStream(options: StreamOptions): Promise<AsyncIterable<StreamEvent> | undefined> {
+    const response = await this.#authorized(async () => {
+      const headers = await this.#requestHeaders(options.headers ?? {}, options.signal);
+      headers.set('accept', 'text/event-stream');
+      if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
+      if (options.lastEventId !== undefined) headers.set('last-event-id', options.lastEventId);
+      return this.#fetchChecked({ method: 'GET', headers, signal: options.signal });
+    }, options.signal);
+    const type = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (response.status === 405 || (response.ok && response.body === null)) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw this.#httpError(response);
+    }
+    if (!type.startsWith('text/event-stream') || response.body === null) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new McpProtocolError('the server answered the stream with an unexpected content type.');
+    }
+    return this.#streamEvents(abortable(response.body, options.signal), options.signal);
+  }
+
   /** Ends the session on the server, best effort. */
   async close(): Promise<void> {
     const session = this.#sessionId;
@@ -168,25 +206,32 @@ export class StreamableHttpTransport implements McpTransport {
     }
   }
 
+  /** Sends a request; on 401 the `auth` provider gets one chance to refresh before it is sent again. */
+  async #authorized(send: () => Promise<Response>, signal: AbortSignal): Promise<Response> {
+    const response = await send();
+    if (response.status !== 401 || this.#auth?.onUnauthorized === undefined) return response;
+    const refreshed = await this.#auth.onUnauthorized(response, signal);
+    await response.body?.cancel().catch(() => undefined);
+    return refreshed ? send() : response;
+  }
+
   async #post(body: string, options: SendOptions): Promise<Response> {
     const headers = await this.#requestHeaders(options.headers ?? {}, options.signal);
     headers.set('content-type', 'application/json');
     headers.set('accept', 'application/json, text/event-stream');
     if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
+    return this.#fetchChecked({ method: 'POST', headers, body, signal: options.signal });
+  }
+
+  async #fetchChecked(init: RequestInit & { signal: AbortSignal }): Promise<Response> {
     let response: Response;
     try {
-      // Redirects are refused: an MCP endpoint has no reason to move a POST, and following one could
-      // carry the bearer token to another origin on a runtime that does not strip it. `manual`
-      // rather than `error`, which Cloudflare Workers does not accept.
-      response = await this.#fetch(this.url, {
-        method: 'POST',
-        headers,
-        body,
-        redirect: 'manual',
-        signal: options.signal,
-      });
+      // Redirects are refused: an MCP endpoint has no reason to move a request, and following one
+      // could carry the bearer token to another origin on a runtime that does not strip it.
+      // `manual` rather than `error`, which Cloudflare Workers does not accept.
+      response = await this.#fetch(this.url, { ...init, redirect: 'manual' });
     } catch (cause) {
-      options.signal.throwIfAborted();
+      init.signal.throwIfAborted();
       throw new McpHttpError(0, 'network', { cause });
     }
     if (isRedirect(response)) {
@@ -249,11 +294,19 @@ export class StreamableHttpTransport implements McpTransport {
     body: ReadableStream<Uint8Array>,
     signal: AbortSignal,
   ): AsyncGenerator<JsonRpcMessage> {
+    for await (const event of this.#streamEvents(body, signal)) yield event.message;
+  }
+
+  async *#streamEvents(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+  ): AsyncGenerator<StreamEvent> {
     for await (const event of this.#sse.decode(body, signal)) {
       if (event.data.trim() === '') continue;
       const value = parseJson(event.data);
-      if (Array.isArray(value)) for (const item of value) yield toMessage(item);
-      else yield toMessage(value);
+      const id = event.id !== undefined && event.id.length <= 256 ? { id: event.id } : {};
+      for (const item of Array.isArray(value) ? value : [value])
+        yield { ...id, message: toMessage(item) };
     }
   }
 }

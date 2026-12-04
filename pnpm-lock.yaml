@@ -84,6 +84,24 @@ importers:
         specifier: workspace:*
         version: link:../../packages/util
 
+  examples/durable:
+    dependencies:
+      '@tokenfold/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@tokenfold/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
+      '@tokenfold/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@tokenfold/schema':
+        specifier: workspace:*
+        version: link:../../packages/schema
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../../packages/util
+
   examples/evals:
     dependencies:
       '@tokenfold-examples/agent':
@@ -119,6 +137,15 @@ importers:
       '@tokenfold/util':
         specifier: workspace:*
         version: link:../../packages/util
+
+  examples/mcp:
+    dependencies:
+      '@modelcontextprotocol/server':
+        specifier: 'catalog:'
+        version: 2.4.0
+      '@tokenfold/mcp':
+        specifier: workspace:*
+        version: link:../../packages/mcp
 
   packages/agent:
     dependencies:

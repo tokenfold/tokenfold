@@ -1,8 +1,8 @@
 import { requireInteger } from '@tokenfold/util';
 import { SkillError } from './errors.ts';
 import type { SkillLoader } from './loader.ts';
-import { normalizeDir } from './paths.ts';
-import type { Skill } from './skill.ts';
+import { joinPath, normalizeDir } from './paths.ts';
+import { SKILL_FILE, type Skill } from './skill.ts';
 import type { Diagnostic, SkillMeta, SkillProvider } from './types.ts';
 
 export interface DiscoverOptions {
@@ -20,8 +20,10 @@ export interface IndexOptions {
 
 /**
  * The skills found under one or more roots, by unique name. A directory with a SKILL.md is a skill,
- * and discovery does not look for skills inside it. When two skills share a name, the first root
- * wins (then the first path), and the other is reported as a collision.
+ * and discovery does not look for skills inside it. A `<name>.md` file with frontmatter directly
+ * under a root is a single-file skill; markdown without frontmatter is skipped. When two skills
+ * share a name, the first root wins, then directories before single files, then the first path;
+ * the other is reported as a collision.
  */
 export class SkillRegistry implements SkillProvider {
   readonly #skills: ReadonlyMap<string, Skill>;
@@ -47,6 +49,7 @@ export class SkillRegistry implements SkillProvider {
     for (const given of roots) {
       const root = normalizeDir(given);
       const dirs: string[] = [];
+      const singles: string[] = [];
       let listed = 0;
       for await (const path of loader.source.list(root === '' ? '' : `${root}/`, options.signal)) {
         if (++listed > maxPaths) {
@@ -58,8 +61,10 @@ export class SkillRegistry implements SkillProvider {
           });
           break;
         }
-        if (path === 'SKILL.md' && root === '') dirs.push('');
+        const rest = root === '' ? path : path.slice(root.length + 1);
+        if (rest === 'SKILL.md') dirs.push(root);
         else if (path.endsWith('/SKILL.md')) dirs.push(path.slice(0, -'/SKILL.md'.length));
+        else if (!rest.includes('/') && SKILL_FILE.test(rest)) singles.push(path);
       }
       // A skill's own subdirectories are part of it, not skills of their own.
       const skillDirs = dirs
@@ -68,8 +73,21 @@ export class SkillRegistry implements SkillProvider {
           (dir, _, all) =>
             !all.some((other) => other !== dir && (other === '' || dir.startsWith(`${other}/`))),
         );
-      for (const dir of skillDirs) {
-        const result = await loader.load(dir, options.signal);
+      // Directories come before single files; a root that is itself a skill has none.
+      const work = [
+        ...skillDirs.map((dir) => ({
+          single: false,
+          load: () => loader.load(dir, options.signal),
+        })),
+        ...(dirs.includes(root) ? [] : singles.sort()).map((file) => ({
+          single: true,
+          load: () => loader.loadFile(file, options.signal),
+        })),
+      ];
+      for (const { single, load } of work) {
+        const result = await load();
+        // Markdown without frontmatter (a README) is not a single-file skill.
+        if (single && result.diagnostics.some((d) => d.code === 'missing_frontmatter')) continue;
         diagnostics.push(...result.diagnostics);
         const skill = result.skill;
         if (skill === undefined) continue;
@@ -78,8 +96,8 @@ export class SkillRegistry implements SkillProvider {
           diagnostics.push({
             level: 'warning',
             code: 'name_collision',
-            message: `Skill ${skill.name} at ${dir} is hidden by the one at ${winner.dir}.`,
-            path: dir,
+            message: `Skill ${skill.name} at ${where(skill)} is hidden by the one at ${where(winner)}.`,
+            path: where(skill),
           });
           continue;
         }
@@ -88,7 +106,7 @@ export class SkillRegistry implements SkillProvider {
             level: 'error',
             code: 'too_many_skills',
             message: `More than ${maxSkills} skills; the rest were not loaded.`,
-            path: dir,
+            path: where(skill),
           });
           return { registry: new SkillRegistry([...chosen.values()]), diagnostics };
         }
@@ -149,6 +167,11 @@ export function skillIndex(skills: readonly SkillMeta[], options: IndexOptions =
   }
   lines.push('</available_skills>');
   return lines.join('\n');
+}
+
+/** Where a skill is: its directory, or its file for a single-file skill. */
+function where(skill: Skill): string {
+  return skill.entry === 'SKILL.md' ? skill.dir : joinPath(skill.dir, skill.entry);
 }
 
 function escapeXml(text: string): string {

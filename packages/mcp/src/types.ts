@@ -99,3 +99,63 @@ export interface ClientInfo {
   readonly name: string;
   readonly version: string;
 }
+
+/** A resource as an MCP server lists it. */
+export interface McpResource {
+  readonly uri: string;
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly mimeType?: string;
+  /** Size in bytes, as the server reports it. */
+  readonly size?: number;
+}
+
+/** A parameterized resource (an RFC 6570 URI template) as an MCP server lists it. */
+export interface McpResourceTemplate {
+  readonly uriTemplate: string;
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly mimeType?: string;
+}
+
+/** One part of a read resource: text, or binary data in base64. */
+export type McpResourceContents =
+  | {
+      readonly type: 'text';
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: 'blob';
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly blob: string;
+    };
+
+export interface McpPromptArgument {
+  readonly name: string;
+  readonly description?: string;
+  readonly required?: boolean;
+}
+
+/** A prompt template as an MCP server lists it. */
+export interface McpPrompt {
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly arguments?: readonly McpPromptArgument[];
+}
+
+export interface McpPromptMessage {
+  readonly role: 'user' | 'assistant';
+  readonly content: McpContent;
+}
+
+/** A prompt as the server filled it in. */
+export interface GetPromptResult {
+  readonly description?: string;
+  readonly messages: readonly McpPromptMessage[];
+}

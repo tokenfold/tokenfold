@@ -1,0 +1,17 @@
+{
+  "name": "@tokenfold-examples/mcp",
+  "private": true,
+  "version": "0.0.0",
+  "description": "An MCP client that reads a handbook's resources and prompts and keeps a local copy current through change notifications.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "@tokenfold/mcp": "workspace:*",
+    "@modelcontextprotocol/server": "catalog:"
+  }
+}

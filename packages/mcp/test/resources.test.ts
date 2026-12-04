@@ -1,0 +1,488 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  type JsonRpcMessage,
+  McpClient,
+  McpError,
+  McpHttpError,
+  McpProtocolError,
+  StreamableHttpTransport,
+} from '../src/index.ts';
+
+const URL_ = 'https://mcp.example/mcp';
+const encoder = new TextEncoder();
+
+/** A server-sent event stream the test writes to and closes. */
+class Pipe {
+  #controller!: ReadableStreamDefaultController<Uint8Array>;
+  cancelled = false;
+  readonly body: ReadableStream<Uint8Array> = new ReadableStream({
+    start: (controller) => {
+      this.#controller = controller;
+    },
+    cancel: () => {
+      this.cancelled = true;
+    },
+  });
+
+  send(message: unknown, id?: string): void {
+    const line = id === undefined ? '' : `id: ${id}\n`;
+    this.#controller.enqueue(encoder.encode(`${line}data: ${JSON.stringify(message)}\n\n`));
+  }
+
+  close(): void {
+    this.#controller.close();
+  }
+}
+
+interface Received {
+  readonly method: string;
+  readonly headers: Headers;
+  readonly body: (JsonRpcMessage & { id?: number; params?: Record<string, unknown> }) | undefined;
+}
+
+const note = (method: string, params?: unknown): unknown => ({
+  jsonrpc: '2.0',
+  method,
+  ...(params === undefined ? {} : { params }),
+});
+
+async function until(check: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+/** A server speaking the 2025 revisions: a session, and a GET stream per scripted entry. */
+class LegacyServer {
+  readonly received: Received[] = [];
+  /** What each GET gets: a stream, or an HTTP status. */
+  readonly streams: (Pipe | number)[] = [];
+  results: Record<string, (params: Record<string, unknown>) => unknown> = {};
+
+  readonly fetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const body =
+      request.method === 'POST' ? ((await request.json()) as Received['body']) : undefined;
+    this.received.push({ method: request.method, headers: request.headers, body });
+    if (request.method === 'DELETE') return new Response(null, { status: 204 });
+    if (request.method === 'GET') {
+      const next = this.streams.shift() ?? 405;
+      if (typeof next === 'number') return new Response(null, { status: next });
+      return new Response(next.body, { headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (body === undefined || !('id' in body)) return new Response(null, { status: 202 });
+    const id = body.id;
+    const method = 'method' in body ? body.method : '';
+    if (method === 'server/discover')
+      return Response.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'no' } });
+    if (method === 'initialize') {
+      return Response.json(
+        {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2025-11-25',
+            capabilities: { resources: { subscribe: true }, prompts: {} },
+            serverInfo: { name: 'legacy', version: '1' },
+          },
+        },
+        { headers: { 'mcp-session-id': 'session-1' } },
+      );
+    }
+    const handler = this.results[method];
+    if (handler === undefined) return Response.json({ jsonrpc: '2.0', id, result: {} });
+    try {
+      return Response.json({ jsonrpc: '2.0', id, result: handler(body.params ?? {}) });
+    } catch (error) {
+      return Response.json({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: (error as Error).message },
+      });
+    }
+  }) as typeof fetch;
+
+  client(options: Partial<ConstructorParameters<typeof McpClient>[0]> = {}): McpClient {
+    return new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: this.fetch }),
+      era: 'legacy',
+      ...options,
+    });
+  }
+
+  requests(method: string): Received[] {
+    return this.received.filter(
+      (r) => r.body !== undefined && 'method' in r.body && r.body.method === method,
+    );
+  }
+}
+
+/** A server speaking the 2026-07-28 revision: no session; notifications on `subscriptions/listen`. */
+class ModernServer {
+  readonly received: Received[] = [];
+  /** What each `subscriptions/listen` gets: a stream, or a JSON-RPC error code. */
+  readonly listens: (Pipe | number)[] = [];
+  results: Record<string, (params: Record<string, unknown>) => unknown> = {};
+
+  readonly fetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const body = (await request.json()) as Received['body'];
+    this.received.push({ method: request.method, headers: request.headers, body });
+    if (body === undefined || !('id' in body)) return new Response(null, { status: 202 });
+    const id = body.id;
+    const method = 'method' in body ? body.method : '';
+    if (method === 'server/discover') {
+      return Response.json({
+        jsonrpc: '2.0',
+        id,
+        result: { supportedVersions: ['2026-07-28'], capabilities: { resources: {} } },
+      });
+    }
+    if (method === 'subscriptions/listen') {
+      const next = this.listens.shift() ?? -32601;
+      if (typeof next === 'number')
+        return Response.json({ jsonrpc: '2.0', id, error: { code: next, message: 'no' } });
+      return new Response(next.body, { headers: { 'content-type': 'text/event-stream' } });
+    }
+    const handler = this.results[method];
+    return Response.json({ jsonrpc: '2.0', id, result: handler?.(body.params ?? {}) ?? {} });
+  }) as typeof fetch;
+
+  client(): McpClient {
+    return new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: this.fetch }),
+      era: 'modern',
+    });
+  }
+}
+
+describe('McpClient resources', () => {
+  it('lists resources and templates across pages, keeping only well-typed fields', async () => {
+    const server = new LegacyServer();
+    server.results['resources/list'] = (p) =>
+      p.cursor === undefined
+        ? {
+            resources: [
+              { uri: 'file:///a.md', name: 'a', mimeType: 'text/markdown', size: 12, title: 7 },
+            ],
+            nextCursor: 'p2',
+          }
+        : { resources: [{ uri: 'file:///b.png', name: 'b', size: -1 }] };
+    server.results['resources/templates/list'] = () => ({
+      resourceTemplates: [
+        { uriTemplate: 'file:///{path}', name: 'files', description: 'Any file' },
+      ],
+    });
+    const client = server.client();
+    assert.deepEqual(await client.listResources(), [
+      { uri: 'file:///a.md', name: 'a', mimeType: 'text/markdown', size: 12 },
+      { uri: 'file:///b.png', name: 'b' },
+    ]);
+    assert.deepEqual(await client.listResourceTemplates(), [
+      { uriTemplate: 'file:///{path}', name: 'files', description: 'Any file' },
+    ]);
+  });
+
+  it('refuses malformed entries, runaway listings and repeated cursors', async () => {
+    const server = new LegacyServer();
+    server.results['resources/list'] = () => ({ resources: [{ name: 'no uri' }] });
+    await assert.rejects(server.client().listResources(), /without a valid uri/);
+    server.results['resources/list'] = () => ({
+      resources: Array.from({ length: 3 }, (_, i) => ({ uri: `x:${i}`, name: `r${i}` })),
+    });
+    await assert.rejects(server.client({ maxResources: 2 }).listResources(), McpProtocolError);
+    server.results['resources/list'] = () => ({ resources: [], nextCursor: 'same' });
+    await assert.rejects(server.client().listResources(), /repeated a resources\/list cursor/);
+  });
+
+  it('reads text and blob contents, bounded by maxResourceBytes', async () => {
+    const server = new LegacyServer();
+    server.results['resources/read'] = (p) => ({
+      contents: [
+        { uri: p.uri, mimeType: 'text/plain', text: 'héllo' },
+        { uri: p.uri, blob: 'AAEC' },
+      ],
+    });
+    const client = server.client();
+    assert.deepEqual(await client.readResource('file:///a'), [
+      { type: 'text', uri: 'file:///a', mimeType: 'text/plain', text: 'héllo' },
+      { type: 'blob', uri: 'file:///a', blob: 'AAEC' },
+    ]);
+    await assert.rejects(
+      server.client({ maxResourceBytes: 8 }).readResource('file:///a'),
+      /larger than 8 bytes/,
+    );
+    server.results['resources/read'] = () => ({ contents: [{ uri: 'x', blob: 'not base64!' }] });
+    await assert.rejects(client.readResource('x'), /without text or base64/);
+    await assert.rejects(client.readResource(''), TypeError);
+  });
+
+  it('names the resource in Mcp-Name in the modern revision, in base64 when not plain ASCII', async () => {
+    const server = new ModernServer();
+    server.results['resources/read'] = (p) => ({ contents: [{ uri: p.uri, text: 'x' }] });
+    const client = server.client();
+    await client.readResource('file:///notes.md');
+    await client.readResource('file:///café.md');
+    const names = server.received.slice(-2).map((r) => r.headers.get('mcp-name'));
+    assert.equal(names[0], 'file:///notes.md');
+    assert.equal(
+      names[1],
+      `=?base64?${btoa(String.fromCharCode(...encoder.encode('file:///café.md')))}?=`,
+    );
+    assert.equal(server.received.at(-1)?.headers.get('mcp-method'), 'resources/read');
+  });
+});
+
+describe('McpClient prompts', () => {
+  it('lists prompts and fills one in with its arguments', async () => {
+    const server = new LegacyServer();
+    server.results['prompts/list'] = () => ({
+      prompts: [
+        {
+          name: 'review',
+          description: 'Review code',
+          arguments: [{ name: 'path', required: true }, { name: 'style' }],
+        },
+      ],
+    });
+    server.results['prompts/get'] = (p) => ({
+      description: 'A review',
+      messages: [
+        {
+          role: 'user',
+          content: { type: 'text', text: `Review ${(p.arguments as { path: string }).path}` },
+        },
+        { role: 'assistant', content: { type: 'text', text: 'Sure.' } },
+      ],
+    });
+    const client = server.client();
+    assert.deepEqual(await client.listPrompts(), [
+      {
+        name: 'review',
+        description: 'Review code',
+        arguments: [{ name: 'path', required: true }, { name: 'style' }],
+      },
+    ]);
+    const filled = await client.getPrompt('review', { path: 'src/a.ts' });
+    assert.equal(filled.description, 'A review');
+    assert.deepEqual(filled.messages[0], {
+      role: 'user',
+      content: { type: 'text', text: 'Review src/a.ts' },
+    });
+    assert.deepEqual(server.requests('prompts/get')[0]?.body?.params, {
+      name: 'review',
+      arguments: { path: 'src/a.ts' },
+    });
+  });
+
+  it('refuses unknown roles, too many messages and non-string arguments', async () => {
+    const server = new LegacyServer();
+    server.results['prompts/get'] = () => ({
+      messages: [{ role: 'system', content: { type: 'text', text: 'x' } }],
+    });
+    await assert.rejects(server.client().getPrompt('p'), /unknown role/);
+    server.results['prompts/get'] = () => ({
+      messages: Array.from({ length: 3 }, () => ({
+        role: 'user',
+        content: { type: 'text', text: 'x' },
+      })),
+    });
+    await assert.rejects(server.client({ maxPrompts: 2 }).getPrompt('p'), /more than 2 messages/);
+    await assert.rejects(
+      server.client().getPrompt('p', { n: 1 } as unknown as Record<string, string>),
+      TypeError,
+    );
+  });
+});
+
+describe('McpClient.listen on the GET stream (2025 revisions)', () => {
+  it('delivers notifications, subscribes watched resources, and resumes with Last-Event-ID', async () => {
+    const server = new LegacyServer();
+    const first = new Pipe();
+    const second = new Pipe();
+    server.streams.push(first, second);
+    const client = server.client();
+    const seen: string[] = [];
+    client.onToolsChanged(() => seen.push('tools'));
+    client.onResourcesChanged(() => seen.push('resources'));
+    client.onPromptsChanged(() => seen.push('prompts'));
+    client.onResourceUpdated((uri) => seen.push(`updated ${uri}`));
+    let opens = 0;
+    const listening = client.listen({
+      resources: ['file:///a'],
+      onOpen: () => {
+        opens++;
+        throw new Error('an onOpen that throws changes nothing');
+      },
+      reconnect: { initialDelayMs: 1, maxDelayMs: 5 },
+    });
+    await until(() => server.requests('resources/subscribe').length === 1, 'the subscribe');
+    assert.deepEqual(server.requests('resources/subscribe')[0]?.body?.params, { uri: 'file:///a' });
+    const get = server.received.find((r) => r.method === 'GET')!;
+    assert.equal(get.headers.get('accept'), 'text/event-stream');
+    assert.equal(get.headers.get('mcp-session-id'), 'session-1');
+    assert.equal(get.headers.get('mcp-protocol-version'), '2025-11-25');
+    first.send(note('notifications/tools/list_changed'), 'e1');
+    first.send(note('notifications/resources/list_changed'), 'e2');
+    first.send(note('notifications/prompts/list_changed'), 'e3');
+    first.send(note('notifications/resources/updated', { uri: 'file:///a' }), 'e4');
+    await until(() => seen.length === 4, 'four notifications');
+    assert.equal(opens, 1, 'onOpen runs when the stream opens');
+    first.close();
+    await until(
+      () => server.received.filter((r) => r.method === 'GET').length === 2,
+      'a reconnect',
+    );
+    assert.equal(
+      server.received.filter((r) => r.method === 'GET')[1]?.headers.get('last-event-id'),
+      'e4',
+    );
+    await until(() => server.requests('resources/subscribe').length === 2, 'the second subscribe');
+    // Resumed: nothing is reported as missed.
+    assert.deepEqual(seen, ['tools', 'resources', 'prompts', 'updated file:///a']);
+    second.send(note('notifications/tools/list_changed'), 'e5');
+    await until(() => seen.length === 5, 'a notification on the new stream');
+    assert.equal(opens, 2, 'onOpen runs again after a reconnect');
+    await client.close();
+    assert.equal(await listening, 'closed');
+    assert.ok(second.cancelled, 'closing cancels the open stream');
+  });
+
+  it('reports everything watched as changed after a reconnect it cannot resume', async () => {
+    const server = new LegacyServer();
+    const first = new Pipe();
+    server.streams.push(first, new Pipe());
+    const client = server.client();
+    const seen: string[] = [];
+    client.onToolsChanged(() => seen.push('tools'));
+    client.onResourceUpdated((uri) => seen.push(uri));
+    const controller = new AbortController();
+    const listening = client.listen({
+      resources: ['file:///a'],
+      signal: controller.signal,
+      reconnect: { initialDelayMs: 1, maxDelayMs: 5 },
+    });
+    await until(() => server.requests('resources/subscribe').length === 1, 'the subscribe');
+    first.close();
+    await until(() => seen.length === 2, 'the missed-change report');
+    assert.deepEqual(seen, ['tools', 'file:///a']);
+    controller.abort();
+    assert.equal(await listening, 'aborted');
+  });
+
+  it('ends as unsupported when the server offers no stream', async () => {
+    const server = new LegacyServer();
+    server.streams.push(405);
+    assert.equal(await server.client().listen(), 'unsupported');
+  });
+
+  it('gives up after maxAttempts consecutive failures, with the last error', async () => {
+    const server = new LegacyServer();
+    server.streams.push(503, 503, 503);
+    const error = await server
+      .client()
+      .listen({ reconnect: { initialDelayMs: 1, maxDelayMs: 2, maxAttempts: 3 } })
+      .catch((e: unknown) => e);
+    assert.ok(error instanceof McpHttpError);
+    assert.equal(error.status, 503);
+    assert.equal(server.received.filter((r) => r.method === 'GET').length, 3);
+  });
+
+  it('stops at once on a failure retrying cannot fix', async () => {
+    const server = new LegacyServer();
+    server.streams.push(new Pipe());
+    server.results['resources/subscribe'] = () => {
+      throw new Error('subscriptions are off');
+    };
+    await assert.rejects(server.client().listen({ resources: ['file:///a'] }), McpError);
+  });
+
+  it('allows one listen at a time, and guards listeners that throw', async () => {
+    const server = new LegacyServer();
+    const pipe = new Pipe();
+    server.streams.push(pipe);
+    const client = server.client();
+    let calls = 0;
+    client.onToolsChanged(() => {
+      throw new Error('bad listener');
+    });
+    client.onToolsChanged(() => calls++);
+    const listening = client.listen();
+    await assert.rejects(client.listen(), /already listening/);
+    await until(() => server.received.some((r) => r.method === 'GET'), 'the stream');
+    pipe.send(note('notifications/tools/list_changed'));
+    await until(() => calls === 1, 'the second listener');
+    await client.close();
+    assert.equal(await listening, 'closed');
+    await assert.rejects(client.listen(), /closed/);
+  });
+});
+
+describe('McpClient.listen with subscriptions/listen (2026-07-28)', () => {
+  it('asks for every list and the watched resources, and ends when the server ends it', async () => {
+    const server = new ModernServer();
+    const pipe = new Pipe();
+    server.listens.push(pipe);
+    const client = server.client();
+    const seen: string[] = [];
+    client.onPromptsChanged(() => seen.push('prompts'));
+    client.onResourceUpdated((uri) => seen.push(uri));
+    const listening = client.listen({ resources: ['file:///a'] });
+    await until(
+      () =>
+        server.received.some(
+          (r) => r.body && 'method' in r.body && r.body.method === 'subscriptions/listen',
+        ),
+      'the listen request',
+    );
+    const request = server.received.find(
+      (r) => r.body && 'method' in r.body && r.body.method === 'subscriptions/listen',
+    )!;
+    assert.deepEqual(request.body?.params?.notifications, {
+      toolsListChanged: true,
+      promptsListChanged: true,
+      resourcesListChanged: true,
+      resourceSubscriptions: ['file:///a'],
+    });
+    assert.equal(request.headers.get('mcp-method'), 'subscriptions/listen');
+    pipe.send(note('notifications/subscriptions/acknowledged', { notifications: {} }));
+    pipe.send(note('notifications/prompts/list_changed'));
+    pipe.send(note('notifications/resources/updated', { uri: 'file:///a' }));
+    await until(() => seen.length === 2, 'two notifications');
+    pipe.send({ jsonrpc: '2.0', id: request.body?.id, result: {} });
+    assert.equal(await listening, 'ended');
+    assert.deepEqual(seen, ['prompts', 'file:///a']);
+  });
+
+  it('ends as unsupported when the server does not know subscriptions/listen', async () => {
+    const server = new ModernServer();
+    server.listens.push(-32601);
+    assert.equal(await server.client().listen(), 'unsupported');
+  });
+
+  it('opens the subscription again after a drop and reports what may have been missed', async () => {
+    const server = new ModernServer();
+    const first = new Pipe();
+    const second = new Pipe();
+    server.listens.push(first, second);
+    const client = server.client();
+    let changed = 0;
+    client.onToolsChanged(() => changed++);
+    const listening = client.listen({ reconnect: { initialDelayMs: 1, maxDelayMs: 5 } });
+    await until(() => server.listens.length === 1, 'the first listen');
+    first.send(note('notifications/subscriptions/acknowledged', { notifications: {} }));
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(changed, 0, 'the first stream reports nothing as missed');
+    first.close();
+    await until(() => server.listens.length === 0, 'the second listen');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(changed, 0, 'nothing is reported until the new stream opens');
+    second.send(note('notifications/subscriptions/acknowledged', { notifications: {} }));
+    await until(() => changed === 1, 'the missed-change report');
+    await client.close();
+    assert.equal(await listening, 'closed');
+  });
+});
