@@ -469,7 +469,8 @@ as agent tools behind an approval check, OAuth, and a server handler on the offi
 
 ```ts
 export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes? }) }  // HTTPS except localhost; redirects refused (redirect: 'manual', since Workers rejects 'error'); 401 -> one refresh + retry; bounded; body never in errors
-export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxPages?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); ping(); onToolsChanged(fn); close(); [Symbol.asyncDispose] }
+export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxResources?, maxPrompts?, maxResourceBytes?, maxPages?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); listResources(); listResourceTemplates(); readResource(uri, { signal?, timeoutMs? }); listPrompts(); getPrompt(name, args?, { signal?, timeoutMs? }); listen({ resources?, signal?, reconnect? }): Promise<ListenEnd>; ping(); onToolsChanged(fn); onResourcesChanged(fn); onPromptsChanged(fn); onResourceUpdated(fn); close(); [Symbol.asyncDispose] }
+// McpTransport gains an optional openStream({ signal, headers?, lastEventId? }): the session's GET stream, or undefined when the server offers none (405)
 export class McpToolset { constructor(client, { server, approval /* required, or null */, trustReadOnlyHint?, maxOutputChars?, frame?, naming?, timeoutMs? }); tools(signal?): Promise<Tool[]>; readonly withheld }
 export interface McpToolApproval { check(server, tool, digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }
 export class ApprovalCatalog implements McpToolApproval { approve(server, tool, digest); disable(server, tool); forget(server, tool) }
@@ -490,8 +491,20 @@ How it behaves:
   when trusted.
 - **OAuth:** PKCE with S256 is required, the state is checked, and the issuer in the server's
   metadata must match.
+- **Resources and prompts:** listings are paged and bounded like tools (`maxResources`,
+  `maxPrompts`, `maxPages`). `readResource` returns text or base64 blob contents and refuses
+  more than `maxResourceBytes` (8 MiB by default) in one read.
+- **Notifications:** `listen` keeps a stream open until `close`, its signal, or the server ends it,
+  and feeds the `on…Changed` and `onResourceUpdated` listeners. In the 2025 revisions it is the
+  session's GET stream, resumed with `Last-Event-ID`, and watched resources are subscribed with
+  `resources/subscribe`. In 2026-07-28 it is a `subscriptions/listen` request that names the
+  notifications and resources wanted. A server without a stream (405, or no `subscriptions/listen`)
+  ends it as `unsupported`. Drops reconnect with doubling delays; a reconnect that cannot resume
+  reports every watched list and resource as changed, since changes may have been missed. After
+  `maxAttempts` consecutive failures `listen` rejects with the last error.
 
-Not built: a long-lived GET stream for change notifications, stdio, resources and prompts.
+Not built: stdio, which is not portable (an app can supply its own `McpTransport`), and resource
+subscriptions outside `listen`.
 
 ### `@tokenfold/quickjs`
 

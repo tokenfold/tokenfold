@@ -34,7 +34,7 @@ const entries: readonly Entry[] = [
   { name: '@tokenfold/skills', path: 'packages/skills/src/index.ts', budgetKb: 11 },
   { name: '@tokenfold/evals', path: 'packages/evals/src/index.ts', budgetKb: 9 },
   { name: '@tokenfold/runtime', path: 'packages/runtime/src/index.ts', budgetKb: 27 },
-  { name: '@tokenfold/mcp', path: 'packages/mcp/src/index.ts', budgetKb: 9 },
+  { name: '@tokenfold/mcp', path: 'packages/mcp/src/index.ts', budgetKb: 10 },
   { name: '@tokenfold/mcp/oauth', path: 'packages/mcp/src/oauth.ts', budgetKb: 5 },
   {
     name: '@tokenfold/quickjs (with quickjs-wasi JS, not the .wasm)',
