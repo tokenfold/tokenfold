@@ -1,8 +1,9 @@
 import { type Digest, requireInteger, sha256 } from '@tokenfold/util';
 import { decodeUtf8, skillDigest } from './digests.ts';
 import { FrontmatterParser } from './frontmatter.ts';
+import { GitignoreMatcher } from './gitignore.ts';
 import { baseName, joinPath, normalizeDir, skillPathProblem } from './paths.ts';
-import { MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, SKILL_NAME, Skill } from './skill.ts';
+import { MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, SKILL_FILE, SKILL_NAME, Skill } from './skill.ts';
 import type { SkillSource } from './source.ts';
 import type { Activation, Diagnostic, Frontmatter } from './types.ts';
 
@@ -15,6 +16,8 @@ export interface SkillLimits {
   readonly files: number;
   /** Most bytes in one skill. Defaults to 8 MiB. */
   readonly totalBytes: number;
+  /** Most paths listed in a skill directory, ignored ones included. Defaults to 10,000. */
+  readonly paths: number;
 }
 
 export const DEFAULT_SKILL_LIMITS: SkillLimits = Object.freeze({
@@ -22,6 +25,7 @@ export const DEFAULT_SKILL_LIMITS: SkillLimits = Object.freeze({
   fileBytes: 1024 * 1024,
   files: 200,
   totalBytes: 8 * 1024 * 1024,
+  paths: 10_000,
 });
 
 export interface SkillLoaderOptions {
@@ -37,8 +41,8 @@ export interface LoadResult {
 }
 
 /**
- * Loads one skill directory from a source: its SKILL.md frontmatter and instructions, and a digest
- * of every file. Problems are reported as diagnostics, never thrown; a skill with an error does not
+ * Loads one skill from a source, a directory with a SKILL.md or a single `<name>.md` file: its
+ * frontmatter and instructions, and a digest of every file. Problems are reported as diagnostics, never thrown; a skill with an error does not
  * load. Every read is bounded, and paths that could leave the directory are refused.
  */
 export class SkillLoader {
@@ -53,7 +57,7 @@ export class SkillLoader {
     this.#source = options.source;
     this.#parser = options.parser ?? new FrontmatterParser();
     const limits = { ...DEFAULT_SKILL_LIMITS, ...options.limits };
-    for (const key of ['skillBytes', 'fileBytes', 'files', 'totalBytes'] as const) {
+    for (const key of ['skillBytes', 'fileBytes', 'files', 'totalBytes', 'paths'] as const) {
       requireInteger(limits[key], `limits.${key}`, { min: 1 });
     }
     this.limits = Object.freeze(limits);
@@ -63,6 +67,10 @@ export class SkillLoader {
     return this.#source;
   }
 
+  /**
+   * Loads a skill directory. A `.gitignore` at its top leaves matching files out of the skill;
+   * SKILL.md is never ignored.
+   */
   async load(dir: string, signal?: AbortSignal): Promise<LoadResult> {
     const root = normalizeDir(dir);
     const diagnostics: Diagnostic[] = [];
@@ -71,33 +79,61 @@ export class SkillLoader {
       diagnostics: [...diagnostics, { level: 'error', code, message, path }],
     });
 
-    const paths: string[] = [];
+    const listed: string[] = [];
     for await (const full of this.#source.list(root === '' ? '' : `${root}/`, signal)) {
       const path = root === '' ? full : full.slice(root.length + 1);
       if (path === '' || path.endsWith('/')) continue;
+      listed.push(path);
+      if (listed.length > this.limits.paths)
+        return fail(
+          'too_many_paths',
+          `The skill lists more than ${this.limits.paths} paths.`,
+          root,
+        );
+    }
+    if (!listed.includes('SKILL.md'))
+      return fail('missing_skill_md', 'The directory has no SKILL.md.');
+
+    const read = new Map<string, Uint8Array>();
+    let ignore: GitignoreMatcher | undefined;
+    if (listed.includes('.gitignore')) {
+      const bytes = await this.#source.read(at('.gitignore'), signal);
+      if (bytes.length > this.limits.fileBytes)
+        return fail('file_too_large', `.gitignore is larger than ${this.limits.fileBytes} bytes.`);
+      const text = decodeUtf8(bytes);
+      try {
+        if (text === undefined) throw new TypeError('.gitignore is not valid UTF-8.');
+        ignore = new GitignoreMatcher(text);
+      } catch (error) {
+        return fail('invalid_gitignore', (error as Error).message, at('.gitignore'));
+      }
+      read.set('.gitignore', bytes);
+    }
+
+    const paths: string[] = [];
+    for (const path of listed) {
+      if (path !== 'SKILL.md' && ignore?.ignores(path) === true) continue;
       const problem = skillPathProblem(path);
       if (problem !== undefined)
-        return fail('invalid_path', `A file path ${problem}: ${JSON.stringify(path)}.`, full);
+        return fail('invalid_path', `A file path ${problem}: ${JSON.stringify(path)}.`, at(path));
       if (path !== 'SKILL.md' && baseName(path) === 'SKILL.md') {
         diagnostics.push({
           level: 'warning',
           code: 'nested_skill',
           message: 'A nested SKILL.md is part of this skill, not a skill of its own.',
-          path: full,
+          path: at(path),
         });
       }
       paths.push(path);
       if (paths.length > this.limits.files)
         return fail('too_many_files', `The skill has more than ${this.limits.files} files.`, root);
     }
-    if (!paths.includes('SKILL.md'))
-      return fail('missing_skill_md', 'The directory has no SKILL.md.');
 
     const files = new Map<string, Digest>();
     let total = 0;
-    let skillText = '';
+    let entryBytes: Uint8Array | undefined;
     for (const path of paths.sort()) {
-      const bytes = await this.#source.read(at(path), signal);
+      const bytes = read.get(path) ?? (await this.#source.read(at(path), signal));
       const limit = path === 'SKILL.md' ? this.limits.skillBytes : this.limits.fileBytes;
       if (bytes.length > limit)
         return fail('file_too_large', `${path} is larger than ${limit} bytes.`, at(path));
@@ -109,28 +145,63 @@ export class SkillLoader {
           root,
         );
       files.set(path, await sha256(bytes));
-      if (path === 'SKILL.md') {
-        const text = decodeUtf8(bytes);
-        if (text === undefined) return fail('invalid_utf8', 'SKILL.md is not valid UTF-8.');
-        skillText = text;
-      }
+      if (path === 'SKILL.md') entryBytes = bytes;
     }
+    return this.#finish(root, 'SKILL.md', baseName(root), entryBytes!, files, diagnostics);
+  }
 
-    const parsed = this.#parser.parse(skillText);
-    for (const d of parsed.diagnostics) diagnostics.push({ ...d, path: at('SKILL.md') });
-    if (!parsed.hasFrontmatter) return fail('missing_frontmatter', 'SKILL.md has no frontmatter.');
-    const meta = skillMeta(parsed.fields, root, diagnostics, at('SKILL.md'));
+  /**
+   * Loads a single-file skill: one `<name>.md` with frontmatter and instructions, and no other
+   * files.
+   */
+  async loadFile(path: string, signal?: AbortSignal): Promise<LoadResult> {
+    const full = normalizeDir(path);
+    const slash = full.lastIndexOf('/');
+    const dir = slash < 0 ? '' : full.slice(0, slash);
+    const entry = full.slice(slash + 1);
+    const fail = (code: string, message: string): LoadResult => ({
+      diagnostics: [{ level: 'error', code, message, path: full }],
+    });
+    if (!SKILL_FILE.test(entry) || entry === 'SKILL.md')
+      return fail('invalid_path', 'A single-file skill is a <name>.md file other than SKILL.md.');
+    const bytes = await this.#source.read(full, signal);
+    if (bytes.length > this.limits.skillBytes)
+      return fail('file_too_large', `${entry} is larger than ${this.limits.skillBytes} bytes.`);
+    const files = new Map([[entry, await sha256(bytes)]]);
+    return this.#finish(dir, entry, entry.slice(0, -'.md'.length), bytes, files, []);
+  }
+
+  /** Parses the entry file and builds the skill, or reports why it cannot be built. */
+  async #finish(
+    dir: string,
+    entry: string,
+    expectedName: string,
+    bytes: Uint8Array,
+    files: Map<string, Digest>,
+    diagnostics: Diagnostic[],
+  ): Promise<LoadResult> {
+    const path = joinPath(dir, entry);
+    const fail = (code: string, message: string): LoadResult => ({
+      diagnostics: [...diagnostics, { level: 'error', code, message, path }],
+    });
+    const text = decodeUtf8(bytes);
+    if (text === undefined) return fail('invalid_utf8', `${entry} is not valid UTF-8.`);
+    const parsed = this.#parser.parse(text);
+    for (const d of parsed.diagnostics) diagnostics.push({ ...d, path });
+    if (!parsed.hasFrontmatter) return fail('missing_frontmatter', `${entry} has no frontmatter.`);
+    const meta = skillMeta(parsed.fields, expectedName, diagnostics, path);
     if (parsed.body === '')
       diagnostics.push({
         level: 'error',
         code: 'empty_body',
-        message: 'SKILL.md has no instructions.',
-        path: at('SKILL.md'),
+        message: `${entry} has no instructions.`,
+        path,
       });
     if (meta === undefined || diagnostics.some((d) => d.level === 'error')) return { diagnostics };
     const skill = new Skill({
       ...meta,
-      dir: root,
+      dir,
+      entry,
       files,
       digest: await skillDigest(files),
       body: parsed.body,
@@ -142,7 +213,7 @@ export class SkillLoader {
 /** Name, description and activation from frontmatter, with diagnostics for anything wrong. */
 function skillMeta(
   fields: Frontmatter,
-  dir: string,
+  expectedName: string,
   diagnostics: Diagnostic[],
   path: string,
 ): { name: string; description: string; activation: Activation; fields: Frontmatter } | undefined {
@@ -151,24 +222,24 @@ function skillMeta(
     return undefined;
   };
   const name = fields.name;
-  if (typeof name !== 'string') return error('missing_name', 'SKILL.md needs a name.');
+  if (typeof name !== 'string') return error('missing_name', 'The skill needs a name.');
   if (!SKILL_NAME.test(name) || name.length > MAX_NAME_CHARS) {
     return error(
       'invalid_name',
       `Invalid name ${JSON.stringify(name)}: lowercase letters, digits and single hyphens, at most ${MAX_NAME_CHARS}.`,
     );
   }
-  if (dir !== '' && baseName(dir) !== name) {
+  if (expectedName !== '' && expectedName !== name) {
     diagnostics.push({
       level: 'warning',
       code: 'name_mismatch',
-      message: `The name ${name} differs from its directory ${baseName(dir)}.`,
+      message: `The name ${name} differs from its directory or file name ${expectedName}.`,
       path,
     });
   }
   const description = fields.description;
   if (typeof description !== 'string' || description.trim() === '')
-    return error('missing_description', 'SKILL.md needs a description.');
+    return error('missing_description', 'The skill needs a description.');
   if (description.length > MAX_DESCRIPTION_CHARS)
     return error(
       'description_too_long',

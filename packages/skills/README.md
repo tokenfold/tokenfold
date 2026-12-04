@@ -61,6 +61,17 @@ in an object store or in memory (`MemorySkillSource`).
 - `SkillRegistry.discover(loader, roots)` treats every directory with a SKILL.md as a skill and
   does not look inside it for more. When two skills share a name, the first root wins and the other
   is reported as `name_collision`.
+- **Single-file skills.** A `<name>.md` file with frontmatter directly under a root is a skill with
+  no other files (`skill.entry` is its file name; `SkillLoader.loadFile(path)` loads one). Markdown
+  without frontmatter, such as a README, is skipped. In one root, a directory skill hides a single
+  file of the same name. A root that is itself a skill has no single-file skills.
+- **`.gitignore`.** A `.gitignore` at the top of a skill directory leaves matching files out of the
+  skill and its digest, and ignored paths are not checked, so `node_modules` or build output can
+  sit beside a skill. SKILL.md is never ignored. `.gitignore` files at a root or in a subdirectory
+  are not read. `GitignoreMatcher` handles comments, `!`, trailing `/`, anchoring `/`, `*`, `?`,
+  `**` and character classes, and keeps a file in an ignored directory ignored, as git does. It
+  does not handle escaped trailing spaces. A `.gitignore` with more than 500 patterns, or one over
+  1,024 characters, stops the skill from loading rather than ignoring less than intended.
 - `SkillLinter` gives advisory warnings: short descriptions, no "when to use", long bodies, and
   mentions of files the skill does not contain.
 
@@ -70,6 +81,7 @@ in an object store or in memory (`MemorySkillSource`).
 | `fileBytes` | 1 MiB |
 | `files` | 200 |
 | `totalBytes` | 8 MiB |
+| `paths` (listed, ignored ones included) | 10,000 |
 
 Paths that could leave a skill (`..`, absolute paths, backslashes, unusual characters) are refused.
 
@@ -101,6 +113,35 @@ const instructions = await bundle.activate('pdf', 'form.pdf');
   it.
 - **Files are checked again on every read.** `activate` and `readFile` compare each file with its
   digest, so content changed in storage after opening is refused (`digest_mismatch`).
+
+A single-file skill's manifest entry carries `entry`, its file name. Directory skills don't, so
+their bundle digests are the same as before.
+
+## Promotion
+
+`SkillPromotion` decides from eval results whether a new version of a skill may replace the
+current one. It reads `@tokenfold/evals` reports structurally, so this package does not depend on
+evals. Run the suite with the skill's digest as the arm, so a report can only vouch for the version
+it ran:
+
+```ts
+const report = await suite.run(subject, { arm: candidate.digest });
+const decision = new SkillPromotion({ minTrials: 20, minLowerBound: 0.8, maxRegression: 0 }).decide(
+  { digest: candidate.digest, report },
+  { digest: current.digest, report: currentReport }, // omit for a first version
+);
+if (!decision.promote) console.log(decision.reasons); // every reason, with a code
+```
+
+| Rule | Refusal code |
+|---|---|
+| The report is a well-formed `tokenfold.evals.report.v1` | `invalid_report` |
+| Its arm is the version's digest | `wrong_version` |
+| The candidate is not the current version | `same_version` |
+| At least `minTrials` trials (default 20) | `too_few_trials` |
+| Lower 95% bound at least `minLowerBound` (default 0.8) | `below_threshold` |
+| Same suite and cases as the current version's report | `different_cases` |
+| Pass rate no more than `maxRegression` (default 0) below the current one | `regression` |
 
 `SkillTool` works with a `SkillRegistry` or a `SkillBundle`. It loads `model` skills, refuses
 `manual` ones, and names the available skills when asked for one that doesn't exist.

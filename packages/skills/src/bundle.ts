@@ -18,7 +18,13 @@ import { SkillError } from './errors.ts';
 import { FrontmatterParser } from './frontmatter.ts';
 import { DEFAULT_SKILL_LIMITS, type SkillLimits } from './loader.ts';
 import { joinPath, normalizeDir, skillPathProblem } from './paths.ts';
-import { MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, SKILL_NAME, type Skill } from './skill.ts';
+import {
+  MAX_DESCRIPTION_CHARS,
+  MAX_NAME_CHARS,
+  SKILL_FILE,
+  SKILL_NAME,
+  type Skill,
+} from './skill.ts';
 import type { SkillSource } from './source.ts';
 import type { Activation, Frontmatter, SkillMeta, SkillProvider } from './types.ts';
 
@@ -32,6 +38,8 @@ const MAX_SKILLS = 1000;
 /** One skill in a bundle manifest. */
 export interface ManifestSkill extends SkillMeta {
   readonly dir: string;
+  /** A single-file skill's file. Absent for a directory skill, whose entry is `SKILL.md`. */
+  readonly entry?: string;
   readonly digest: Digest;
   /** Digest of every file, by path relative to `dir`. */
   readonly files: { readonly [path: string]: Digest };
@@ -74,6 +82,7 @@ export class BundleBuilder {
         activation: skill.activation,
         fields: skill.fields,
         dir: skill.dir,
+        ...(skill.entry === 'SKILL.md' ? {} : { entry: skill.entry }),
         digest: skill.digest,
         files,
       });
@@ -291,12 +300,13 @@ export class SkillBundle implements SkillProvider {
       }));
   }
 
-  /** The skill's instructions with arguments applied, after checking SKILL.md against its digest. */
+  /** The skill's instructions with arguments applied, after checking its entry file's digest. */
   async activate(name: string, args?: string, signal?: AbortSignal): Promise<string> {
-    const bytes = await this.#verified(name, 'SKILL.md', signal);
+    const entry = this.#skills.get(name)?.entry ?? 'SKILL.md';
+    const bytes = await this.#verified(name, entry, signal);
     const text = decodeUtf8(bytes);
     if (text === undefined)
-      throw new SkillError('invalid_skill', `SKILL.md of ${name} is not valid UTF-8.`);
+      throw new SkillError('invalid_skill', `${entry} of ${name} is not valid UTF-8.`);
     const body = this.#parser.parse(text).body;
     return args === undefined ? body : withArguments(body, args);
   }
@@ -317,7 +327,8 @@ export class SkillBundle implements SkillProvider {
     if (expected === undefined)
       throw new SkillError('unknown_file', `Skill ${name} has no file ${path}.`);
     const bytes = await this.#source.read(joinPath(entry.dir, path), signal);
-    const limit = path === 'SKILL.md' ? this.#limits.skillBytes : this.#limits.fileBytes;
+    const limit =
+      path === (entry.entry ?? 'SKILL.md') ? this.#limits.skillBytes : this.#limits.fileBytes;
     if (bytes.length > limit)
       throw new SkillError('file_too_large', `${path} of ${name} is larger than ${limit} bytes.`);
     if (!digestEquals(await sha256(bytes), expected)) {
@@ -367,11 +378,13 @@ export function parseManifest(value: unknown): BundleManifest {
       'activation',
       'fields',
       'dir',
+      'entry',
       'digest',
       'files',
     ]);
     if (Object.keys(entry).some((k) => !allowed.has(k))) fail(`skills[${i}] has an unknown field`);
     const { name, description, activation, fields, dir, digest, files } = entry;
+    const main = entry.entry ?? 'SKILL.md';
     if (typeof name !== 'string' || !SKILL_NAME.test(name) || name.length > MAX_NAME_CHARS)
       fail(`skills[${i}].name is invalid`);
     if (names.has(name as string)) fail(`duplicate skill ${name as string}`);
@@ -392,8 +405,16 @@ export function parseManifest(value: unknown): BundleManifest {
       fail(`skills[${i}].dir is invalid`);
     }
     if (!isDigest(digest)) fail(`skills[${i}].digest is invalid`);
-    if (!isJsonObject(files) || !Object.hasOwn(files, 'SKILL.md'))
-      fail(`skills[${i}].files must include SKILL.md`);
+    // A single-file skill names its file and has no others; `entry: "SKILL.md"` is not written.
+    if (
+      entry.entry !== undefined &&
+      (typeof main !== 'string' || main === 'SKILL.md' || !SKILL_FILE.test(main))
+    )
+      fail(`skills[${i}].entry is invalid`);
+    if (!isJsonObject(files) || !Object.hasOwn(files, main as string))
+      fail(`skills[${i}].files must include ${main as string}`);
+    if (entry.entry !== undefined && Object.keys(files as object).length !== 1)
+      fail(`skills[${i}] is a single-file skill with other files`);
     for (const [path, fileDigest] of Object.entries(files as object)) {
       if (skillPathProblem(path) !== undefined || !isDigest(fileDigest))
         fail(`skills[${i}].files has an invalid entry`);
@@ -404,6 +425,7 @@ export function parseManifest(value: unknown): BundleManifest {
       activation: activation as Activation,
       fields: fields as Frontmatter,
       dir: dir as string,
+      ...(entry.entry === undefined ? {} : { entry: main as string }),
       digest: digest as Digest,
       files: files as Record<string, Digest>,
     };
