@@ -138,6 +138,15 @@ importers:
         specifier: workspace:*
         version: link:../../packages/util
 
+  examples/mcp:
+    dependencies:
+      '@modelcontextprotocol/server':
+        specifier: 'catalog:'
+        version: 2.4.0
+      '@tokenfold/mcp':
+        specifier: workspace:*
+        version: link:../../packages/mcp
+
   packages/agent:
     dependencies:
       '@tokenfold/ai':

@@ -5,6 +5,7 @@
 | [agent](agent) | An assistant that writes release notes, built from ai, agent, harness, runtime, skills, mcp, policy and telemetry |
 | [evals](evals) | An eval suite over that assistant, scoring its tool use and the file it wrote |
 | [durable](durable) | A refund assistant on `DurableAgent` that survives a crash without refunding twice |
+| [mcp](mcp) | An MCP client that reads a handbook's resources and prompts, and keeps a local copy current through change notifications |
 
 All of them run offline with a scripted model:
 
@@ -12,6 +13,7 @@ All of them run offline with a scripted model:
 node examples/agent/src/main.ts
 node examples/evals/src/main.ts
 node examples/durable/src/main.ts
+node examples/mcp/src/main.ts
 # or: bun examples/agent/src/main.ts · deno run -A examples/agent/src/main.ts
 ```
 
@@ -41,3 +43,13 @@ What the durable example does:
    recorded as having an unknown outcome instead of running again.
 5. The model checks the order, sees the refund, and answers without refunding twice.
 6. Retrying the finished request returns the recorded summary without asking the model.
+
+What the MCP example does:
+
+1. Serves a handbook in process with the official MCP SDK: one resource per page, a URI template
+   for any page, and an `ask-handbook` prompt.
+2. Lists the resources and templates, and fills in the prompt for a question about refunds.
+3. Opens a notification stream with `listen`, and reads every page once the stream is open
+   (`onOpen`), so no edit falls between reading and listening.
+4. Edits a page and adds one on the server. The cache rereads the edited page when told it changed,
+   and reloads the list when told a page was added.
