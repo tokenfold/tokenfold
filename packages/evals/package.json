@@ -2,6 +2,11 @@
   "name": "@tokenfold/evals",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/evals"
+  },
   "description": "Eval suites over any agent: checks, LLM judges, concurrent runs with timeouts, confidence intervals, A/B comparison and reports.",
   "type": "module",
   "sideEffects": false,
@@ -9,6 +14,8 @@
     ".": "./src/index.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

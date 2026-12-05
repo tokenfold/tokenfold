@@ -596,7 +596,8 @@ Engines: Node 24 or later, Deno 2.9 and Bun 1.3. `compose.yaml` runs the tests o
 
 Other practices:
 - Changesets for versioning.
-- npm provenance on publish.
+- Published to GitHub Packages (`npm.pkg.github.com`) under the `tokenfold` GitHub org by
+  `.github/workflows/publish.yml` on a `v*` tag.
 - Conventional commits.
 - An API report per package, so changes to the public surface show up in review.
 - Dependency settings from edgetime (minimum release age, trust policy).
@@ -638,8 +639,8 @@ Steps 6 to 8 depend only on `util`, so they can be built in parallel with steps 
 
 ## Open questions
 
-1. **npm scope.** `tokenfold` without a scope is already taken on npm. Nothing is published under
-   `@tokenfold/*` yet, but the scope may need to be registered as an org before publishing.
+1. **npm scope.** Decided: `@tokenfold/*` on GitHub Packages, owned by the `tokenfold` GitHub org.
+   GitHub Packages requires the scope to match the repository's owner.
 2. **Providers for the first release.** The plan is Anthropic, OpenAI (Responses and Chat
    Completions), Google and Bedrock. Trimming to Anthropic and OpenAI-compatible would cut about
    1,200 lines.

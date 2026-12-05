@@ -2,6 +2,11 @@
   "name": "@tokenfold/telemetry",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/telemetry"
+  },
   "description": "Spans, metrics, sampling, redaction and sinks, with OTLP/HTTP JSON export and OpenTelemetry GenAI conventions, without the OpenTelemetry SDK.",
   "type": "module",
   "sideEffects": false,
@@ -12,6 +17,8 @@
     "./testing": "./src/testing.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

@@ -2,6 +2,11 @@
   "name": "@tokenfold/skills",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/skills"
+  },
   "description": "SKILL.md parsing, discovery and loading, signed skill bundles with sha256 manifests and Ed25519 signatures through WebCrypto.",
   "type": "module",
   "sideEffects": false,
@@ -9,6 +14,8 @@
     ".": "./src/index.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

@@ -2,6 +2,11 @@
   "name": "@tokenfold/agent",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/agent"
+  },
   "description": "The agent tool loop: tools, gates, budgets, checkpoints, resume, and a versioned run-event stream for UIs.",
   "type": "module",
   "sideEffects": false,
@@ -11,6 +16,8 @@
     "./testing": "./src/testing.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

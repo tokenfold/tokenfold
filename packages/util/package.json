@@ -2,6 +2,11 @@
   "name": "@tokenfold/util",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/util"
+  },
   "description": "Shared building blocks for tokenfold: errors, JSON types, canonical JSON, sha256, globs, a semaphore, a bounded queue and clocks. No dependencies.",
   "type": "module",
   "sideEffects": false,
@@ -9,6 +14,8 @@
     ".": "./src/index.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
