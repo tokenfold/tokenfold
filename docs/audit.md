@@ -77,8 +77,6 @@ references, comparison tables, and the API sketches.
 ## 1. Audit: `ai` and `schema` concerns (pi / felix / stateway)
 
 
-Paths abbreviated: `pi/ai` = /Users/blake/Downloads/pi-main-latest/packages/ai/src, `pi/schema` = .../packages/schema/src,
-`felix/ai` = /Users/blake/Projects/v2/felix/packages/ai/src, `sw` = /Users/blake/Projects/v2/stateway/packages/harness/src/stateway_harness.
 
 ---
 
@@ -1069,8 +1067,6 @@ export function toBeforeTool(e: Enforcer, map: (call: { name: string; input: unk
 ## 4. Audit: telemetry, mcp, protocol/gateway
 
 
-Scope: pi (`/Users/blake/Downloads/pi-main-latest/packages`), felix (`/Users/blake/Projects/v2/felix/packages`),
-stateway (`/Users/blake/Projects/v2/stateway/packages`, Python, design only), edgetime conventions.
 Paths below are relative to each repo's `packages/` dir.
 
 ---

@@ -2,6 +2,11 @@
   "name": "@tokenfold/mcp",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/mcp"
+  },
   "description": "A fetch-only Model Context Protocol client (Streamable HTTP), MCP tools as agent tools with an approval catalog, OAuth with PKCE, and a server handler built on the official SDK.",
   "type": "module",
   "sideEffects": false,
@@ -11,6 +16,8 @@
     "./server": "./src/server.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

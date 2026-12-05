@@ -2,6 +2,11 @@
   "name": "@tokenfold/harness",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/harness"
+  },
   "description": "Conversations around the agent loop: session storage, compaction, system prompt sections, tool policy with approvals, steering and follow-ups.",
   "type": "module",
   "sideEffects": false,
@@ -10,6 +15,8 @@
     "./testing": "./src/testing.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

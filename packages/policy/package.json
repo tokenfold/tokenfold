@@ -2,6 +2,11 @@
   "name": "@tokenfold/policy",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/policy"
+  },
   "description": "Rule-based tool authorization (allow, deny, escalate) with approvals, a hash-chained decision log, shadow mode and replay.",
   "type": "module",
   "sideEffects": false,
@@ -9,6 +14,8 @@
     ".": "./src/index.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

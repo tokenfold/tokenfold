@@ -2,6 +2,11 @@
   "name": "@tokenfold/quickjs",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/quickjs"
+  },
   "description": "A QuickJS ScriptEngine for code mode: each script runs in a fresh WebAssembly VM with capped memory and stack, no I/O, interruption at its deadline, and a seeded clock and randomness so a replayed script behaves the same.",
   "type": "module",
   "sideEffects": false,
@@ -9,6 +14,8 @@
     ".": "./src/index.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

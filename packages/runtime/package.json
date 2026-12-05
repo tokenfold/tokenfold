@@ -2,6 +2,11 @@
   "name": "@tokenfold/runtime",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/runtime"
+  },
   "description": "Workspace, shell, script-engine and durable-step ports with in-memory implementations, plus the workspace, shell and code-mode tools built on them.",
   "type": "module",
   "sideEffects": false,
@@ -10,6 +15,8 @@
     "./testing": "./src/testing.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

@@ -2,6 +2,11 @@
   "name": "@tokenfold/ai",
   "version": "0.1.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenfold/tokenfold.git",
+    "directory": "packages/ai"
+  },
   "description": "Provider-neutral messages and streaming models, fetch-based providers (Cloudflare Workers AI and AI Gateway, Anthropic, Google Gemini, Amazon Bedrock, OpenAI-compatible), retry, timeouts, fallback and cost.",
   "type": "module",
   "sideEffects": false,
@@ -16,6 +21,8 @@
     "./bedrock": "./src/providers/bedrock.ts"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
