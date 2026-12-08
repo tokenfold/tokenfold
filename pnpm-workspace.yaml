@@ -9,6 +9,7 @@ catalog:
   esbuild: 0.28.2
   "@modelcontextprotocol/server": 2.4.0
   quickjs-wasi: 3.7.0
+  "@cloudflare/workers-types": 5.20261128.1
   workerd: 1.20261128.1
 # A version must have been published for three days before it is installed, so a compromised
 # release is usually caught and pulled before it reaches this repository.

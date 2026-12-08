@@ -1,0 +1,8 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "ESNext.Disposable"],
+    "types": ["@cloudflare/workers-types"]
+  },
+  "include": ["mcp-worker.ts", "../node_modules/@tokenfold/mcp/src/transport.ts"]
+}
