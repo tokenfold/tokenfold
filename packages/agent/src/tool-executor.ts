@@ -345,7 +345,10 @@ export class ToolExecutor {
 
   async #settle(prepared: Prepared, executed?: Executed): Promise<void> {
     const result = prepared.kind === 'done' ? prepared.result : executed!.result;
-    await this.#save(prepared.call, result);
+    const signal = this.#o.signal.aborted
+      ? AbortSignal.timeout(Math.max(this.#o.stopGraceMs, 1000))
+      : this.#o.signal;
+    await this.#save(prepared.call, result, signal);
     await this.#o.events.emit({
       type: 'tool_end',
       callId: prepared.call.id,
@@ -361,7 +364,6 @@ export class ToolExecutor {
   }
 
   async #save(call: ToolCallPart, result: ToolResult, signal?: AbortSignal): Promise<void> {
-    this.#answered.add(call.id);
     const message: ToolMessage = {
       role: 'tool',
       callId: call.id,
@@ -370,6 +372,7 @@ export class ToolExecutor {
       ...(result.structured === undefined ? {} : { structured: result.structured }),
     };
     await this.#o.transcript.save(message, signal);
+    this.#answered.add(call.id);
   }
 
   /** Text beyond the limit is cut with a note, so one result cannot fill the context. */

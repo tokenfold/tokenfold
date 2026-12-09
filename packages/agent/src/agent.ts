@@ -1,6 +1,6 @@
 import { type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
-import { requireInteger, SystemClock } from '@tokenfold/util';
-import { BudgetTracker, EventDispatcher, limitText, Transcript } from './support.ts';
+import { requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
+import { BudgetTracker, EventDispatcher, limitText, raceSignal, Transcript } from './support.ts';
 import { ToolExecutor } from './tool-executor.ts';
 import { ToolRegistry } from './tools.ts';
 import { TurnRunner } from './turn-runner.ts';
@@ -71,11 +71,21 @@ export class Agent {
     if (typeof input.checkpointer?.save !== 'function')
       throw new TypeError('input.checkpointer is required.');
     if (!Array.isArray(input.messages)) throw new TypeError('input.messages must be an array.');
-    const { signal } = input;
-    signal.throwIfAborted();
+    input.signal.throwIfAborted();
     const o = this.#o;
+    const clock = o.clock ?? new SystemClock();
+    const deadline =
+      o.limits.deadlineMs === undefined
+        ? undefined
+        : {
+            ms: o.limits.deadlineMs,
+            timer: new AbortController(),
+            stop: new AbortController(),
+            reason: new TokenfoldError('deadline', 'The run reached its time budget.'),
+          };
+    const signal = deadline ? AbortSignal.any([input.signal, deadline.stop.signal]) : input.signal;
     const events = new EventDispatcher(o.observers ?? [], signal);
-    const budget = new BudgetTracker(o.limits, o.clock ?? new SystemClock());
+    const budget = new BudgetTracker(o.limits, clock);
     const transcript = new Transcript(input.messages, input.checkpointer, events, signal);
     const executor = new ToolExecutor({
       registry: this.#registry,
@@ -102,6 +112,7 @@ export class Agent {
       request: o.request ?? {},
     });
     const finish = async (reason: EndReason, limit?: LimitKind): Promise<RunResult> => {
+      if (limit !== 'deadline') signal.throwIfAborted();
       if (limit !== undefined) await events.emit({ type: 'limit', limit });
       const end: Extract<AgentEvent, { type: 'end' }> = {
         type: 'end',
@@ -113,7 +124,7 @@ export class Agent {
     };
     const steer = async (): Promise<boolean> => {
       if (o.steering === undefined) return false;
-      const taken = await o.steering.take(signal);
+      const taken = await raceSignal(o.steering.take(signal), signal);
       signal.throwIfAborted();
       if (!Array.isArray(taken)) throw new TypeError('SteeringSource.take must return an array.');
       for (const message of taken) {
@@ -126,6 +137,16 @@ export class Agent {
     };
 
     try {
+      if (deadline) {
+        void clock.sleep(deadline.ms, deadline.timer.signal).then(
+          () => {
+            if (!deadline.timer.signal.aborted) deadline.stop.abort(deadline.reason);
+          },
+          (error: unknown) => {
+            if (!deadline.timer.signal.aborted) deadline.stop.abort(error);
+          },
+        );
+      }
       const open = Agent.unresolvedCalls(transcript.messages);
       if (open.length > 0) {
         if (input.resume !== true) {
@@ -185,16 +206,19 @@ export class Agent {
       }
       return await finish('limit', 'turns');
     } catch (error) {
-      if (signal.aborted) {
+      if (input.signal.aborted) {
         await events.emit({ type: 'end', reason: 'stopped' });
-        throw signal.reason;
+        throw input.signal.reason;
       }
+      if (deadline && signal.reason === deadline.reason) return await finish('limit', 'deadline');
       await events.emit({
         type: 'end',
         reason: 'error',
         error: error instanceof Error ? error.message : String(error),
       });
       throw error;
+    } finally {
+      deadline?.timer.abort();
     }
   }
 
