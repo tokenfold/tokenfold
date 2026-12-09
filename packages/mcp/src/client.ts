@@ -162,9 +162,9 @@ export class McpClient {
   readonly #updated = new Set<(uri: string) => void>();
   #hello: ServerHello | undefined;
   #connecting: Promise<ServerHello> | undefined;
-  #listening: AbortController | undefined;
+  #listening = false;
   #nextId = 1;
-  #closed = false;
+  readonly #lifetime = new AbortController();
 
   constructor(options: McpClientOptions) {
     if (typeof options?.transport?.send !== 'function')
@@ -198,9 +198,9 @@ export class McpClient {
 
   /** Connects, or returns the existing connection. Other methods connect on first use. */
   connect(signal?: AbortSignal): Promise<ServerHello> {
-    if (this.#closed) return Promise.reject(new McpProtocolError('the client is closed.'));
+    if (this.#lifetime.signal.aborted) return Promise.reject(this.#lifetime.signal.reason);
     if (this.#hello !== undefined) return Promise.resolve(this.#hello);
-    this.#connecting ??= this.#handshake(signal).finally(() => {
+    this.#connecting ??= this.#handshake(this.#openSignal(signal)).finally(() => {
       this.#connecting = undefined;
     });
     return this.#connecting;
@@ -291,8 +291,8 @@ export class McpClient {
    * `listen` at a time.
    */
   async listen(options: ListenOptions = {}): Promise<ListenEnd> {
-    if (this.#closed) throw new McpProtocolError('the client is closed.');
-    if (this.#listening !== undefined)
+    this.#lifetime.signal.throwIfAborted();
+    if (this.#listening)
       throw new TokenfoldError('already_listening', 'This client is already listening.');
     const watched = [...(options.resources ?? [])];
     if (watched.length > MAX_WATCHED)
@@ -306,10 +306,8 @@ export class McpClient {
       min: initialDelay,
     });
     const maxAttempts = requireInteger(reconnect.maxAttempts ?? 10, 'maxAttempts', { min: 1 });
-    const stop = new AbortController();
-    this.#listening = stop;
-    const signal =
-      options.signal === undefined ? stop.signal : AbortSignal.any([options.signal, stop.signal]);
+    this.#listening = true;
+    const signal = this.#openSignal(options.signal);
     let lastEventId: string | undefined;
     let everOpened = false;
     let failures = 0;
@@ -368,9 +366,9 @@ export class McpClient {
           break;
         }
       }
-      return stop.signal.aborted ? 'closed' : 'aborted';
+      return this.#lifetime.signal.aborted ? 'closed' : 'aborted';
     } finally {
-      if (this.#listening === stop) this.#listening = undefined;
+      this.#listening = false;
     }
   }
 
@@ -401,9 +399,8 @@ export class McpClient {
   }
 
   async close(): Promise<void> {
-    this.#closed = true;
+    this.#lifetime.abort(new McpProtocolError('the client is closed.'));
     this.#hello = undefined;
-    this.#listening?.abort(new McpProtocolError('the client is closed.'));
     for (const set of [...Object.values(this.#lists), this.#updated]) set.clear();
     await this.#transport.close();
   }
@@ -522,15 +519,23 @@ export class McpClient {
     for (const uri of watched) for (const fn of this.#updated) safeCall(fn, [uri]);
   }
 
-  async #handshake(signal?: AbortSignal): Promise<ServerHello> {
+  #openSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([this.#lifetime.signal, signal]) : this.#lifetime.signal;
+  }
+
+  async #handshake(signal: AbortSignal): Promise<ServerHello> {
+    let hello: ServerHello | undefined;
     if (this.#era !== 'legacy') {
       try {
-        return await this.#discover(signal);
+        hello = await this.#discover(signal);
       } catch (error) {
         if (this.#era === 'modern' || !fallsBack(error)) throw error;
       }
     }
-    return this.#initialize(signal);
+    hello ??= await this.#initialize(signal);
+    signal.throwIfAborted();
+    this.#hello = hello;
+    return hello;
   }
 
   async #discover(signal?: AbortSignal): Promise<ServerHello> {
@@ -547,11 +552,10 @@ export class McpClient {
       : undefined;
     if (chosen === undefined) throw new McpError(-32602, 'no supported modern protocol revision.');
     const meta = isJsonObject(result._meta) ? result._meta : {};
-    this.#hello = serverHello(result, 'modern', chosen, meta[META_KEYS.serverInfo]);
-    return this.#hello;
+    return serverHello(result, 'modern', chosen, meta[META_KEYS.serverInfo]);
   }
 
-  async #initialize(signal?: AbortSignal): Promise<ServerHello> {
+  async #initialize(signal: AbortSignal): Promise<ServerHello> {
     this.#transport.resetSession();
     const result = await this.#exchange(
       'initialize',
@@ -567,16 +571,16 @@ export class McpClient {
     if (typeof version !== 'string' || !LEGACY_VERSIONS.includes(version)) {
       throw new McpProtocolError(`unsupported legacy protocol revision.`);
     }
-    this.#hello = serverHello(result, 'legacy', version, result.serverInfo);
+    const hello = serverHello(result, 'legacy', version, result.serverInfo);
     const method = 'notifications/initialized';
     await this.#sendWithoutReply(
       { jsonrpc: '2.0', method },
       {
-        signal: signal ?? AbortSignal.timeout(this.requestTimeoutMs),
-        headers: this.#headers(this.#hello, method),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(this.requestTimeoutMs)]),
+        headers: this.#headers(hello, method),
       },
     );
-    return this.#hello;
+    return hello;
   }
 
   async #request(method: string, params: JsonObject, options: RequestOptions): Promise<JsonObject> {
