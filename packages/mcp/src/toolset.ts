@@ -56,6 +56,7 @@ export class McpToolset {
   readonly #client: McpClient;
   readonly #o: McpToolsetOptions;
   readonly #naming: ToolNamer;
+  readonly #names = new Map<string, string>();
   #refresh = 0;
   #published = 0;
   #active = new Map<string, { digest: Digest; handle: Tool }>();
@@ -71,7 +72,7 @@ export class McpToolset {
     if (options.approval !== null && typeof options.approval?.check !== 'function') {
       throw new TypeError('approval is required: pass a McpToolApproval or null.');
     }
-    this.#o = options;
+    this.#o = { ...options };
     this.#naming = options.naming ?? new ToolNamer();
   }
 
@@ -82,9 +83,12 @@ export class McpToolset {
 
   /** Lists the server's tools and returns the approved ones as agent tools. */
   async tools(signal?: AbortSignal): Promise<Tool[]> {
+    signal?.throwIfAborted();
     const refresh = ++this.#refresh;
-    const listed = await this.#client.listTools(signal);
+    const listed = structuredClone(await this.#client.listTools(signal));
+    signal?.throwIfAborted();
     const digests = await Promise.all(listed.map(toolDigest));
+    signal?.throwIfAborted();
     if (refresh < this.#published) return this.#handles();
     const active = new Map<string, { digest: Digest; handle: Tool }>();
     const withheld: WithheldTool[] = [];
@@ -95,6 +99,7 @@ export class McpToolset {
     for (const [index, tool] of listed.entries()) {
       const digest = digests[index]!;
       const verdict = counts.get(tool.name) === 1 ? this.#check(tool, digest) : 'approval_failed';
+      signal?.throwIfAborted();
       if (verdict !== true) {
         withheld.push({ name: tool.name, reason: verdict });
         continue;
@@ -106,13 +111,15 @@ export class McpToolset {
       }
       let name: string;
       try {
-        name = prior?.handle.name ?? this.#naming.name(this.server, tool.name);
+        name = this.#names.get(tool.name) ?? this.#naming.name(this.server, tool.name);
+        this.#names.set(tool.name, name);
       } catch {
         withheld.push({ name: tool.name, reason: 'name_unavailable' });
         continue;
       }
       active.set(tool.name, { digest, handle: this.#adapt(tool, digest, name) });
     }
+    signal?.throwIfAborted();
     this.#published = refresh;
     this.#active = active;
     this.#withheld = withheld;
@@ -127,7 +134,7 @@ export class McpToolset {
     const approval = this.#o.approval;
     if (approval === null) return true;
     try {
-      const verdict = approval.check(this.server, tool, digest);
+      const verdict = approval.check(this.server, structuredClone(tool), digest);
       if (verdict === true) return true;
       const reason = verdict.denied;
       return ['disabled', 'unapproved', 'changed'].includes(reason) ? reason : 'approval_failed';
@@ -142,15 +149,19 @@ export class McpToolset {
     const handle: Tool = {
       name,
       description: description.slice(0, 4096),
-      parameters: tool.inputSchema,
+      get parameters(): JsonObject {
+        return structuredClone(tool.inputSchema);
+      },
       ...(trusted ? { traits: { readOnly: true, replaySafe: true } } : {}),
       parse: (input: JsonObject): JsonObject => {
         if (!isJsonObject(input)) throw new TypeError('Expected an object of arguments.');
         return input;
       },
       execute: async (input: JsonObject, context: ToolContext): Promise<ToolResult> => {
+        context.signal.throwIfAborted();
         const verdict =
           this.#active.get(tool.name)?.handle === handle ? this.#check(tool, digest) : 'changed';
+        context.signal.throwIfAborted();
         if (verdict !== true) {
           return {
             content: [

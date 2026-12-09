@@ -3,40 +3,37 @@ import { ModelTimeoutError, ProviderError } from './errors.ts';
 import { closeIterator } from './stream-iterator.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
 
-/**
- * Starts a stream and waits for its first event. Errors before the first event are thrown from
- * here, so a decorator can still retry or fall back; once an event exists, the stream is committed.
- */
-async function firstEvent(
-  model: Model,
-  request: ModelRequest,
-): Promise<{ first: IteratorResult<ModelEvent>; rest: AsyncIterator<ModelEvent> }> {
+/** Each attempt owns the signal sent to the provider, including during iterator cleanup. */
+async function* attemptEvents(model: Model, request: ModelRequest): AsyncGenerator<ModelEvent> {
   request.signal.throwIfAborted();
-  const rest = model.stream(request)[Symbol.asyncIterator]();
+  const lifetime = new AbortController();
+  const signal = AbortSignal.any([lifetime.signal, request.signal]);
+  let iterator: AsyncIterator<ModelEvent> | undefined;
+  let finished = false;
+  let sawReply = false;
   try {
-    return { first: await raceAbort(rest.next(), request.signal), rest };
-  } catch (error) {
-    await raceAbort(closeIterator(rest), request.signal);
-    throw error;
-  }
-}
-
-async function* resume(
-  first: IteratorResult<ModelEvent>,
-  rest: AsyncIterator<ModelEvent>,
-  signal: AbortSignal,
-): AsyncGenerator<ModelEvent> {
-  let next = first;
-  try {
-    signal.throwIfAborted();
-    while (!next.done) {
+    iterator = model.stream({ ...request, signal })[Symbol.asyncIterator]();
+    while (true) {
+      signal.throwIfAborted();
+      const next = await raceAbort(iterator.next(), signal);
+      signal.throwIfAborted();
+      if (next.done) {
+        finished = true;
+        if (!sawReply)
+          throw new ProviderError(
+            model.provider,
+            'incomplete',
+            'The provider stream ended before its final reply.',
+            { retryable: true },
+          );
+        return;
+      }
+      if (next.value.type === 'done') sawReply = true;
       yield next.value;
-      signal.throwIfAborted();
-      next = await raceAbort(rest.next(), signal);
-      signal.throwIfAborted();
     }
   } finally {
-    if (!next.done) await raceAbort(closeIterator(rest), signal);
+    lifetime.abort();
+    if (iterator && !finished) await raceAbort(closeIterator(iterator), request.signal);
   }
 }
 
@@ -82,19 +79,29 @@ export class RetryingModel implements Model {
 
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     for (let attempt = 0; ; attempt++) {
-      let started: Awaited<ReturnType<typeof firstEvent>>;
+      let committed = false;
       try {
-        started = await firstEvent(this.#inner, request);
+        for await (const event of attemptEvents(this.#inner, request)) {
+          request.signal.throwIfAborted();
+          committed = true;
+          yield event;
+        }
+        return;
       } catch (error) {
         request.signal.throwIfAborted();
-        if (!(error instanceof ProviderError) || !error.retryable || attempt >= this.maxRetries) {
+        if (
+          committed ||
+          !(error instanceof ProviderError) ||
+          !error.retryable ||
+          attempt >= this.maxRetries
+        ) {
           throw error;
         }
-        await this.#clock.sleep(this.#delay(attempt, error), request.signal);
-        continue;
+        await raceAbort(
+          this.#clock.sleep(this.#delay(attempt, error), request.signal),
+          request.signal,
+        );
       }
-      yield* resume(started.first, started.rest, request.signal);
-      return;
     }
   }
 
@@ -150,50 +157,48 @@ export class TimeoutModel implements Model {
     const controller = new AbortController();
     const signal = AbortSignal.any([request.signal, controller.signal]);
     request.signal.throwIfAborted();
-    let timer: AbortController | undefined;
-    let timeout: ModelTimeoutError | undefined;
-    const arm = (which: 'first_event' | 'idle', ms: number | undefined): void => {
-      if (ms === undefined) return;
-      const deadline = new AbortController();
-      timer = deadline;
-      void this.#clock.sleep(ms, deadline.signal).then(
-        () => {
-          if (deadline.signal.aborted) return;
-          timeout = new ModelTimeoutError(this.provider, which, ms);
-          controller.abort(timeout);
-        },
-        (error: unknown) => {
-          if (!deadline.signal.aborted) controller.abort(error);
-        },
-      );
-    };
-    const iterator = this.#inner.stream({ ...request, signal })[Symbol.asyncIterator]();
+    let iterator: AsyncIterator<ModelEvent> | undefined;
     let completed = false;
+    let which: 'first_event' | 'idle' = 'first_event';
     try {
-      arm('first_event', this.firstEventMs);
       while (true) {
         signal.throwIfAborted();
-        const next = await raceAbort(iterator.next(), signal);
-        timer?.abort();
-        signal.throwIfAborted();
+        const ms = which === 'first_event' ? this.firstEventMs : this.idleMs;
+        const timer = new AbortController();
+        const started = ms === undefined ? 0 : this.#clock.now();
+        const expire = (): void => {
+          if (!timer.signal.aborted && ms !== undefined)
+            controller.abort(new ModelTimeoutError(this.provider, which, ms));
+        };
+        let next: IteratorResult<ModelEvent>;
+        try {
+          if (ms !== undefined) {
+            void this.#clock.sleep(ms, timer.signal).then(expire, (error: unknown) => {
+              if (!timer.signal.aborted) controller.abort(error);
+            });
+          }
+          iterator ??= this.#inner.stream({ ...request, signal })[Symbol.asyncIterator]();
+          if (ms !== undefined && this.#clock.now() - started >= ms) expire();
+          signal.throwIfAborted();
+          next = await raceAbort(iterator.next(), signal);
+        } finally {
+          if (ms !== undefined && this.#clock.now() - started >= ms) expire();
+          timer.abort();
+          signal.throwIfAborted();
+        }
         if (next.done) {
           completed = true;
           return;
         }
         yield next.value;
-        signal.throwIfAborted();
-        arm('idle', this.idleMs);
+        which = 'idle';
       }
-    } catch (error) {
-      if (timeout !== undefined && !request.signal.aborted) throw timeout;
-      throw error;
     } finally {
-      timer?.abort();
-      if (!completed) {
-        const wasAborted = signal.aborted;
-        controller.abort();
+      const wasAborted = signal.aborted;
+      controller.abort();
+      if (iterator && !completed) {
         const cleanup = closeIterator(iterator);
-        if (!wasAborted) await cleanup;
+        if (!wasAborted) await raceAbort(cleanup, request.signal);
       }
     }
   }
@@ -222,16 +227,19 @@ export class FallbackModel implements Model {
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     let lastError: unknown;
     for (const model of this.models) {
-      let started: Awaited<ReturnType<typeof firstEvent>>;
+      let committed = false;
       try {
-        started = await firstEvent(model, request);
+        for await (const event of attemptEvents(model, request)) {
+          request.signal.throwIfAborted();
+          committed = true;
+          yield event;
+        }
+        return;
       } catch (error) {
         request.signal.throwIfAborted();
+        if (committed) throw error;
         lastError = error;
-        continue;
       }
-      yield* resume(started.first, started.rest, request.signal);
-      return;
     }
     throw lastError;
   }

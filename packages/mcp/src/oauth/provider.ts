@@ -1,4 +1,11 @@
-import { base64Encode, type Clock, isJsonObject, SystemClock } from '@tokenfold/util';
+import {
+  base64Encode,
+  type Clock,
+  isJsonObject,
+  type JsonObject,
+  Semaphore,
+  SystemClock,
+} from '@tokenfold/util';
 import type { AuthProvider } from '../auth.ts';
 import { checkEndpoint, isRedirect } from '../transport.ts';
 import {
@@ -7,6 +14,7 @@ import {
   OAuthError,
   parseChallenge,
 } from './discovery.ts';
+import { fetchOAuth, parseJson, readJson } from './http.ts';
 
 /** Where an OAuth client keeps its tokens, client registration and pending authorization. */
 export interface TokenStore {
@@ -55,9 +63,23 @@ export interface OAuthProviderOptions {
 
 interface Tokens {
   readonly access_token: string;
-  readonly refresh_token?: string;
-  readonly expires_at?: number;
-  readonly scope?: string;
+  readonly refresh_token?: string | undefined;
+  readonly expires_at?: number | undefined;
+  readonly scope?: string | undefined;
+}
+
+function hasTokens(value: unknown): value is Omit<Tokens, 'expires_at'> & JsonObject {
+  return (
+    isJsonObject(value) &&
+    !('error' in value) &&
+    typeof value.access_token === 'string' &&
+    /^[A-Za-z0-9._~+/-]+=*$/.test(value.access_token) &&
+    (value.token_type === undefined ||
+      (typeof value.token_type === 'string' && value.token_type.toLowerCase() === 'bearer')) &&
+    (value.refresh_token === undefined ||
+      (typeof value.refresh_token === 'string' && value.refresh_token.length > 0)) &&
+    (value.scope === undefined || typeof value.scope === 'string')
+  );
 }
 
 interface Client {
@@ -72,10 +94,8 @@ interface Pending {
   readonly createdAt: number;
 }
 
-const KEYS = { tokens: 'tokens', client: 'client', pending: 'pending' } as const;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const EXPIRY_MARGIN_MS = 60 * 1000;
-const MAX_TOKEN_RESPONSE = 64 * 1024;
 
 /**
  * OAuth 2.1 for an MCP server: discovery, dynamic client registration or a client metadata
@@ -89,6 +109,7 @@ export class OAuthProvider implements AuthProvider {
   readonly #o: OAuthProviderOptions;
   readonly #fetch: typeof fetch;
   readonly #clock: Clock;
+  readonly #operations = new Semaphore({ limit: 1 });
   #info: AuthorizationInfo | undefined;
   #resourceMetadata: string | undefined;
 
@@ -104,131 +125,157 @@ export class OAuthProvider implements AuthProvider {
     this.redirectUri = redirect.href;
     if (options.clientMetadataUrl !== undefined)
       checkEndpoint(options.clientMetadataUrl, 'clientMetadataUrl');
-    if (typeof options.store?.get !== 'function')
+    if (
+      typeof options.store?.get !== 'function' ||
+      typeof options.store.set !== 'function' ||
+      typeof options.store.delete !== 'function'
+    )
       throw new TypeError('store must be a TokenStore.');
-    this.#o = options;
+    this.#o = { ...options };
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
     this.#clock = options.clock ?? new SystemClock();
   }
 
   /** The access token, refreshed first when it is about to expire. `undefined` before authorization. */
   async token(signal?: AbortSignal): Promise<string | undefined> {
-    const tokens = await this.#tokens();
-    if (tokens === undefined) return undefined;
-    if (
-      tokens.expires_at !== undefined &&
-      tokens.expires_at - EXPIRY_MARGIN_MS <= this.#clock.now()
-    ) {
-      if (tokens.refresh_token === undefined) return undefined;
-      const refreshed = await this.#refresh(tokens, signal).catch(() => undefined);
-      return refreshed?.access_token;
-    }
-    return tokens.access_token;
+    return this.#operations.run(async () => {
+      const tokens = await this.#tokens();
+      signal?.throwIfAborted();
+      if (tokens === undefined) return undefined;
+      if (
+        tokens.expires_at !== undefined &&
+        tokens.expires_at - EXPIRY_MARGIN_MS <= this.#clock.now()
+      ) {
+        if (tokens.refresh_token === undefined)
+          return tokens.expires_at > this.#clock.now() ? tokens.access_token : undefined;
+        const refreshed = await this.#refresh(tokens, signal).catch(() => {
+          signal?.throwIfAborted();
+          return undefined;
+        });
+        return refreshed?.access_token;
+      }
+      return tokens.access_token;
+    }, signal);
   }
 
   /** On 401: refresh once if possible; otherwise the person must authorize again. */
   async onUnauthorized(response: Response, signal?: AbortSignal): Promise<boolean> {
-    const challenge = parseChallenge(response.headers.get('www-authenticate'));
-    if (
-      challenge.resourceMetadata !== undefined &&
-      challenge.resourceMetadata !== this.#resourceMetadata
-    ) {
-      this.#resourceMetadata = challenge.resourceMetadata;
-      this.#info = undefined;
-    }
-    const tokens = await this.#tokens();
-    if (tokens?.refresh_token === undefined) {
-      await this.#o.store.delete(KEYS.tokens);
-      return false;
-    }
-    try {
-      await this.#refresh(tokens, signal);
-      return true;
-    } catch {
-      await this.#o.store.delete(KEYS.tokens);
-      return false;
-    }
+    return this.#operations.run(async () => {
+      const challenge = parseChallenge(response.headers.get('www-authenticate'));
+      if (
+        challenge.resourceMetadata !== undefined &&
+        challenge.resourceMetadata !== this.#resourceMetadata
+      ) {
+        this.#resourceMetadata = challenge.resourceMetadata;
+        this.#info = undefined;
+      }
+      const tokens = await this.#tokens();
+      signal?.throwIfAborted();
+      if (tokens?.refresh_token === undefined) {
+        await this.#o.store.delete('tokens');
+        return false;
+      }
+      try {
+        await this.#refresh(tokens, signal);
+        return true;
+      } catch {
+        signal?.throwIfAborted();
+        return false;
+      }
+    }, signal);
   }
 
   /** Starts an authorization: returns the URL to send the person to. */
   async beginAuthorization(scope?: string, signal?: AbortSignal): Promise<URL> {
-    const info = await this.#discover(signal);
-    const methods = info.metadata.code_challenge_methods_supported;
-    if (methods !== undefined && !methods.includes('S256')) {
-      throw new OAuthError(
-        'pkce_unsupported',
-        'The authorization server does not support PKCE S256.',
+    return this.#operations.run(async () => {
+      const info = await this.#discover(signal);
+      const methods = info.metadata.code_challenge_methods_supported;
+      if (methods !== undefined && !methods.includes('S256')) {
+        throw new OAuthError(
+          'pkce_unsupported',
+          'The authorization server does not support PKCE S256.',
+        );
+      }
+      const client = await this.#client(info, signal);
+      const verifier = base64Encode(crypto.getRandomValues(new Uint8Array(32)), { url: true });
+      const challenge = base64Encode(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))),
+        {
+          url: true,
+        },
       );
-    }
-    const client = await this.#client(info, signal);
-    const verifier = base64Encode(crypto.getRandomValues(new Uint8Array(32)), { url: true });
-    const challenge = base64Encode(
-      new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))),
-      {
-        url: true,
-      },
-    );
-    const state = base64Encode(crypto.getRandomValues(new Uint8Array(24)), { url: true });
-    const pending: Pending = {
-      state,
-      verifier,
-      redirectUri: this.redirectUri,
-      createdAt: this.#clock.now(),
-    };
-    await this.#o.store.set(KEYS.pending, JSON.stringify(pending));
-    const url = new URL(info.metadata.authorization_endpoint);
-    url.searchParams.set('response_type', 'code');
-    url.searchParams.set('client_id', client.client_id);
-    url.searchParams.set('redirect_uri', this.redirectUri);
-    url.searchParams.set('code_challenge', challenge);
-    url.searchParams.set('code_challenge_method', 'S256');
-    url.searchParams.set('state', state);
-    const scopes =
-      scope ??
-      this.#o.scope ??
-      (info.scopesSupported.length > 0 ? info.scopesSupported.join(' ') : undefined);
-    if (scopes !== undefined && scopes !== '') url.searchParams.set('scope', scopes);
-    if (info.resource !== undefined) url.searchParams.set('resource', info.resource);
-    return url;
+      const state = base64Encode(crypto.getRandomValues(new Uint8Array(24)), { url: true });
+      const pending: Pending = {
+        state,
+        verifier,
+        redirectUri: this.redirectUri,
+        createdAt: this.#clock.now(),
+      };
+      signal?.throwIfAborted();
+      await this.#o.store.set('pending', JSON.stringify(pending));
+      const url = new URL(info.metadata.authorization_endpoint);
+      const params = url.searchParams;
+      params.set('response_type', 'code');
+      params.set('client_id', client.client_id);
+      params.set('redirect_uri', this.redirectUri);
+      params.set('code_challenge', challenge);
+      params.set('code_challenge_method', 'S256');
+      params.set('state', state);
+      const scopes = scope ?? this.#o.scope ?? info.scopesSupported.join(' ');
+      if (scopes !== '') params.set('scope', scopes);
+      if (info.resource !== undefined) params.set('resource', info.resource);
+      return url;
+    }, signal);
   }
 
   /** Completes an authorization with the code and state the redirect brought back. */
   async finishAuthorization(code: string, state: string, signal?: AbortSignal): Promise<void> {
-    const raw = await this.#o.store.get(KEYS.pending);
-    const pending = raw === undefined ? undefined : (JSON.parse(raw) as Pending);
-    if (pending === undefined)
-      throw new OAuthError('no_pending_authorization', 'No authorization is in progress.');
-    if (!sameText(pending.state, state))
-      throw new OAuthError('state_mismatch', 'The authorization state does not match.');
-    if (this.#clock.now() - pending.createdAt > PENDING_TTL_MS) {
-      await this.#o.store.delete(KEYS.pending);
-      throw new OAuthError(
-        'authorization_expired',
-        'The authorization took too long; start again.',
-      );
-    }
-    if (typeof code !== 'string' || code === '' || code.length > 4096)
-      throw new OAuthError('invalid_code', 'The authorization code is invalid.');
-    const info = await this.#discover(signal);
-    const client = await this.#client(info, signal);
-    const params = new URLSearchParams({
-      grant_type: 'authorization_code',
-      code,
-      code_verifier: pending.verifier,
-      redirect_uri: pending.redirectUri,
-    });
-    await this.#tokenRequest(info, client, params, undefined, signal);
-    await this.#o.store.delete(KEYS.pending);
+    return this.#operations.run(async () => {
+      const pending = await this.#stored('pending');
+      signal?.throwIfAborted();
+      if (pending === undefined)
+        throw new OAuthError('no_pending_authorization', 'No authorization is in progress.');
+      if (
+        typeof pending.state !== 'string' ||
+        !/^[A-Za-z0-9_-]{32}$/.test(pending.state) ||
+        typeof pending.verifier !== 'string' ||
+        !/^[A-Za-z0-9_-]{43}$/.test(pending.verifier) ||
+        pending.redirectUri !== this.redirectUri ||
+        typeof pending.createdAt !== 'number' ||
+        !Number.isFinite(pending.createdAt)
+      )
+        throw new OAuthError('invalid_pending_authorization', 'Invalid pending authorization.');
+      if (!sameText(pending.state, state))
+        throw new OAuthError('state_mismatch', 'The authorization state does not match.');
+      await this.#checkAge(pending.createdAt);
+      if (typeof code !== 'string' || code === '' || code.length > 4096)
+        throw new OAuthError('invalid_code', 'The authorization code is invalid.');
+      const info = await this.#discover(signal);
+      const client = await this.#client(info, signal);
+      signal?.throwIfAborted();
+      await this.#checkAge(pending.createdAt);
+      const params = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: pending.verifier,
+        redirect_uri: pending.redirectUri,
+      });
+      await this.#tokenRequest(info, client, params, undefined, signal);
+      await this.#o.store.delete('pending');
+    }, signal);
   }
 
   /** Forgets the tokens (sign out). The client registration is kept. */
   async signOut(): Promise<void> {
-    await this.#o.store.delete(KEYS.tokens);
-    await this.#o.store.delete(KEYS.pending);
+    return this.#operations.run(async () => {
+      await this.#o.store.delete('tokens');
+      await this.#o.store.delete('pending');
+    });
   }
 
   async #discover(signal?: AbortSignal): Promise<AuthorizationInfo> {
-    this.#info ??= await discoverAuthorization(this.serverUrl, {
+    if (this.#info !== undefined) return this.#info;
+    this.#info = await discoverAuthorization(this.serverUrl, {
       fetch: this.#fetch,
       ...(signal === undefined ? {} : { signal }),
       ...(this.#resourceMetadata === undefined
@@ -239,16 +286,27 @@ export class OAuthProvider implements AuthProvider {
   }
 
   async #tokens(): Promise<Tokens | undefined> {
-    const raw = await this.#o.store.get(KEYS.tokens);
-    if (raw === undefined) return undefined;
-    try {
-      const value: unknown = JSON.parse(raw);
-      return isJsonObject(value) && typeof value.access_token === 'string'
-        ? (value as unknown as Tokens)
-        : undefined;
-    } catch {
-      return undefined;
+    const value = await this.#stored('tokens');
+    return hasTokens(value) && (value.expires_at === undefined || Number.isFinite(value.expires_at))
+      ? value
+      : undefined;
+  }
+
+  async #checkAge(createdAt: number): Promise<void> {
+    const age = this.#clock.now() - createdAt;
+    if (!(age >= 0 && age < PENDING_TTL_MS)) {
+      await this.#o.store.delete('pending');
+      throw new OAuthError(
+        'authorization_expired',
+        'The authorization took too long; start again.',
+      );
     }
+  }
+
+  async #stored(key: string): Promise<JsonObject | undefined> {
+    const raw = await this.#o.store.get(key);
+    const value = raw === undefined ? undefined : parseJson(raw);
+    return isJsonObject(value) ? value : undefined;
   }
 
   async #client(info: AuthorizationInfo, signal?: AbortSignal): Promise<Client> {
@@ -256,12 +314,13 @@ export class OAuthProvider implements AuthProvider {
     if (metadataUrl !== undefined && info.metadata.client_id_metadata_document_supported === true) {
       return { client_id: metadataUrl };
     }
-    const stored = await this.#o.store.get(KEYS.client);
-    if (stored !== undefined) {
-      const value: unknown = JSON.parse(stored);
-      if (isJsonObject(value) && typeof value.client_id === 'string')
-        return value as unknown as Client;
-    }
+    const stored = await this.#stored('client');
+    if (
+      stored &&
+      typeof stored.client_id === 'string' &&
+      (stored.client_secret === undefined || typeof stored.client_secret === 'string')
+    )
+      return stored as unknown as Client;
     const endpoint = info.metadata.registration_endpoint;
     if (endpoint === undefined) {
       throw new OAuthError(
@@ -273,10 +332,10 @@ export class OAuthProvider implements AuthProvider {
     const native =
       (redirect.protocol !== 'https:' && redirect.protocol !== 'http:') ||
       ['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname);
-    const response = await this.#send(endpoint, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
+    const response = await this.#post(
+      endpoint,
+      'application/json',
+      JSON.stringify({
         client_name: this.#o.clientName ?? 'tokenfold',
         redirect_uris: [this.redirectUri],
         grant_types: ['authorization_code', 'refresh_token'],
@@ -284,9 +343,9 @@ export class OAuthProvider implements AuthProvider {
         token_endpoint_auth_method: 'none',
         application_type: native ? 'native' : 'web',
       }),
-      ...(signal === undefined ? {} : { signal }),
-    });
-    const value = await readJson(response);
+      signal,
+    );
+    const value = await readJson(response, signal);
     if (!response.ok || !isJsonObject(value) || typeof value.client_id !== 'string') {
       throw new OAuthError(
         'registration_failed',
@@ -297,7 +356,8 @@ export class OAuthProvider implements AuthProvider {
       client_id: value.client_id,
       ...(typeof value.client_secret === 'string' ? { client_secret: value.client_secret } : {}),
     };
-    await this.#o.store.set(KEYS.client, JSON.stringify(client));
+    signal?.throwIfAborted();
+    await this.#o.store.set('client', JSON.stringify(client));
     return client;
   }
 
@@ -319,78 +379,96 @@ export class OAuthProvider implements AuthProvider {
     signal?: AbortSignal,
   ): Promise<Tokens> {
     if (info.resource !== undefined) params.set('resource', info.resource);
-    const headers: Record<string, string> = {
-      'content-type': 'application/x-www-form-urlencoded',
-      accept: 'application/json',
-    };
+    let authorization: string | undefined;
     const methods = info.metadata.token_endpoint_auth_methods_supported ?? [];
     if (
       client.client_secret !== undefined &&
       (methods.length === 0 || methods.includes('client_secret_basic'))
     ) {
       const pair = `${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`;
-      headers.authorization = `Basic ${base64Encode(new TextEncoder().encode(pair))}`;
+      authorization = `Basic ${base64Encode(new TextEncoder().encode(pair))}`;
     } else {
       params.set('client_id', client.client_id);
       if (client.client_secret !== undefined) params.set('client_secret', client.client_secret);
     }
-    const response = await this.#send(info.metadata.token_endpoint, {
-      method: 'POST',
-      headers,
-      body: params.toString(),
-      ...(signal === undefined ? {} : { signal }),
-    });
-    const value = await readJson(response);
-    if (isJsonObject(value) && typeof value.error === 'string') {
+    const response = await this.#post(
+      info.metadata.token_endpoint,
+      'application/x-www-form-urlencoded',
+      params.toString(),
+      signal,
+      authorization,
+    );
+    const value = await readJson(response, signal);
+    signal?.throwIfAborted();
+    if (
+      isJsonObject(value) &&
+      typeof value.error === 'string' &&
+      [
+        'invalid_request',
+        'invalid_client',
+        'invalid_grant',
+        'unauthorized_client',
+        'unsupported_grant_type',
+        'invalid_scope',
+        'invalid_target',
+      ].includes(value.error)
+    ) {
+      if (
+        previousRefresh !== undefined &&
+        response.status === 400 &&
+        value.error === 'invalid_grant'
+      )
+        await this.#o.store.delete('tokens');
       // The error code is the server's standard vocabulary; its description could echo input, so it is left out.
-      throw new OAuthError(
-        'token_error',
-        `The token request failed: ${value.error.replace(/[^a-z_]/g, '').slice(0, 64)}.`,
-      );
+      throw new OAuthError('token_error', `The token request failed: ${value.error}.`);
     }
-    if (!response.ok || !isJsonObject(value) || typeof value.access_token !== 'string') {
+    if (!response.ok || !hasTokens(value)) {
       throw new OAuthError('token_error', `The token request failed (HTTP ${response.status}).`);
     }
-    const expiresIn =
-      typeof value.expires_in === 'number' && value.expires_in > 0 ? value.expires_in : undefined;
-    const refresh = typeof value.refresh_token === 'string' ? value.refresh_token : previousRefresh;
+    let expiresAt: number | undefined;
+    if (value.expires_in !== undefined) {
+      expiresAt =
+        typeof value.expires_in === 'number' && value.expires_in > 0
+          ? this.#clock.now() + value.expires_in * 1000
+          : NaN;
+      if (!Number.isFinite(expiresAt))
+        throw new OAuthError('token_error', 'The token response has an invalid lifetime.');
+    }
     const tokens: Tokens = {
       access_token: value.access_token,
-      ...(refresh === undefined ? {} : { refresh_token: refresh }),
-      ...(expiresIn === undefined ? {} : { expires_at: this.#clock.now() + expiresIn * 1000 }),
-      ...(typeof value.scope === 'string' ? { scope: value.scope } : {}),
+      refresh_token: value.refresh_token ?? previousRefresh,
+      expires_at: expiresAt,
+      scope: value.scope,
     };
-    await this.#o.store.set(KEYS.tokens, JSON.stringify(tokens));
+    await this.#o.store.set('tokens', JSON.stringify(tokens));
     return tokens;
   }
 
-  async #send(url: string, init: RequestInit): Promise<Response> {
+  async #post(
+    url: string,
+    contentType: string,
+    body: string,
+    signal?: AbortSignal,
+    authorization?: string,
+  ): Promise<Response> {
     checkEndpoint(url, 'OAuth endpoint');
-    let response: Response;
-    try {
-      // Registration and token requests carry the client secret, codes and refresh tokens, so a
-      // redirect is refused rather than followed to wherever it points. `manual` rather than
-      // `error`, which Cloudflare Workers does not accept.
-      response = await this.#fetch(url, { ...init, redirect: 'manual' });
-    } catch (cause) {
-      init.signal?.throwIfAborted();
-      throw new OAuthError('network', 'The authorization server could not be reached.', { cause });
-    }
+    const headers: Record<string, string> = {
+      'content-type': contentType,
+      accept: 'application/json',
+    };
+    if (authorization !== undefined) headers.authorization = authorization;
+    const response = await fetchOAuth(this.#fetch, url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: signal ?? null,
+      redirect: 'manual',
+    });
     if (isRedirect(response)) {
       await response.body?.cancel().catch(() => undefined);
       throw new OAuthError('redirect', 'The authorization server answered with a redirect.');
     }
     return response;
-  }
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text.length > MAX_TOKEN_RESPONSE) return undefined;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
   }
 }
 

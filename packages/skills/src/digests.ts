@@ -3,9 +3,7 @@ import type { FileDigests } from './types.ts';
 
 /** A skill's digest: SHA-256 of the canonical JSON of its file digests, by path. */
 export function skillDigest(files: FileDigests): Promise<Digest> {
-  const sorted: Record<string, string> = {};
-  for (const path of [...files.keys()].sort()) sorted[path] = files.get(path)!;
-  return sha256(canonicalJson(sorted));
+  return sha256(canonicalJson(Object.fromEntries(files)));
 }
 
 const fatal = new TextDecoder('utf-8', { fatal: true });

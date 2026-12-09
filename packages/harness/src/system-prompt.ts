@@ -1,5 +1,12 @@
 import type { Tool } from '@tokenfold/agent';
-import { clip, type Json } from '@tokenfold/util';
+import {
+  clip,
+  type Json,
+  raceAbort,
+  requireInteger,
+  requireString,
+  TokenfoldError,
+} from '@tokenfold/util';
 import type { Principal } from './policy.ts';
 
 /** What a prompt section can read when it renders. */
@@ -15,7 +22,10 @@ export interface PromptContext {
 /** One keyed part of the system prompt. Returning `undefined` or empty text leaves it out. */
 export interface PromptSection {
   readonly key: string;
-  render(context: PromptContext): string | undefined | Promise<string | undefined>;
+  render(
+    context: PromptContext,
+    signal?: AbortSignal,
+  ): string | undefined | Promise<string | undefined>;
 }
 
 /** A section with fixed text. */
@@ -24,7 +34,8 @@ export class StaticSection implements PromptSection {
   readonly #text: string;
 
   constructor(key: string, text: string) {
-    this.key = key;
+    this.key = requireString(key, 'key');
+    if (typeof text !== 'string') throw new TypeError('text must be a string.');
     this.#text = text;
   }
 
@@ -40,11 +51,23 @@ export class StaticSection implements PromptSection {
 export class SystemPromptBuilder {
   readonly #sections: readonly PromptSection[];
 
-  constructor(sections: readonly PromptSection[] = []) {
+  readonly #maxSections: number;
+  readonly #maxChars: number;
+
+  constructor(
+    sections: readonly PromptSection[] = [],
+    options: { maxSections?: number; maxChars?: number } = {},
+  ) {
+    this.#maxSections = requireInteger(options.maxSections ?? 256, 'maxSections');
+    this.#maxChars = requireInteger(options.maxChars ?? 1_000_000, 'maxChars');
+    if (sections.length > this.#maxSections)
+      throw new RangeError('Too many system prompt sections.');
     const keys = new Set<string>();
     for (const section of sections) {
       if (typeof section?.key !== 'string' || section.key === '')
         throw new TypeError('Every section needs a key.');
+      if (typeof section.render !== 'function')
+        throw new TypeError('Every section needs a render method.');
       if (keys.has(section.key)) throw new TypeError(`Duplicate prompt section: ${section.key}.`);
       keys.add(section.key);
     }
@@ -57,32 +80,59 @@ export class SystemPromptBuilder {
     const next = [...this.#sections];
     if (index >= 0) next[index] = section;
     else next.push(section);
-    return new SystemPromptBuilder(next);
+    return new SystemPromptBuilder(next, {
+      maxSections: this.#maxSections,
+      maxChars: this.#maxChars,
+    });
   }
 
   get keys(): readonly string[] {
     return this.#sections.map((s) => s.key);
   }
 
-  async build(context: PromptContext): Promise<string> {
+  async build(context: PromptContext, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const parts: string[] = [];
+    let chars = 0;
     for (const section of this.#sections) {
-      const text = await section.render(context);
-      if (typeof text === 'string' && text.trim() !== '') parts.push(text.trim());
+      const rendered = section.render(context, signal);
+      const text = await (signal ? raceAbort(Promise.resolve(rendered), signal) : rendered);
+      signal?.throwIfAborted();
+      if (text === undefined) continue;
+      if (typeof text !== 'string')
+        throw new TokenfoldError(
+          'invalid_prompt_section',
+          'A prompt section must return text or undefined.',
+        );
+      if (text.length > this.#maxChars) throw this.#tooLarge();
+      const part = text.trim();
+      if (!part) continue;
+      chars += (parts.length ? 2 : 0) + part.length;
+      if (chars > this.#maxChars) throw this.#tooLarge();
+      parts.push(part);
     }
     return parts.join('\n\n');
+  }
+
+  #tooLarge(): TokenfoldError {
+    return new TokenfoldError(
+      'system_prompt_too_large',
+      `The system prompt exceeds ${this.#maxChars} characters.`,
+    );
   }
 }
 
 const MAX_VALUE_CHARS = 2000;
 
-/** Drops control characters (C0 and C1) except tab and newline, so a value cannot hide text or forge layout. */
-function withoutControls(text: string): string {
+function normalizeControls(text: string): string {
   let out = '';
   for (const char of text) {
     const code = char.codePointAt(0)!;
-    const control =
-      (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
+    if ((code >= 0x0a && code <= 0x0d) || code === 0x85 || code === 0x2028 || code === 0x2029) {
+      out += '\n';
+      continue;
+    }
+    const control = (code < 0x20 && code !== 0x09) || (code >= 0x7f && code <= 0x9f);
     if (!control) out += char;
   }
   return out;
@@ -104,8 +154,8 @@ export function untrusted(strings: TemplateStringsArray, ...values: unknown[]): 
         ? (values[i] as string)
         : (JSON.stringify(values[i]) ?? String(values[i]));
     const clean = clip(
-      withoutControls(raw)
-        .replace(/\s*\n+\s*/g, ' ')
+      normalizeControls(raw)
+        .replace(/\s+/g, (space) => (space.includes('\n') ? ' ' : space))
         .replaceAll(/<\/?untrusted>/gi, '[untrusted tag]'),
       MAX_VALUE_CHARS,
     );

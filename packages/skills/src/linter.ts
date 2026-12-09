@@ -28,9 +28,10 @@ export class SkillLinter {
     const lines = body.split('\n').length;
     if (lines > MAX_BODY_LINES)
       warn('long_body', `The instructions are ${lines} lines; move detail into references/ files.`);
+    const files = skill.files;
     for (const match of body.matchAll(FILE_REFERENCE)) {
       const referenced = match[1]!.replace(/[.,;:)]+$/, '');
-      if (!skill.files.has(referenced))
+      if (!files.has(referenced))
         warn(
           'missing_file',
           `The instructions mention ${referenced}, which the skill does not contain.`,

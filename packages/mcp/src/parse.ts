@@ -18,16 +18,23 @@ const MAX_NAME = 256;
 const MAX_URI = 8192;
 const BASE64 = /^([A-Za-z0-9+/]*)={0,2}$/;
 
-function object(value: unknown, what: string): JsonObject {
-  if (!isJsonObject(value))
-    throw new McpProtocolError(`the server sent ${what} that is not an object.`);
+function object(value: unknown): JsonObject {
+  if (!isJsonObject(value)) throw new McpProtocolError('the server sent a non-object entry.');
   return value;
 }
 
-function required(row: JsonObject, key: string, max: number, what: string): string {
+function invalidField(field: string): never {
+  throw new McpProtocolError(`the server sent an entry without a valid ${field}.`);
+}
+
+export function requiredList(value: unknown, field: string): unknown[] {
+  if (!Array.isArray(value)) return invalidField(field);
+  return value;
+}
+
+function required(row: JsonObject, key: string, max: number): string {
   const value = row[key];
-  if (typeof value !== 'string' || value === '' || value.length > max)
-    throw new McpProtocolError(`the server sent ${what} without a valid ${key}.`);
+  if (typeof value !== 'string' || value === '' || value.length > max) return invalidField(key);
   return value;
 }
 
@@ -42,8 +49,8 @@ function strings(row: JsonObject, keys: readonly string[]): Record<string, strin
 }
 
 export function parseTool(value: unknown): McpTool {
-  const row = object(value, 'a tool');
-  const name = required(row, 'name', MAX_NAME, 'a tool');
+  const row = object(value);
+  const name = required(row, 'name', MAX_NAME);
   const schema = isJsonObject(row.inputSchema) ? row.inputSchema : {};
   const annotations = isJsonObject(row.annotations) ? row.annotations : undefined;
   return {
@@ -67,73 +74,82 @@ export function parseTool(value: unknown): McpTool {
   };
 }
 
+function resourceFields(row: JsonObject): {
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+} {
+  return {
+    name: required(row, 'name', MAX_NAME),
+    ...strings(row, ['title', 'description', 'mimeType']),
+  };
+}
+
 export function parseResource(value: unknown): McpResource {
-  const row = object(value, 'a resource');
+  const row = object(value);
   const size = row.size;
   return {
-    uri: required(row, 'uri', MAX_URI, 'a resource'),
-    name: required(row, 'name', MAX_NAME, 'a resource'),
-    ...strings(row, ['title', 'description', 'mimeType']),
+    uri: required(row, 'uri', MAX_URI),
+    ...resourceFields(row),
     ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
   };
 }
 
 export function parseResourceTemplate(value: unknown): McpResourceTemplate {
-  const row = object(value, 'a resource template');
+  const row = object(value);
   return {
-    uriTemplate: required(row, 'uriTemplate', MAX_URI, 'a resource template'),
-    name: required(row, 'name', MAX_NAME, 'a resource template'),
-    ...strings(row, ['title', 'description', 'mimeType']),
+    uriTemplate: required(row, 'uriTemplate', MAX_URI),
+    ...resourceFields(row),
   };
 }
 
 /** The contents of a read resource. Refuses more than `maxBytes` in all. */
 export function parseResourceContents(value: unknown, maxBytes: number): McpResourceContents[] {
   const encoder = new TextEncoder();
-  const out: McpResourceContents[] = [];
   let bytes = 0;
-  for (const item of Array.isArray(value) ? value : []) {
-    const row = object(item, 'resource contents');
-    const uri = required(row, 'uri', MAX_URI, 'resource contents');
-    const mime = strings(row, ['mimeType']);
-    if (typeof row.text === 'string') {
-      bytes += encoder.encode(row.text).length;
-      out.push({ type: 'text', uri, ...mime, text: row.text });
-    } else {
-      const blob = row.blob;
-      const digits = typeof blob === 'string' ? BASE64.exec(blob)?.[1]?.length : undefined;
-      if (
-        typeof blob !== 'string' ||
-        digits === undefined ||
-        digits % 4 === 1 ||
-        (digits !== blob.length && blob.length % 4 !== 0)
-      ) {
-        throw new McpProtocolError(
-          'the server sent resource contents without text or base64 data.',
-        );
-      }
-      bytes += Math.floor((digits * 3) / 4);
-      out.push({ type: 'blob', uri, ...mime, blob });
-    }
+  const count = (size: number): void => {
+    bytes += size;
     if (bytes > maxBytes)
       throw new McpProtocolError(`the resource is larger than ${maxBytes} bytes.`);
-  }
-  return out;
+  };
+  return requiredList(value, 'contents').map((item): McpResourceContents => {
+    const row = object(item);
+    const uri = required(row, 'uri', MAX_URI);
+    const mime = strings(row, ['mimeType']);
+    if (typeof row.text === 'string') {
+      count(row.text.length > maxBytes - bytes ? row.text.length : encoder.encode(row.text).length);
+      return { type: 'text', uri, ...mime, text: row.text };
+    }
+
+    const blob = row.blob;
+    const digits = typeof blob === 'string' ? BASE64.exec(blob)?.[1]?.length : undefined;
+    if (
+      typeof blob !== 'string' ||
+      digits === undefined ||
+      digits % 4 === 1 ||
+      (digits !== blob.length && blob.length % 4 !== 0)
+    ) {
+      throw new McpProtocolError('the server sent resource contents without text or base64 data.');
+    }
+    count(Math.floor((digits * 3) / 4));
+    return { type: 'blob', uri, ...mime, blob };
+  });
 }
 
 export function parsePrompt(value: unknown): McpPrompt {
-  const row = object(value, 'a prompt');
+  const row = object(value);
   const args = Array.isArray(row.arguments) ? row.arguments : undefined;
   return {
-    name: required(row, 'name', MAX_NAME, 'a prompt'),
+    name: required(row, 'name', MAX_NAME),
     ...strings(row, ['title', 'description']),
     ...(args === undefined
       ? {}
       : {
           arguments: args.map((arg): McpPromptArgument => {
-            const a = object(arg, 'a prompt argument');
+            const a = object(arg);
             return {
-              name: required(a, 'name', MAX_NAME, 'a prompt argument'),
+              name: required(a, 'name', MAX_NAME),
               ...strings(a, ['description']),
               ...(typeof a.required === 'boolean' ? { required: a.required } : {}),
             };
@@ -144,16 +160,16 @@ export function parsePrompt(value: unknown): McpPrompt {
 
 /** A filled-in prompt. Refuses more than `maxMessages` messages. */
 export function parsePromptResult(value: JsonObject, maxMessages: number): GetPromptResult {
-  const list = Array.isArray(value.messages) ? value.messages : [];
+  const list = requiredList(value.messages, 'messages');
   if (list.length > maxMessages)
     throw new McpProtocolError(`the prompt has more than ${maxMessages} messages.`);
   return {
     ...strings(value, ['description']),
     messages: list.map((item) => {
-      const row = object(item, 'a prompt message');
+      const row = object(item);
       if (row.role !== 'user' && row.role !== 'assistant')
         throw new McpProtocolError('the server sent a prompt message with an unknown role.');
-      const content = object(row.content, 'prompt message content');
+      const content = object(row.content);
       if (typeof content.type !== 'string')
         throw new McpProtocolError('the server sent prompt message content without a type.');
       return { role: row.role, content: content as unknown as McpContent };

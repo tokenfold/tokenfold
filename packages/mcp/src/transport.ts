@@ -1,6 +1,6 @@
 import { parseRetryAfter } from '@tokenfold/ai';
 import { SseDecoder } from '@tokenfold/ai/sse';
-import { isJsonObject, readChunks, requireInteger } from '@tokenfold/util';
+import { isJsonObject, raceAbort, readChunks, requireInteger } from '@tokenfold/util';
 import type { AuthProvider } from './auth.ts';
 import { McpHttpError, McpProtocolError } from './errors.ts';
 import type { JsonRpcMessage } from './types.ts';
@@ -208,7 +208,10 @@ export class StreamableHttpTransport implements McpTransport {
       });
       if (attempt > 0 || response.status !== 401 || !this.#auth?.onUnauthorized) return response;
       try {
-        const refreshed = await this.#auth.onUnauthorized(response, signal);
+        const refreshed = await raceAbort(
+          Promise.resolve(this.#auth.onUnauthorized(response, signal)),
+          signal,
+        );
         signal.throwIfAborted();
         if (!refreshed) return response;
       } finally {
@@ -217,15 +220,16 @@ export class StreamableHttpTransport implements McpTransport {
     }
   }
 
-  async #fetchChecked(init: RequestInit & { signal: AbortSignal }): Promise<Response> {
+  #fetchChecked(init: RequestInit & { signal: AbortSignal }): Promise<Response> {
+    init.signal.throwIfAborted();
+    return raceAbort(this.#fetchResponse(init), init.signal);
+  }
+
+  async #fetchResponse(init: RequestInit & { signal: AbortSignal }): Promise<Response> {
     let response: Response;
     try {
-      // Redirects are refused: an MCP endpoint has no reason to move a request, and following one
-      // could carry the bearer token to another origin on a runtime that does not strip it.
-      // `manual` rather than `error`, which Cloudflare Workers does not accept.
       response = await this.#fetch(this.url, { ...init, redirect: 'manual' });
     } catch (cause) {
-      init.signal.throwIfAborted();
       throw new McpHttpError(0, 'network', { cause });
     }
     if (init.signal.aborted || isRedirect(response)) {
@@ -242,8 +246,8 @@ export class StreamableHttpTransport implements McpTransport {
   ): Promise<Headers> {
     const headers = new Headers({ ...this.#headers, ...extra });
     if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
-    const token = await this.#auth?.token(signal);
-    signal.throwIfAborted();
+    if (!this.#auth) return headers;
+    const token = await raceAbort(Promise.resolve(this.#auth.token(signal)), signal);
     if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
     return headers;
   }
@@ -276,9 +280,7 @@ export class StreamableHttpTransport implements McpTransport {
       text += decoder.decode(chunk, { stream: true });
     }
     text += decoder.decode();
-    if (text.trim() === '') return [];
-    const value = parseJson(text);
-    return Array.isArray(value) ? value.map(toMessage) : [toMessage(value)];
+    return [...messages(text)];
   }
 
   #events<T>(
@@ -296,12 +298,10 @@ export class StreamableHttpTransport implements McpTransport {
       signal.removeEventListener('abort', cancel);
       for await (const event of events) {
         checkMessageSize(event.data, max);
-        if (event.data.trim() === '') continue;
-        const value = parseJson(event.data);
         const id = event.id !== undefined && event.id.length <= 256 ? event.id : undefined;
-        for (const item of Array.isArray(value) ? value : [value]) {
+        for (const message of messages(event.data)) {
           signal.throwIfAborted();
-          yield project(toMessage(item), id);
+          yield project(message, id);
         }
       }
     })();
@@ -336,12 +336,15 @@ function contentType(response: Response): string {
   return response.headers.get('content-type')?.toLowerCase() ?? '';
 }
 
-function parseJson(text: string): unknown {
+function* messages(text: string): Generator<JsonRpcMessage> {
+  if (text.trim() === '') return;
+  let value: unknown;
   try {
-    return JSON.parse(text);
+    value = JSON.parse(text);
   } catch (cause) {
     throw new McpProtocolError('the server sent a message that is not JSON.', { cause });
   }
+  for (const item of Array.isArray(value) ? value : [value]) yield toMessage(item);
 }
 
 /** Checks the JSON-RPC shape of a message from the server. */

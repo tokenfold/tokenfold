@@ -1,6 +1,6 @@
 import type { SteeringSource } from '@tokenfold/agent';
 import type { UserMessage } from '@tokenfold/ai';
-import { TokenfoldError } from '@tokenfold/util';
+import { requireInteger, requireOneOf, TokenfoldError } from '@tokenfold/util';
 
 interface Steer {
   readonly message: UserMessage;
@@ -14,13 +14,21 @@ interface Steer {
  */
 export class SteerQueue implements SteeringSource {
   readonly maxQueued: number;
-  mode: 'one-at-a-time' | 'all';
+  #mode: 'one-at-a-time' | 'all';
   #queue: Steer[] = [];
   #open = false;
 
   constructor(options: { maxQueued: number; mode?: 'one-at-a-time' | 'all' }) {
-    this.maxQueued = options.maxQueued;
-    this.mode = options.mode ?? 'one-at-a-time';
+    this.maxQueued = requireInteger(options.maxQueued, 'maxQueued');
+    this.#mode = requireOneOf(options.mode ?? 'one-at-a-time', 'mode', ['one-at-a-time', 'all']);
+  }
+
+  get mode(): 'one-at-a-time' | 'all' {
+    return this.#mode;
+  }
+
+  set mode(value: 'one-at-a-time' | 'all') {
+    this.#mode = requireOneOf(value, 'mode', ['one-at-a-time', 'all']);
   }
 
   /** Accept steering for a run that has started. */
@@ -50,11 +58,12 @@ export class SteerQueue implements SteeringSource {
         new TokenfoldError('queue_full', 'Too many steering messages are waiting.'),
       );
     const { promise, resolve, reject } = Promise.withResolvers<void>();
-    this.#queue.push({ message, resolve, reject });
+    this.#queue.push({ message: structuredClone(message), resolve, reject });
     return promise;
   }
 
-  async take(): Promise<readonly UserMessage[]> {
+  async take(signal?: AbortSignal): Promise<readonly UserMessage[]> {
+    signal?.throwIfAborted();
     const taken = this.mode === 'all' ? this.#queue.splice(0) : this.#queue.splice(0, 1);
     for (const steer of taken) steer.resolve();
     return taken.map((steer) => steer.message);

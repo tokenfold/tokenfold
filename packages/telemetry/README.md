@@ -45,6 +45,8 @@ latency.record(42, { route: '/chat' });
 ```
 
 Measurements are aggregated per attribute set between flushes and exported with delta temporality.
+A measurement that would overflow the series sum counts toward `droppedMetrics` and leaves
+the previous aggregate intact.
 A meter retains up to `limits.maxMetricInstruments` distinct instrument names (default 1,000) across
 flushes. Measurements for additional names count toward `droppedMetrics`. At registration,
 histograms allow up to `limits.maxHistogramBoundaries` boundaries (default 128), and each unit and
@@ -69,6 +71,12 @@ the same traces. Unsampled spans record nothing but still propagate their contex
 records nothing at all.
 
 ## Sinks
+
+If `flush(signal)` is cancelled before dispatch, spans, metrics and drop counts stay queued.
+After dispatch, cancellation releases the caller and signals the sinks. Later batches wait for
+those sinks to settle. An interrupted batch may already have reached a backend, so the tracer
+does not replay it. `close(signal)` stops new recording. Call `flush()` again to send anything
+still queued after a cancelled close.
 
 | Sink | Sends to |
 |---|---|

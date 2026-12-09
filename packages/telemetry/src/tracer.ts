@@ -1,4 +1,11 @@
-import { BoundedQueue, type Clock, requireInteger, SystemClock, safeCall } from '@tokenfold/util';
+import {
+  BoundedQueue,
+  type Clock,
+  raceAbort,
+  requireInteger,
+  SystemClock,
+  safeCall,
+} from '@tokenfold/util';
 import { Meter } from './meter.ts';
 import { Redactor } from './redactor.ts';
 import { AlwaysSampler, NeverSampler } from './samplers.ts';
@@ -29,7 +36,7 @@ export interface TracerOptions {
   readonly redactor?: Redactor;
   readonly limits?: TelemetryLimits;
   readonly clock?: Clock;
-  /** Receives sink and sampler failures. A sampler that throws leaves the span unsampled. */
+  /** Receives batch collection, sink and sampler failures. A sampler that throws leaves the span unsampled. */
   readonly onError?: (error: unknown) => void;
   /** Turn recording off entirely. `NoopTracer` sets this. */
   readonly enabled?: boolean;
@@ -100,9 +107,7 @@ export class Tracer {
     this.meter = new Meter({
       clock: this.#clock,
       redactor,
-      maxSeries: requireInteger(limits.maxMetricSeries ?? 1000, 'limits.maxMetricSeries', {
-        min: 1,
-      }),
+      maxSeries: limits.maxMetricSeries ?? 1000,
       limits,
       maxAttributes,
       enabled: this.#enabled,
@@ -194,11 +199,11 @@ export class Tracer {
 
   /** Everything recorded since the last take, without sending it. */
   take(): Batch {
+    const { metrics, dropped } = this.meter.take();
     const spans = this.#queue.drain();
     const droppedTotal = this.#queue.dropped;
     const droppedSpans = droppedTotal - this.#reportedDrops;
     this.#reportedDrops = droppedTotal;
-    const { metrics, dropped } = this.meter.take();
     return { spans, metrics, droppedSpans, droppedMetrics: dropped };
   }
 
@@ -207,9 +212,10 @@ export class Tracer {
    * `onError`. Flushes run one at a time, in order.
    */
   flush(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     const run = this.#flushing.then(() => this.#send(signal));
     this.#flushing = run;
-    return run;
+    return signal === undefined ? run : raceAbort(run, signal).catch(() => undefined);
   }
 
   /** Flushes and stops recording. */
@@ -223,7 +229,14 @@ export class Tracer {
   }
 
   async #send(signal: AbortSignal | undefined): Promise<void> {
-    const batch = this.take();
+    if (signal?.aborted) return;
+    let batch: Batch;
+    try {
+      batch = this.take();
+    } catch (error) {
+      safeCall(this.#onError, [error]);
+      return;
+    }
     if (
       batch.spans.length === 0 &&
       batch.metrics.length === 0 &&

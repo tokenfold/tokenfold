@@ -1,7 +1,7 @@
 # tokenfold package design
 
-Phase 2. This turns the recommendations in [audit.md](audit.md) into a package list, class
-designs, a dependency graph and a build order. Approve it before any code is written.
+Use this document when proposing a public API change. It records package responsibilities,
+dependencies and the design decisions that followed the [original audit](audit.md).
 
 Decisions already made:
 
@@ -18,7 +18,7 @@ Decisions already made:
 
 ## Design rules
 
-These become the repo's AGENTS.md in Phase 3.
+Contributor instructions and required checks are in [AGENTS.md](../AGENTS.md).
 
 ### Classes and SOLID
 
@@ -238,6 +238,7 @@ export interface Model { readonly id: string; readonly provider: string; readonl
 export abstract class BaseModel implements Model { protected abstract request(r): ProviderRequest; protected abstract parse(body, r): AsyncIterable<ModelEvent>; protected mapError(res, signal?): Promise<ProviderError> }
 export class RetryingModel, TimeoutModel, FallbackModel implements Model;   // retry and fallback only before the first event
 // TimeoutModel accepts firstEventMs, idleMs and an optional Clock for deadlines.
+// BaseModel passes the request signal to onPayload(body, signal).
 export function complete(model, request, observer?): Promise<{ message: AssistantMessage; usage?: Usage }>;
 export function cost(usage: Usage, pricing: Pricing): number;
 export class ProviderError, AuthenticationError, RateLimitError, ContextOverflowError, InvalidResponseError, ModelTimeoutError;
@@ -301,7 +302,7 @@ export interface SessionStore { read(signal?); append(message, signal?); readCom
 export class MemorySessionStore implements SessionStore; // also supports appendOnce(operationId, message, signal?)
 export class Compactor implements ContextPreparer, OverflowRecovery { prepare; recover; compactNow(signal, focus?); render(transcript) }
 export class Summarizer { summarize(messages, previous, signal, focus?) }
-export class SystemPromptBuilder { with(section); build(ctx) }  ; export class StaticSection ; export function untrusted`...`
+export class SystemPromptBuilder { constructor(sections?, { maxSections?, maxChars? }?); with(section); build(ctx, signal?) }  ; export class StaticSection ; export function untrusted`...`
 export interface ToolPolicy { decide(call, principal, signal): Promise<PolicyDecision> }   // allow | deny | ask | rewrite
 export class ToolRulesPolicy, AllowAllPolicy implements ToolPolicy ; export class PolicyGate, GateChain implements ToolGate ; export class GrantCache
 export class SteerQueue implements SteeringSource ; export class CharTokenEstimator implements TokenEstimator
@@ -319,12 +320,13 @@ export class FilteredWorkspace implements Workspace; // { workspace, hide: globs
 export function normalizePath(path): string;          // refuses absolute, '..', '\', control chars
 export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, edit_file (unique match, version-checked), list_files, find_files, grep (bounded)
 export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onOutput?, cwd?, env? }) } ; export class ShellTool
-export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, seed?, startedAt? }): Promise<Json> }
+export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, clock?, seed?, startedAt? }): Promise<Json> }
 export class CodemodeTool;                            // gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript
 export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send, maxSteps?, maxQueuedEvents?) ; TransientStepError ; durableStepConformance (from /testing)
-export interface DurableTranscript { read; append; appendOnce(operationId, message, signal?) }
-export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one prompt = message step + run step
-// '/testing': workspaceConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?)
+export interface PromptLock { run(name, work, signal); complete(name, signal) } // MemoryPromptLock in util
+export interface DurableTranscript { readonly promptLock: PromptLock; read; append; appendOnce(operationId, message, signal?) }
+export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one recorded run step per prompt
+// '/testing': workspaceConformance, scriptEngineConformance, promptLockConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?)
 ```
 
 `CodemodeTool` sends every call a script makes through a `ToolGate`, and the gate is a required
@@ -337,7 +339,7 @@ On timeout it rejects waiting callers. A callback that succeeds later records it
 A callback that fails after timeout frees the slot for an explicit retry.
 
 `DurableAgent` guarantees:
-- A completed prompt never reruns.
+- A completed prompt never reruns. Each active attempt holds an exclusive lock on its transcript, including across workers using the same persistent store. The store retains the pending prompt name between attempts until its step result is recorded. A retry of a recorded step clears only its own reservation.
 - The transcript atomically records the prompt message and its operation ID with `appendOnce`.
   Retrying the same prompt after a crash leaves one message in storage. `MemorySessionStore`
   implements this port. Persistent stores must retain the IDs across restarts.
@@ -348,7 +350,7 @@ A callback that fails after timeout frees the slot for an explicit retry.
 Changes from the earlier sketch, made while building:
 - Path helpers and declaration rendering are functions, not static-only classes.
 - `ScriptHost` has no `store`.
-- `DurableAgent` takes a transcript and runs each prompt as two steps, because the agent does not
+- `DurableAgent` takes a transcript and runs each prompt as one step, because the agent does not
   expose turn boundaries.
 
 ### `@tokenfold/skills`
@@ -365,7 +367,7 @@ export interface SkillSource { list(prefix, signal?): AsyncIterable<string>; rea
 export class MemorySkillSource implements SkillSource;
 export class Skill { name; description; activation: 'model'|'manual'|'always'; fields; dir; entry; files: Map<path, Digest>; digest; body(args?) }  // entry: 'SKILL.md', or '<name>.md' for a single-file skill
 export class SkillLoader { constructor({ source, parser?, limits? }); load(dir, signal?); loadFile(path, signal?): Promise<{ skill?, diagnostics }> }  // bounded; diagnostics, not throws; honors the skill's .gitignore
-export class SkillRegistry implements SkillProvider { static discover(loader, roots, { maxSkills?, maxPaths?, signal? }); get; list; always(); activate(name, args?); index({ toolName? }) }  // first root wins collisions; directories before single files
+export class SkillRegistry implements SkillProvider { static discover(loader, roots, { maxSkills?, maxPaths?, signal? }); get; list; always(); activate(name, args?, signal?); index({ toolName? }) }  // first root wins collisions; directories before single files
 export class GitignoreMatcher { constructor(text, { maxPatterns?, maxPatternChars? }); ignores(path): boolean }  // the common subset; no regular expressions, so matching time is bounded by pattern and path length
 export class SkillPromotion { constructor({ minTrials?, minLowerBound?, maxRegression? }); decide(candidate, current?): PromotionDecision }  // reads tokenfold.evals.report.v1 structurally; fails closed
 export class SkillLinter { lint(skill): Diagnostic[] }
@@ -489,11 +491,14 @@ Built. Changes from the earlier sketch:
 - A histogram accepts up to `limits.maxHistogramBoundaries` boundaries (default 128). Units and
   descriptions accept up to `limits.maxMetricMetadataChars` characters each (default 4,096).
   Oversized options throw `RangeError` at registration.
+- Cancelling a flush before dispatch leaves its spans, metrics and drop counts queued. Cancelling
+  after dispatch releases the waiter. Each sink receives the signal, and the next export waits
+  for the current sinks to settle.
 
 ```ts
 export class Tracer { constructor(o?: { sinks?, sampler?, redactor?, limits?, clock?, onError?, enabled? });
   startSpan(o: SpanOptions): Span; startActiveSpan<T>(o, fn): Promise<T>; inject(span|ctx); extract(headers|record): SpanContext|undefined;
-  readonly meter: Meter; take(): Batch; flush(signal?): Promise<void> /* never rejects */; close(); [Symbol.asyncDispose]() }
+  readonly meter: Meter; take(): Batch; flush(signal?): Promise<void> /* never rejects */; close(signal?); [Symbol.asyncDispose]() }
 export class NoopTracer extends Tracer; export class Span { setAttributes; addEvent; addLink; setStatus; recordError(e) /* type only */; end() }
 export class Meter { counter; upDownCounter; histogram }   // delta aggregates per attribute set, bounded series
 export interface Sink { export(batch: Batch, signal?): Promise<void> }  // Batch { spans, metrics, droppedSpans, droppedMetrics }
@@ -568,7 +573,7 @@ export class ScriptError extends TokenfoldError;   // 'Name: message (line L:C)'
   way out. Memory and stack are capped.
 - **Stopping:** a script is interrupted at its deadline or on abort. A script waiting on a promise
   nothing can settle fails at once.
-- **Replay:** with a seed, randomness and the clock are fixed by the seed and `startedAt`, so a
+- **Replay:** with a seed, randomness and the clock are fixed by the seed and `startedAt` (defaulting to the unsigned 32-bit seed), so a
   replayed script behaves the same.
 
 ## Repository layout and tooling

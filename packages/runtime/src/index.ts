@@ -6,6 +6,7 @@ export {
   type DurableStep,
   type DurableTranscript,
   MemoryStep,
+  type PromptLock,
   type StepOptions,
 } from './durable.ts';
 export { TransientStepError, WorkspaceError } from './errors.ts';

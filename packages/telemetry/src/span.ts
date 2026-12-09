@@ -32,11 +32,16 @@ export function storeAttributes(
   for (const [key, raw] of Object.entries(attributes)) {
     const value = redactor.redact(key, raw);
     if (value === undefined) continue;
-    if (!(key in into) && Object.keys(into).length >= max) {
+    if (!Object.hasOwn(into, key) && Object.keys(into).length >= max) {
       dropped++;
       continue;
     }
-    into[key] = value;
+    Object.defineProperty(into, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return dropped;
 }

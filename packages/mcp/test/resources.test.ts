@@ -198,6 +198,77 @@ describe('McpClient resources', () => {
     await assert.rejects(server.client().listResources(), /repeated a resources\/list cursor/);
   });
 
+  it('distinguishes empty collections from malformed resource and prompt replies', async () => {
+    const server = new LegacyServer();
+    const client = server.client();
+    for (const [method, field, request] of [
+      ['resources/list', 'resources', () => client.listResources()],
+      ['resources/read', 'contents', () => client.readResource('x')],
+      ['prompts/get', 'messages', () => client.getPrompt('p')],
+    ] as const) {
+      for (const invalid of [undefined, null, {}]) {
+        server.results[method] = () => ({ [field]: invalid });
+        await assert.rejects(request, McpProtocolError);
+      }
+      server.results[method] = () => ({ [field]: [] });
+      await request();
+    }
+  });
+
+  it('preserves negotiated metadata across callers of connect and hello', async () => {
+    const client = new LegacyServer().client();
+    const hello = await client.connect();
+    Reflect.set(hello, 'protocolVersion', 'changed');
+    Reflect.set(hello.serverInfo, 'name', 'changed');
+    Object.assign(hello.capabilities, { resources: false });
+    assert.equal(client.hello, hello);
+    const next = await client.connect();
+    assert.equal(next.protocolVersion, '2025-11-25');
+    assert.equal(next.serverInfo.name, 'legacy');
+    assert.deepEqual(next.capabilities.resources, { subscribe: true });
+  });
+
+  it('stops waiting for a fetch that ignores cancellation and releases its late response', async () => {
+    const server = new LegacyServer();
+    const entered = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Response>();
+    const pipe = new Pipe();
+    const client = new McpClient({
+      era: 'legacy',
+      transport: new StreamableHttpTransport({
+        url: URL_,
+        fetch: async (input, init) => {
+          if (typeof init?.body === 'string' && JSON.parse(init.body).method === 'resources/read') {
+            entered.resolve();
+            return response.promise;
+          }
+          return server.fetch(input, init);
+        },
+      }),
+    });
+    const controller = new AbortController();
+    const reason = new Error('cancel read');
+    const read = assert.rejects(
+      client.readResource('x', { signal: controller.signal }),
+      (error) => error === reason,
+    );
+    await entered.promise;
+    controller.abort(reason);
+    try {
+      assert.equal(
+        await Promise.race([
+          read.then(() => true),
+          new Promise((resolve) => setTimeout(() => resolve(false), 0)),
+        ]),
+        true,
+      );
+    } finally {
+      response.resolve(new Response(pipe.body));
+      await read;
+      await until(() => pipe.cancelled, 'late response cleanup');
+    }
+  });
+
   it('reads text and blob contents, bounded by maxResourceBytes', async () => {
     const server = new LegacyServer();
     server.results['resources/read'] = (p) => ({

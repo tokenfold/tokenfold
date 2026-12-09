@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import { FunctionTool, type ToolContext } from '@tokenfold/agent';
 import { CodemodeTool, type ScriptHost } from '@tokenfold/runtime';
+import { scriptEngineConformance } from '@tokenfold/runtime/testing';
 import { s } from '@tokenfold/schema';
-import type { Json } from '@tokenfold/util';
+import { type Json, ManualClock } from '@tokenfold/util';
 import { QuickJsEngine, ScriptError } from '../src/index.ts';
 
 const wasmPath = new URL('../node_modules/quickjs-wasi/quickjs.wasm', import.meta.url);
@@ -39,6 +40,12 @@ const run = (
   });
 
 describe('QuickJsEngine', () => {
+  for (const probe of scriptEngineConformance(() => engine, {
+    replay: 'return [Date.now(), Math.random()]',
+    wait: 'return await tools.wait({})',
+  }))
+    it(probe.name, probe.run);
+
   it('returns a JSON value and prints', async () => {
     const h = host();
     const result = await run(
@@ -258,6 +265,10 @@ describe('QuickJsEngine', () => {
     assert.ok(Date.now() - started < 1000);
   });
 
+  it('defaults the virtual start time to the unsigned seed', async () => {
+    assert.equal(await run('return Date.now()', host(), { seed: -1 }), 0xffff_ffff);
+  });
+
   it('replays the same randomness and time for the same seed', async () => {
     const script = 'return { r: [Math.random(), Math.random()], now: Date.now() };';
     const a = (await run(script, host(), { seed: 42, startedAt: 1_700_000_000_000 })) as {
@@ -332,6 +343,7 @@ describe('with CodemodeTool', () => {
     });
     const tool = new CodemodeTool({
       engine,
+      clock: new ManualClock(),
       tools: [add, secret],
       gate: {
         check: async (call) =>

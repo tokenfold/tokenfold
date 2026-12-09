@@ -28,6 +28,8 @@ const harness = new Harness({
 await harness.prompt('Rename the config loader and update its callers.');
 ```
 
+For a runnable two-prompt example, see [Carry a conversation across prompts](../../docs/conversations.md).
+
 ## One prompt at a time
 
 | Method | Does |
@@ -42,6 +44,11 @@ await harness.prompt('Rename the config loader and update its callers.');
 When a previous run was lost with tool calls unanswered, the next prompt first records each one
 as "outcome unknown", so the model knows to check before repeating it. With
 `replayInterrupted: true`, `resume()` instead runs the replay-safe calls again.
+
+Stopping a prompt releases a pending session read. If a transcript append has already
+started, the harness waits for it to settle before accepting another prompt. A completed
+append is available to `resume()`. Queued follow-ups and steering messages retain the
+content they had when submitted.
 
 ## Sessions
 
@@ -71,15 +78,20 @@ too long for one request is summarized in parts, so nothing is dropped.
 ## System prompts
 
 `SystemPromptBuilder` builds the prompt from keyed sections before each run. `with` adds or replaces
-a section and returns a new builder. Use the `untrusted` tag for any value that comes from users or
-the outside world. Each value is fenced, made single-line, stripped of control characters, and
+a section and returns a new builder with the same limits. The constructor accepts `maxSections`
+(default 256) and `maxChars` (default 1,000,000) in its second argument. The character limit
+applies to each raw section and to the joined prompt, including blank-line separators.
+Async sections receive the run’s abort signal as the second argument to `render`. Stopping
+a prompt stops the harness from waiting for a renderer.
+
+Use the `untrusted` tag for any value that comes from users or the outside world. Each value is fenced, made single-line, stripped of control characters, and
 clipped, so it can't pose as an instruction.
 
 ## Policy and approvals
 
 A `ToolPolicy` decides each call: `allow`, `deny` (optionally stopping the run), `ask`, or `rewrite`.
 `ToolRulesPolicy` covers the common case with tool-name globs: deny wins over ask, which wins over
-allow. `@tokenfold/policy` will provide a full rules engine with an audit log.
+allow. For rules with a hash-chained decision log, see [`@tokenfold/policy`](../policy/README.md).
 
 An `ask` goes to the `Approver`. The approver can edit the input, decline (optionally stopping the
 run), or grant the tool for a while (`grant: { ttlMs }`). Gates sharing a `GrantCache` reuse an

@@ -84,7 +84,7 @@ export function sinkConformance(create: () => Sink | Promise<Sink>): Conformance
       },
     },
     {
-      name: 'returns a promise even when the signal is already aborted',
+      name: 'rejects with the abort reason when the signal is already aborted',
       async run() {
         const sink = await create();
         const controller = new AbortController();
@@ -96,7 +96,13 @@ export function sinkConformance(create: () => Sink | Promise<Sink>): Conformance
           fail('export must not throw synchronously');
         }
         if (!(result instanceof Promise)) fail('export must return a promise');
-        await (result as Promise<void>).catch(() => undefined);
+        try {
+          await result;
+        } catch (error) {
+          if (error === controller.signal.reason) return;
+          fail('export must reject with the abort reason');
+        }
+        fail('an aborted export must reject');
       },
     },
   ];

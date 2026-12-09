@@ -14,10 +14,13 @@ export async function complete(
 ): Promise<{ message: AssistantMessage; usage?: Usage }> {
   const { signal } = request;
   signal.throwIfAborted();
-  const iterator = model.stream(request)[Symbol.asyncIterator]();
+  const lifetime = new AbortController();
+  const providerSignal = AbortSignal.any([signal, lifetime.signal]);
+  let iterator: AsyncIterator<ModelEvent> | undefined;
   let finished = false;
   let usage: Usage | undefined;
   try {
+    iterator = model.stream({ ...request, signal: providerSignal })[Symbol.asyncIterator]();
     while (true) {
       const next = await raceAbort(iterator.next(), signal);
       signal.throwIfAborted();
@@ -35,7 +38,8 @@ export async function complete(
       }
     }
   } finally {
-    if (!finished) await raceAbort(closeIterator(iterator), signal);
+    lifetime.abort();
+    if (iterator && !finished) await raceAbort(closeIterator(iterator), signal);
   }
   throw new InvalidResponseError(model.provider, 'the stream ended without a reply.');
 }

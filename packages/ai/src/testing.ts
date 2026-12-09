@@ -153,6 +153,27 @@ export function modelConformance(create: () => Model): ConformanceCase[] {
       },
     },
     {
+      name: 'honors cancellation between streamed events',
+      async run() {
+        const controller = new AbortController();
+        const iterator = create().stream(request(controller.signal))[Symbol.asyncIterator]();
+        try {
+          const first = await iterator.next();
+          if (first.done || first.value.type === 'done') return;
+          controller.abort(new Error('stopped after the first event'));
+          try {
+            await iterator.next();
+          } catch (error) {
+            if (error === controller.signal.reason) return;
+            fail('must preserve the cancellation reason between events');
+          }
+          fail('a cancelled reply must not deliver another event');
+        } finally {
+          await iterator.return?.();
+        }
+      },
+    },
+    {
       name: 'identifies itself',
       async run() {
         const model = create();

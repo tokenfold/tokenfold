@@ -1,4 +1,4 @@
-import { type JsonObject, readChunks, requireString } from '@tokenfold/util';
+import { type JsonObject, raceAbort, readChunks, requireString } from '@tokenfold/util';
 import {
   AuthenticationError,
   ContextOverflowError,
@@ -19,7 +19,10 @@ export interface BaseModelOptions {
   /** Extra request headers. Credentials are set by the provider class and may not appear here. */
   headers?: Readonly<Record<string, string>>;
   /** Sees each request body just before it is sent; return a body to send that instead. */
-  onPayload?: (payload: JsonObject) => JsonObject | undefined | Promise<JsonObject | undefined>;
+  onPayload?: (
+    payload: JsonObject,
+    signal: AbortSignal,
+  ) => JsonObject | undefined | Promise<JsonObject | undefined>;
   /** Largest streamed event accepted. Defaults to 4 MiB. */
   maxEventBytes?: number;
   /**
@@ -80,24 +83,39 @@ export abstract class BaseModel implements Model {
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     if (!(request.signal instanceof AbortSignal))
       throw new TypeError('request.signal is required.');
-    request.signal.throwIfAborted();
-    const built = await this.request(request);
+    const { signal } = request;
+    signal.throwIfAborted();
+    const built = await raceAbort(Promise.resolve(this.request(request)), signal);
+    signal.throwIfAborted();
     for (const [name, value] of Object.entries(this.#headers)) {
       if (!built.headers.has(name)) built.headers.set(name, value);
     }
-    const body = JSON.stringify((await this.#onPayload?.(built.body)) ?? built.body);
-    const headers = await this.finalize(built.url, built.headers, body);
+    const payload = this.#onPayload
+      ? await raceAbort(Promise.resolve(this.#onPayload(built.body, signal)), signal)
+      : undefined;
+    signal.throwIfAborted();
+    const body = JSON.stringify(payload ?? built.body);
+    const headers = await raceAbort(
+      Promise.resolve(this.finalize(built.url, built.headers, body)),
+      signal,
+    );
     request.signal.throwIfAborted();
     let response: Response;
+    let pending: Promise<Response> | undefined;
     try {
-      response = await this.#fetch(built.url, {
+      pending = this.#fetch(built.url, {
         method: 'POST',
         headers,
         body,
-        signal: request.signal,
+        signal,
       });
+      response = await raceAbort(pending, signal);
+      signal.throwIfAborted();
     } catch (cause) {
-      request.signal.throwIfAborted();
+      if (signal.aborted) {
+        void pending?.then((late) => late.body?.cancel(signal.reason)).catch(() => undefined);
+        throw signal.reason;
+      }
       // Transport failures are retryable; their details stay in `cause`, out of the message.
       throw new ProviderError(this.provider, 'network', `${this.provider}: the request failed.`, {
         retryable: true,
@@ -116,7 +134,11 @@ export abstract class BaseModel implements Model {
         `${this.provider}: no response body.`,
       );
     }
-    yield* this.parse(response.body, request);
+    for await (const event of this.parse(response.body, request)) {
+      signal.throwIfAborted();
+      yield event;
+      signal.throwIfAborted();
+    }
   }
 
   /** What to send for a request. */

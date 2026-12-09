@@ -1,6 +1,6 @@
 import { BaseTool, type ToolContext, type ToolResult } from '@tokenfold/agent';
 import { s } from '@tokenfold/schema';
-import { requireInteger, safeCall } from '@tokenfold/util';
+import { raceAbort, requireInteger, safeCall } from '@tokenfold/util';
 
 export interface ExecOptions {
   readonly cwd?: string;
@@ -72,18 +72,38 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
     input: { command: string; timeout_ms?: number },
     ctx: ToolContext,
   ): Promise<ToolResult> {
-    const result = await this.#shell.exec(input.command, {
-      timeoutMs: Math.min(input.timeout_ms ?? this.timeoutMs, this.maxTimeoutMs),
-      maxOutputBytes: this.maxOutputBytes,
-      signal: ctx.signal,
-      ...(this.#cwd === undefined ? {} : { cwd: this.#cwd }),
-      onOutput: (chunk) => safeCall(() => ctx.progress(chunk), []),
-    });
-    let output = result.output;
-    if (output.length * 3 > this.maxOutputBytes) {
-      const { read } = new TextEncoder().encodeInto(output, new Uint8Array(this.maxOutputBytes));
-      output = output.slice(0, read);
+    ctx.signal.throwIfAborted();
+    let remaining = this.maxOutputBytes;
+    let result: ExecResult;
+    try {
+      const pending = this.#shell.exec(input.command, {
+        timeoutMs: Math.min(input.timeout_ms ?? this.timeoutMs, this.maxTimeoutMs),
+        maxOutputBytes: this.maxOutputBytes,
+        signal: ctx.signal,
+        ...(this.#cwd === undefined ? {} : { cwd: this.#cwd }),
+        onOutput: (chunk) => {
+          if (remaining === 0 || ctx.signal.aborted || typeof chunk !== 'string') return;
+          const prefix = utf8Prefix(chunk, remaining);
+          remaining = prefix.text.length < chunk.length ? 0 : remaining - prefix.bytes;
+          if (prefix.text) safeCall(() => ctx.progress(prefix.text), []);
+        },
+      });
+      result = await raceAbort(pending, ctx.signal);
+      ctx.signal.throwIfAborted();
+    } finally {
+      remaining = 0;
     }
+    if (
+      !Number.isSafeInteger(result?.exitCode) ||
+      typeof result.output !== 'string' ||
+      typeof result.truncated !== 'boolean' ||
+      typeof result.timedOut !== 'boolean'
+    )
+      throw new TypeError('Shell.exec returned an invalid result.');
+    const output =
+      result.output.length * 3 <= this.maxOutputBytes
+        ? result.output
+        : utf8Prefix(result.output, this.maxOutputBytes).text;
     const notes = [
       ...(result.truncated || output.length < result.output.length
         ? [`[Output cut at ${this.maxOutputBytes} bytes.]`]
@@ -95,4 +115,17 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
       .join('\n');
     return { content: [{ type: 'text', text }], isError: result.exitCode !== 0 || result.timedOut };
   }
+}
+
+function utf8Prefix(value: string, limit: number): { text: string; bytes: number } {
+  let bytes = 0;
+  let end = 0;
+  for (const char of value) {
+    const point = char.codePointAt(0)!;
+    const width = point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    if (bytes + width > limit) break;
+    bytes += width;
+    end += char.length;
+  }
+  return { text: value.slice(0, end), bytes };
 }

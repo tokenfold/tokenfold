@@ -124,7 +124,9 @@ Retry and fallback act only before the first event arrives. Once a reply has sta
 error passes through, so output the caller has already shown is never repeated. Retries honor a
 provider's `Retry-After`. `TimeoutModel` accepts an optional `clock` for testing deadlines.
 A timeout aborts the provider request and rejects the pending read even if the provider is still
-cleaning up.
+cleaning up. The first-event deadline includes provider stream setup. An empty stream is a
+retryable incomplete reply. Ending a retry or fallback stream early aborts the selected
+provider attempt. Provider payload hooks receive the request signal as their second argument.
 
 ## Errors
 

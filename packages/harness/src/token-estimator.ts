@@ -1,4 +1,5 @@
 import type { Message } from '@tokenfold/ai';
+import { requireInteger, requireNumber } from '@tokenfold/util';
 
 /** Estimates how many tokens messages take in a model's context. */
 export interface TokenEstimator {
@@ -15,15 +16,20 @@ export class CharTokenEstimator implements TokenEstimator {
   readonly imageTokens: number;
 
   constructor(options: { charsPerToken?: number; imageTokens?: number } = {}) {
-    this.charsPerToken = options.charsPerToken ?? 3.5;
-    this.imageTokens = options.imageTokens ?? 1500;
-    if (!(this.charsPerToken > 0)) throw new RangeError('charsPerToken must be positive.');
+    this.charsPerToken = requireNumber(options.charsPerToken ?? 3.5, 'charsPerToken', {
+      min: Number.MIN_VALUE,
+      max: Number.MAX_VALUE,
+    });
+    this.imageTokens = requireNumber(options.imageTokens ?? 1500, 'imageTokens', {
+      min: 0,
+      max: Number.MAX_SAFE_INTEGER,
+    });
   }
 
   estimate(messages: readonly Message[]): number {
     let total = 0;
     for (const message of messages) total += this.one(message);
-    return total;
+    return requireInteger(total, 'token estimate');
   }
 
   /** One message's estimate, including a small per-message overhead. */
@@ -36,6 +42,9 @@ export class CharTokenEstimator implements TokenEstimator {
       else if (part.type === 'reasoning') chars += part.text.length + (part.redacted?.length ?? 0);
       else chars += part.name.length + JSON.stringify(part.arguments).length;
     }
-    return Math.ceil(chars / this.charsPerToken) + 4 + images * this.imageTokens;
+    return requireInteger(
+      Math.ceil(chars / this.charsPerToken + images * this.imageTokens) + 4,
+      'token estimate',
+    );
   }
 }

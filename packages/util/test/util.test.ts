@@ -241,6 +241,27 @@ describe('clocks', () => {
     assert.equal(clock.pending, 0);
   });
 
+  it('honors and orders deadlines that round to the same clock reading', async () => {
+    const clock = new ManualClock(2 ** 53);
+    const order: number[] = [];
+    const sleeps = [5, 4, 3.5].map((delay) => clock.sleep(delay).then(() => order.push(delay)));
+    clock.advance(4);
+    await Promise.resolve();
+    assert.deepEqual(order, [3.5, 4]);
+    assert.equal(clock.pending, 1);
+    clock.advance(2);
+    await Promise.all(sleeps);
+    assert.deepEqual(order, [3.5, 4, 5]);
+  });
+
+  it('rejects a deadline above the largest clock reading even when it rounds down', async () => {
+    const spacing = 2 ** 971;
+    const clock = new ManualClock(Number.MAX_VALUE - spacing);
+    const sleep = clock.sleep(1.25 * spacing);
+    assert.equal(clock.pending, 0);
+    await assert.rejects(sleep, RangeError);
+  });
+
   it('ManualClock sleep rejects when aborted', async () => {
     const clock = new ManualClock();
     const controller = new AbortController();
