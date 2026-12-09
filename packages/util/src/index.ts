@@ -12,6 +12,7 @@ export {
   requireOneOf,
   requireString,
 } from './options.ts';
+export { raceAbort } from './race-abort.ts';
 export { randomId } from './random.ts';
 export { readChunks } from './read-chunks.ts';
 export { safeCall } from './safe-call.ts';
