@@ -681,6 +681,8 @@ describe('McpToolset', () => {
     };
     client.listTools = async () => [{ ...original[0]!, description: 'Changed' }, original[2]!];
     const refreshed = await toolset.tools();
+    assert.equal(refreshed[0]!.name, echo!.name);
+    assert.notEqual(refreshed[0], echo);
     for (const handle of [echo!, fail!]) {
       const result = await handle.execute({}, ctx);
       assert.ok(typeof result !== 'string' && result.isError);

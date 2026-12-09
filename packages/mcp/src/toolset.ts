@@ -102,7 +102,9 @@ export class McpToolset {
       const prior = this.#active.get(tool.name);
       active.set(
         tool.name,
-        prior?.digest === digest ? prior : { digest, handle: this.#adapt(tool, digest) },
+        prior?.digest === digest
+          ? prior
+          : { digest, handle: this.#adapt(tool, digest, prior?.handle.name) },
       );
     }
     this.#published = refresh;
@@ -128,11 +130,11 @@ export class McpToolset {
     }
   }
 
-  #adapt(tool: McpTool, digest: Digest): Tool {
+  #adapt(tool: McpTool, digest: Digest, name = this.#naming.name(this.server, tool.name)): Tool {
     const trusted = this.#o.trustReadOnlyHint === true && tool.annotations?.readOnlyHint === true;
     const description = `${(tool.description ?? '').trim() || `MCP tool ${tool.name}`} (from MCP server "${this.server}")`;
     const handle: Tool = {
-      name: this.#naming.name(this.server, tool.name),
+      name,
       description: description.slice(0, 4096),
       parameters: tool.inputSchema,
       ...(trusted ? { traits: { readOnly: true, replaySafe: true } } : {}),
