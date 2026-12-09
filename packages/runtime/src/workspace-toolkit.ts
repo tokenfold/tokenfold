@@ -175,10 +175,20 @@ export class WorkspaceToolkit {
         const stat = await this.#ws.stat(path);
         if (stat === null || stat.type !== 'file')
           return { content: [{ type: 'text', text: `${path} is not a file.` }], isError: true };
-        const text = await this.#ws.read(path, {
+        const bytes = await this.#ws.readBytes(path, {
           maxBytes: this.#maxReadBytes,
           signal: ctx.signal,
         });
+        ctx.signal.throwIfAborted();
+        let text: string;
+        try {
+          text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        } catch {
+          return {
+            content: [{ type: 'text', text: `${path} cannot be edited as UTF-8 text.` }],
+            isError: true,
+          };
+        }
         if (oldText.length === 0) throw new TypeError('old_text must be nonempty.');
         let count = 0;
         for (
@@ -317,9 +327,11 @@ export class WorkspaceToolkit {
           try {
             text = await this.#ws.read(path, { maxBytes: this.#maxReadBytes, signal: ctx.signal });
           } catch {
+            ctx.signal.throwIfAborted();
             skipped++;
             continue;
           }
+          ctx.signal.throwIfAborted();
           if (text.includes('\u0000')) continue;
           const lines = text.split('\n');
           for (let i = 0; i < lines.length; i++) {
@@ -345,6 +357,7 @@ export class WorkspaceToolkit {
   /** Every file path, up to the scan limit. */
   async #files(signal: AbortSignal): Promise<string[]> {
     const entries = await this.#ws.list('', { recursive: true, limit: this.#maxFiles * 2, signal });
+    signal.throwIfAborted();
     return entries
       .filter((e) => e.type === 'file')
       .slice(0, this.#maxFiles)

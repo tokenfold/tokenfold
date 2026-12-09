@@ -14,9 +14,9 @@ export interface HistogramOptions extends InstrumentOptions {
 }
 
 /** OpenTelemetry's default histogram bucket bounds. */
-export const DEFAULT_BOUNDARIES: readonly number[] = [
+export const DEFAULT_BOUNDARIES: readonly number[] = Object.freeze([
   0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000,
-];
+]);
 
 /** A monotonic sum. Negative values are refused (counted as dropped). */
 export interface Counter {
@@ -81,7 +81,7 @@ export class Meter {
   }) {
     this.#clock = init.clock;
     this.#redactor = init.redactor;
-    this.maxSeries = init.maxSeries;
+    this.maxSeries = requireInteger(init.maxSeries, 'limits.maxMetricSeries', { min: 1 });
     const limits = init.limits ?? {};
     this.#maxInstruments = requireInteger(
       limits.maxMetricInstruments ?? 1000,
@@ -96,7 +96,9 @@ export class Meter {
       limits.maxMetricMetadataChars ?? 4096,
       'limits.maxMetricMetadataChars',
     );
-    this.#maxAttributes = init.maxAttributes;
+    this.#maxAttributes = requireInteger(init.maxAttributes, 'limits.maxAttributesPerSpan', {
+      min: 1,
+    });
     this.#enabled = init.enabled;
     this.#signal = init.signal;
   }
@@ -227,8 +229,13 @@ export class Meter {
       };
       this.#series.set(key, series);
     }
+    const sum = series.sum + value;
+    if (!Number.isFinite(sum)) {
+      this.#dropped++;
+      return;
+    }
     series.count++;
-    series.sum += value;
+    series.sum = sum;
     series.min = Math.min(series.min, value);
     series.max = Math.max(series.max, value);
     if (series.counts !== undefined) {

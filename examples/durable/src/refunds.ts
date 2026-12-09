@@ -20,7 +20,7 @@ import {
   MemoryStep,
 } from '@tokenfold/runtime';
 import { s } from '@tokenfold/schema';
-import type { Json } from '@tokenfold/util';
+import { type Json, MemoryPromptLock } from '@tokenfold/util';
 
 export interface Order {
   readonly id: string;
@@ -66,6 +66,7 @@ export class Crash extends Error {
 export class Storage implements DurableTranscript {
   readonly messages: Message[] = [];
   steps: Record<string, Json> = {};
+  readonly promptLock: MemoryPromptLock = new MemoryPromptLock();
   readonly #operationIds = new Set<string>();
   #crashBefore: ((message: Message) => boolean) | undefined;
 

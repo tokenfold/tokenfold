@@ -1,3 +1,4 @@
+import { raceAbort } from '@tokenfold/util';
 import { SkillError } from './errors.ts';
 
 /**
@@ -11,20 +12,24 @@ export interface SkillSource {
   read(path: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
+export async function readBytes(
+  source: SkillSource,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  signal?.throwIfAborted();
+  const work = source.read(path, signal);
+  const bytes = await (signal ? raceAbort(work, signal) : work);
+  signal?.throwIfAborted();
+  return bytes;
+}
+
 /** Skill files held in memory, for tests and bundled defaults. */
 export class MemorySkillSource implements SkillSource {
   readonly #files = new Map<string, Uint8Array>();
 
   constructor(files: Readonly<Record<string, string | Uint8Array>> = {}) {
-    const encoder = new TextEncoder();
-    for (const [path, content] of Object.entries(files)) {
-      if (path === '' || path.startsWith('/'))
-        throw new TypeError(`Invalid source path: ${JSON.stringify(path)}.`);
-      this.#files.set(
-        path,
-        typeof content === 'string' ? encoder.encode(content) : new Uint8Array(content),
-      );
-    }
+    for (const [path, content] of Object.entries(files)) this.#write(path, content);
   }
 
   async *list(prefix: string, signal?: AbortSignal): AsyncGenerator<string> {
@@ -43,6 +48,12 @@ export class MemorySkillSource implements SkillSource {
 
   /** Replaces or adds a file (to model a source that changes underneath a bundle). */
   write(path: string, content: string | Uint8Array): void {
+    this.#write(path, content);
+  }
+
+  #write(path: string, content: string | Uint8Array): void {
+    if (path === '' || path.startsWith('/'))
+      throw new TypeError(`Invalid source path: ${JSON.stringify(path)}.`);
     this.#files.set(
       path,
       typeof content === 'string' ? new TextEncoder().encode(content) : new Uint8Array(content),

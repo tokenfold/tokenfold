@@ -3,6 +3,7 @@
 import {
   type Clock,
   type JsonObject,
+  raceAbort,
   requireInteger,
   SystemClock,
   TokenfoldError,
@@ -285,24 +286,30 @@ export class OtlpSink implements Sink {
   }
 
   async export(batch: Batch, signal?: AbortSignal): Promise<void> {
-    const failures: unknown[] = [];
+    signal?.throwIfAborted();
+    let firstFailure: { error: unknown } | undefined;
+    const report = (error: unknown): void => {
+      signal?.throwIfAborted();
+      firstFailure ??= { error };
+    };
     if (this.tracesUrl !== undefined) {
       for (let i = 0; i < batch.spans.length; i += this.#perRequest) {
+        signal?.throwIfAborted();
         const body = this.#encoder.traces(batch.spans.slice(i, i + this.#perRequest));
-        await this.#post('traces', this.tracesUrl, body, signal).catch((e: unknown) =>
-          failures.push(e),
-        );
+        await this.#post('traces', this.tracesUrl, body, signal).catch(report);
       }
     }
+    signal?.throwIfAborted();
     if (this.metricsUrl !== undefined && batch.metrics.length > 0) {
       await this.#post(
         'metrics',
         this.metricsUrl,
         this.#encoder.metrics(batch.metrics),
         signal,
-      ).catch((e: unknown) => failures.push(e));
+      ).catch(report);
     }
-    if (failures.length > 0) throw failures[0];
+    signal?.throwIfAborted();
+    if (firstFailure !== undefined) throw firstFailure.error;
   }
 
   async #post(
@@ -318,13 +325,17 @@ export class OtlpSink implements Sink {
       let status: number | undefined;
       let cause: unknown;
       try {
-        const response = await this.#fetch(url, {
+        const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+        const request = this.#fetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...this.#headers },
           body: text,
-          signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+          signal: requestSignal,
+        }).then((response) => {
+          void response.body?.cancel().catch(() => undefined);
+          return response;
         });
-        await response.body?.cancel().catch(() => undefined);
+        const response = await raceAbort(request, requestSignal);
         if (response.ok) return;
         status = response.status;
       } catch (error) {

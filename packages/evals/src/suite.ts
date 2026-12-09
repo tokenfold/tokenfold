@@ -5,12 +5,14 @@ import {
   type Json,
   raceAbort,
   requireInteger,
+  requireNumber,
   requireString,
   SystemClock,
   sha256,
 } from '@tokenfold/util';
 import { CheckScorer } from './checks.ts';
 import { Comparator } from './comparator.ts';
+import { EvalDeadline } from './deadline.ts';
 import { EvalsError } from './errors.ts';
 import { wilsonInterval } from './stats.ts';
 import type {
@@ -21,6 +23,7 @@ import type {
   Scorer,
   Subject,
   SuiteReport,
+  Trial,
   TrialResult,
 } from './types.ts';
 
@@ -56,6 +59,32 @@ export interface Ablation {
 }
 
 const MAX_CASES = 10_000;
+
+function validateTrial(trial: Trial): void {
+  if (typeof trial?.output !== 'string' || !Array.isArray(trial.toolCalls))
+    throw new EvalsError('invalid_trial', 'A subject must return { output, toolCalls }.');
+  for (const call of trial.toolCalls) {
+    if (
+      typeof call?.name !== 'string' ||
+      !call.name ||
+      (call.error !== undefined && typeof call.error !== 'boolean') ||
+      (call.denied !== undefined && typeof call.denied !== 'boolean')
+    )
+      throw new EvalsError('invalid_trial', 'A tool call needs a name and boolean status flags.');
+  }
+  if (trial.usage !== undefined) {
+    const usage = trial.usage;
+    requireInteger(usage.inputTokens, 'usage.inputTokens');
+    requireInteger(usage.outputTokens, 'usage.outputTokens');
+    if (usage.cachedInputTokens !== undefined)
+      requireInteger(usage.cachedInputTokens, 'usage.cachedInputTokens');
+    if (usage.reasoningTokens !== undefined)
+      requireInteger(usage.reasoningTokens, 'usage.reasoningTokens');
+  }
+  if (trial.costUsd !== undefined)
+    requireNumber(trial.costUsd, 'costUsd', { min: 0, max: Number.MAX_VALUE });
+  if (trial.ms !== undefined) requireNumber(trial.ms, 'ms', { min: 0, max: Number.MAX_VALUE });
+}
 
 /**
  * A set of cases to run a subject against. Each case runs `repeat` times, at most `concurrency` at
@@ -95,6 +124,10 @@ export class EvalSuite<I extends Json = string> {
     }
     this.#checkScorers = checks;
     this.#scorers = [...(options.scorers ?? [])];
+    for (const scorer of this.#scorers) {
+      requireString(scorer?.name, 'scorer.name');
+      if (typeof scorer.score !== 'function') throw new TypeError('A scorer needs a score method.');
+    }
     this.repeat = requireInteger(options.repeat ?? 1, 'repeat', { min: 1, max: 1000 });
     this.concurrency = requireInteger(options.concurrency ?? 4, 'concurrency', {
       min: 1,
@@ -118,7 +151,7 @@ export class EvalSuite<I extends Json = string> {
     const arm = options.arm ?? 'default';
     const rounds = Array.from({ length: this.repeat }, (_, i) => i);
     const results = await this.#trials(subject, arm, rounds, options);
-    return this.#report(arm, results);
+    return this.#report(arm, results, options.signal);
   }
 
   /**
@@ -141,8 +174,8 @@ export class EvalSuite<I extends Json = string> {
         (arm === 'control' ? c : t).push(...results);
       }
     }
-    const controlReport = await this.#report('control', c);
-    const treatmentReport = await this.#report('treatment', t);
+    const controlReport = await this.#report('control', c, options.signal);
+    const treatmentReport = await this.#report('treatment', t, options.signal);
     return {
       control: controlReport,
       treatment: treatmentReport,
@@ -191,17 +224,16 @@ export class EvalSuite<I extends Json = string> {
     round: number,
     outer: AbortSignal,
   ): Promise<TrialResult> {
-    const timeout = AbortSignal.timeout(this.timeoutMs);
-    const signal = AbortSignal.any([outer, timeout]);
-    const started = this.#clock.now();
+    const deadline = new EvalDeadline(this.#clock, this.timeoutMs, outer);
+    const { signal, started } = deadline;
     const base = { suite: this.name, arm, caseId: evalCase.id, trial: round };
     try {
+      deadline.check();
       const trial = structuredClone(
         await raceAbort(subject.run(structuredClone(evalCase), signal), signal),
       );
-      if (typeof trial?.output !== 'string' || !Array.isArray(trial.toolCalls)) {
-        throw new EvalsError('invalid_trial', 'A subject must return { output, toolCalls }.');
-      }
+      deadline.check();
+      validateTrial(trial);
 
       const scorers: readonly Scorer<I>[] = [
         ...(this.#checkScorers.get(evalCase.id) ?? []),
@@ -214,9 +246,22 @@ export class EvalSuite<I extends Json = string> {
             scorer.score(structuredClone(evalCase), structuredClone(trial), signal),
             signal,
           );
-          scores.push(structuredClone(score));
+          deadline.check();
+          const grade: Score = structuredClone(score);
+          if (
+            typeof grade?.name !== 'string' ||
+            !grade.name ||
+            !Number.isFinite(grade.score) ||
+            grade.score < 0 ||
+            grade.score > 1 ||
+            typeof grade.passed !== 'boolean' ||
+            (grade.graded !== 'rule' && grade.graded !== 'model') ||
+            (grade.detail !== undefined && typeof grade.detail !== 'string')
+          )
+            throw new EvalsError('invalid_score', 'The scorer returned an invalid grade.');
+          scores.push(grade);
         } catch (error) {
-          signal.throwIfAborted();
+          deadline.check();
           scores.push({
             name: scorer.name,
             score: 0,
@@ -226,7 +271,7 @@ export class EvalSuite<I extends Json = string> {
           });
         }
       }
-      signal.throwIfAborted();
+      deadline.check();
       const score =
         scores.length === 0 ? 1 : scores.reduce((n, s) => n + s.score, 0) / scores.length;
       return {
@@ -241,11 +286,8 @@ export class EvalSuite<I extends Json = string> {
       };
     } catch (error) {
       outer.throwIfAborted();
-      const message = timeout.aborted
-        ? `Timed out after ${this.timeoutMs} ms.`
-        : error instanceof Error
-          ? error.message
-          : String(error);
+      const reason: unknown = signal.aborted ? signal.reason : error;
+      const message = reason instanceof Error ? reason.message : String(reason);
       return {
         ...base,
         passed: false,
@@ -255,10 +297,16 @@ export class EvalSuite<I extends Json = string> {
         ms: this.#clock.now() - started,
         toolCalls: 0,
       };
+    } finally {
+      deadline.close();
     }
   }
 
-  async #report(arm: string, results: TrialResult[]): Promise<SuiteReport> {
+  async #report(arm: string, results: TrialResult[], signal?: AbortSignal): Promise<SuiteReport> {
+    signal?.throwIfAborted();
+    const digest = this.digest();
+    const casesDigest = await (signal ? raceAbort(digest, signal) : digest);
+    signal?.throwIfAborted();
     const order = new Map(this.#cases.map((c, i) => [c.id, i]));
     const sorted = [...results].sort(
       (a, b) => order.get(a.caseId)! - order.get(b.caseId)! || a.trial - b.trial,
@@ -268,7 +316,7 @@ export class EvalSuite<I extends Json = string> {
       schema: 'tokenfold.evals.report.v1',
       suite: this.name,
       arm,
-      casesDigest: await this.digest(),
+      casesDigest,
       cases: this.#cases.length,
       trials: sorted.length,
       passRate: sorted.length === 0 ? 0 : passes / sorted.length,

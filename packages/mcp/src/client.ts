@@ -18,6 +18,7 @@ import {
   parseResourceContents,
   parseResourceTemplate,
   parseTool,
+  requiredList,
 } from './parse.ts';
 import type { McpTransport, SendOptions } from './transport.ts';
 import {
@@ -227,9 +228,10 @@ export class McpClient {
     args: JsonObject,
     options: CallOptions = {},
   ): Promise<CallToolResult> {
+    options.signal?.throwIfAborted();
     const result = await this.#request(
       'tools/call',
-      { name, arguments: args },
+      { name, arguments: structuredClone(args) },
       { ...options, name },
     );
     const content = Array.isArray(result.content) ? result.content.filter(isJsonObject) : [];
@@ -329,11 +331,12 @@ export class McpClient {
         let delivered = false;
         let opened = false;
         const started = this.#clock.now();
+        const done = new AbortController();
         try {
           const hello = await this.connect(signal);
           const attempt: StreamAttempt = {
             watched,
-            signal,
+            signal: AbortSignal.any([signal, done.signal]),
             lastEventId,
             opened: () => {
               opened = true;
@@ -359,6 +362,8 @@ export class McpClient {
             lastEventId = undefined;
           } else if (!(error instanceof McpHttpError && error.retryable)) throw error;
           failure = error;
+        } finally {
+          done.abort();
         }
         if (outcome !== 'dropped') return outcome;
         if (signal.aborted) break;
@@ -434,8 +439,7 @@ export class McpClient {
       const result = await this.#request(method, cursor === undefined ? {} : { cursor }, {
         signal,
       });
-      const listed = result[key];
-      for (const raw of Array.isArray(listed) ? listed : []) {
+      for (const raw of requiredList(result[key], key)) {
         items.push(parse(raw));
         if (items.length > max) throw new McpProtocolError(`more than ${max} ${key}.`);
       }
@@ -451,8 +455,7 @@ export class McpClient {
   /** One `subscriptions/listen` request, kept open until the server ends it or the stream drops. */
   async #listenModern(hello: ServerHello, attempt: StreamAttempt): Promise<StreamOutcome> {
     const id = this.#nextId++;
-    const done = new AbortController();
-    const signal = AbortSignal.any([attempt.signal, done.signal]);
+    const { signal } = attempt;
     const notifications: JsonObject = {
       toolsListChanged: true,
       promptsListChanged: true,
@@ -480,48 +483,38 @@ export class McpClient {
           this.#handle(message, undefined, {}, signal);
         }
       } catch (error) {
-        if (dropped(error, attempt.signal)) return 'dropped';
-        throw error;
+        if (!dropped(error, signal)) throw error;
       }
       return 'dropped';
     } catch (error) {
       if (error instanceof McpHttpError && error.status === 405) return 'unsupported';
       throw error;
-    } finally {
-      done.abort();
     }
   }
 
   /** The session's GET stream, resumed after the last event id seen. */
   async #listenLegacy(hello: ServerHello, attempt: StreamAttempt): Promise<StreamOutcome> {
     if (this.#transport.openStream === undefined) return 'unsupported';
-    const done = new AbortController();
-    const signal = AbortSignal.any([attempt.signal, done.signal]);
+    const { signal } = attempt;
+    const stream = await this.#transport.openStream({
+      signal,
+      headers: this.#headers(hello, 'GET'),
+      ...(attempt.lastEventId === undefined ? {} : { lastEventId: attempt.lastEventId }),
+    });
+    if (stream === undefined) return 'unsupported';
+    // Subscriptions belong to the session, so they are made again on every stream.
+    for (const uri of attempt.watched)
+      await this.#request('resources/subscribe', { uri }, { signal });
+    attempt.opened();
     try {
-      const stream = await this.#transport.openStream({
-        signal,
-        headers: this.#headers(hello, 'GET'),
-        ...(attempt.lastEventId === undefined ? {} : { lastEventId: attempt.lastEventId }),
-      });
-      if (stream === undefined) return 'unsupported';
-      // Subscriptions belong to the session, so they are made again on every stream.
-      for (const uri of attempt.watched)
-        await this.#request('resources/subscribe', { uri }, { signal: attempt.signal });
-      attempt.opened();
-      try {
-        for await (const event of stream) {
-          attempt.delivered(event.id);
-          this.#handle(event.message, undefined, {}, signal);
-        }
-      } catch (error) {
-        if (dropped(error, attempt.signal)) return 'dropped';
-        throw error;
+      for await (const event of stream) {
+        attempt.delivered(event.id);
+        this.#handle(event.message, undefined, {}, signal);
       }
-      return 'dropped';
-    } finally {
-      // Also cancels a stream that was never read (when a subscribe failed, for example).
-      done.abort();
+    } catch (error) {
+      if (!dropped(error, signal)) throw error;
     }
+    return 'dropped';
   }
 
   /** After a reconnect that could not resume: report everything watched as changed. */
@@ -724,12 +717,12 @@ export class McpClient {
   ): Record<string, string> {
     const version = era.protocolVersion;
     if (version === undefined) return {};
-    if (era.era === 'legacy') return { 'mcp-protocol-version': version };
-    return {
-      'mcp-protocol-version': version,
-      'mcp-method': method,
-      ...(name === undefined ? {} : { 'mcp-name': headerValue(name) }),
-    };
+    const headers: Record<string, string> = { 'mcp-protocol-version': version };
+    if (era.era === 'modern') {
+      headers['mcp-method'] = method;
+      if (name !== undefined) headers['mcp-name'] = headerValue(name);
+    }
+    return headers;
   }
 }
 
@@ -779,14 +772,19 @@ function serverHello(
   info: unknown,
 ): ServerHello {
   const row = isJsonObject(info) ? info : {};
-  return {
+  const capabilities = structuredClone(
+    isJsonObject(result.capabilities) ? result.capabilities : {},
+  );
+  return Object.freeze({
     era,
     protocolVersion,
-    serverInfo: {
+    serverInfo: Object.freeze({
       name: typeof row.name === 'string' ? row.name.slice(0, 200) : 'unknown',
       version: typeof row.version === 'string' ? row.version.slice(0, 100) : 'unknown',
+    }),
+    get capabilities(): JsonObject {
+      return structuredClone(capabilities);
     },
-    capabilities: isJsonObject(result.capabilities) ? result.capabilities : {},
     ...(typeof result.instructions === 'string' ? { instructions: result.instructions } : {}),
-  };
+  });
 }

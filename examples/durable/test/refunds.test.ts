@@ -17,7 +17,14 @@ describe('durable refund example', () => {
       Crash,
     );
     assert.equal(payments.executed, 1, 'the refund went through before the crash');
-    assert.deepEqual(Object.keys(storage.steps), ['req-1:message']);
+    assert.deepEqual(Object.keys(storage.steps), []);
+
+    const before = structuredClone(storage.messages);
+    await assert.rejects(
+      new RefundProcess({ model, payments, storage }).prompt('req-2', 'Another request.', signal()),
+      { code: 'prompt_pending' },
+    );
+    assert.deepEqual(storage.messages, before);
 
     const summary = await new RefundProcess({ model, payments, storage }).prompt(
       'req-1',

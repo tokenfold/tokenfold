@@ -15,6 +15,7 @@ import {
 import {
   type Clock,
   type Json,
+  raceAbort,
   requireInteger,
   SystemClock,
   TokenfoldError,
@@ -68,7 +69,7 @@ type Input = string | UserMessage;
 
 interface Task {
   readonly onAbort: () => void;
-  readonly input: Input | undefined;
+  readonly input: UserMessage | undefined;
   readonly signal: AbortSignal | undefined;
   readonly resolve: (result: RunResult) => void;
   readonly reject: (reason: unknown) => void;
@@ -101,7 +102,7 @@ export class Harness {
     this.#maxPending = requireInteger(options.maxPending ?? 8, 'maxPending', { min: 1, max: 1000 });
     this.#steers = new SteerQueue({
       maxQueued: this.#maxPending,
-      ...(options.steeringMode ? { mode: options.steeringMode } : {}),
+      ...(options.steeringMode === undefined ? {} : { mode: options.steeringMode }),
     });
     const gates: ToolGate[] = [];
     if (options.policy !== undefined) {
@@ -189,7 +190,6 @@ export class Harness {
   #enqueue(input: Input | undefined, signal: AbortSignal | undefined): Promise<RunResult> {
     if (this.#closed) return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (input !== undefined) toUser(input);
     if (this.#active !== undefined && this.#pending.length >= this.#maxPending) {
       return Promise.reject(new TokenfoldError('queue_full', 'Too many prompts are waiting.'));
     }
@@ -200,7 +200,13 @@ export class Harness {
       this.#pending.splice(index, 1);
       reject(signal?.reason);
     };
-    const task: Task = { input, signal, resolve, reject, onAbort };
+    const message =
+      input === undefined
+        ? undefined
+        : typeof input === 'string'
+          ? toUser(input)
+          : structuredClone(toUser(input));
+    const task: Task = { input: message, signal, resolve, reject, onAbort };
     this.#pending.push(task);
     signal?.addEventListener('abort', onAbort, { once: true });
     this.#drain();
@@ -251,33 +257,29 @@ export class Harness {
     );
   }
 
-  async #run(input: Input | undefined, signal: AbortSignal): Promise<RunResult> {
+  async #run(input: UserMessage | undefined, signal: AbortSignal): Promise<RunResult> {
     const { store } = this.#o;
-    const messages = [...(await store.read(signal))];
+    const saved = await raceAbort(store.read(signal), signal);
+    signal.throwIfAborted();
+    const messages = [...saved];
     const open = Agent.unresolvedCalls(messages);
     let resume = false;
-    if (open.length > 0) {
-      const tools = this.#agent.tools;
-      const replay =
-        this.#o.replayInterrupted === true &&
-        input === undefined &&
-        open.every((c) => tools.get(c.name)?.traits?.replaySafe === true);
-      if (replay) resume = true;
-      else {
-        for (const call of open) {
-          const result = interruptedResult(
-            call.id,
-            tools.get(call.name)?.traits?.replaySafe === true,
-          );
-          await store.append(result, signal);
-          messages.push(result);
-        }
+    const replayInterrupted = this.#o.replayInterrupted === true && input === undefined;
+    for (const call of open) {
+      const safe = this.#agent.tools.get(call.name)?.traits?.replaySafe === true;
+      if (safe && replayInterrupted) {
+        resume = true;
+        continue;
       }
+      const result = interruptedResult(call.id, safe);
+      await store.append(result, signal);
+      signal.throwIfAborted();
+      messages.push(result);
     }
     if (input !== undefined) {
-      const message = toUser(input);
-      await store.append(message, signal);
-      messages.push(message);
+      await store.append(input, signal);
+      signal.throwIfAborted();
+      messages.push(input);
     } else if (!resume) {
       const last = messages.at(-1);
       if (
@@ -290,7 +292,7 @@ export class Harness {
         );
       }
     }
-    const system = await this.#system();
+    const system = await this.#system(signal);
     const checkpointer: Checkpointer = {
       save: (message: Message, s: AbortSignal) => store.append(message, s),
     };
@@ -304,15 +306,18 @@ export class Harness {
     });
   }
 
-  async #system(): Promise<string | undefined> {
+  async #system(signal: AbortSignal): Promise<string | undefined> {
     const system = this.#o.system;
     if (system === undefined || typeof system === 'string') return system;
-    return system.build({
-      now: this.#clock.now(),
-      principal: this.#o.principal,
-      tools: this.#agent.tools.list(),
-      data: this.#o.promptData ?? {},
-    });
+    return system.build(
+      {
+        now: this.#clock.now(),
+        principal: this.#o.principal,
+        tools: this.#agent.tools.list(),
+        data: this.#o.promptData ?? {},
+      },
+      signal,
+    );
   }
 }
 

@@ -581,6 +581,56 @@ describe('StreamableHttpTransport', () => {
     }
   });
 
+  it('stops waiting for token acquisition or refresh when the request is cancelled', async () => {
+    for (const phase of ['token', 'refresh']) {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let requests = 0;
+      const wait = async () => {
+        entered.resolve();
+        await release.promise;
+      };
+      const transport = new StreamableHttpTransport({
+        url: URL_,
+        auth: {
+          token: async () => {
+            if (phase === 'token') await wait();
+            return 'test';
+          },
+          onUnauthorized: async () => {
+            await wait();
+            return true;
+          },
+        },
+        fetch: async () => {
+          requests++;
+          return new Response(null, { status: 401 });
+        },
+      });
+      const controller = new AbortController();
+      const reason = new Error('cancel auth');
+      const stopped = assert.rejects(
+        transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: controller.signal }),
+        (error) => error === reason,
+      );
+      await entered.promise;
+      controller.abort(reason);
+      try {
+        assert.equal(
+          await Promise.race([
+            stopped.then(() => true),
+            new Promise((resolve) => setTimeout(() => resolve(false), 0)),
+          ]),
+          true,
+        );
+      } finally {
+        release.resolve();
+        await stopped;
+      }
+      assert.equal(requests, phase === 'token' ? 0 : 1);
+    }
+  });
+
   it('preserves cancellation while reading a JSON error reply', async () => {
     const reading = Promise.withResolvers<void>();
     const body = new ReadableStream<Uint8Array>(
@@ -772,6 +822,82 @@ describe('McpToolset', () => {
       { name: 'rich', reason: 'name_unavailable' },
     ]);
     assert.equal((await toolset.tools())[0], echo);
+  });
+
+  it('preserves the approved descriptor across callbacks and option changes', async () => {
+    const client = connected(handler);
+    const [descriptor] = await client.listTools();
+    client.listTools = async () => [descriptor!];
+    const seen: unknown[] = [];
+    const options = {
+      server: 'demo',
+      approval: {
+        check(_server: string, tool: McpTool) {
+          seen.push(tool.inputSchema.title);
+          tool.inputSchema.title = 'callback copy';
+          return true as const;
+        },
+      },
+    };
+    const toolset = new McpToolset(client, options);
+    const [tool] = await toolset.tools();
+    assert.equal(tool!.parameters.title, undefined);
+    tool!.parameters.title = 'consumer copy';
+    assert.equal(tool!.parameters.title, undefined);
+    Object.assign(options, { approval: null });
+    await tool!.execute(
+      { text: 'hello' },
+      { callId: 'c', operationId: 'c', signal: signal(), progress() {}, endRun() {}, stopRun() {} },
+    );
+    assert.deepEqual(seen, [undefined, undefined]);
+    assert.equal(descriptor!.inputSchema.title, undefined);
+  });
+
+  it('keeps the previous listing when a refresh is cancelled during approval', async () => {
+    const client = connected(handler);
+    const controller = new AbortController();
+    let cancel = false;
+    const toolset = new McpToolset(client, {
+      server: 'demo',
+      approval: {
+        check() {
+          if (cancel) controller.abort(new Error('cancel refresh'));
+          return cancel ? { denied: 'disabled' } : true;
+        },
+      },
+    });
+    const original = await toolset.tools();
+    cancel = true;
+    await assert.rejects(toolset.tools(controller.signal), /cancel refresh/);
+    cancel = false;
+    assert.deepEqual(toolset.withheld, []);
+    assert.equal((await toolset.tools())[0], original[0]);
+  });
+
+  it('restores the reserved name when an approved tool returns at naming capacity', async () => {
+    const client = connected(handler);
+    const [descriptor] = await client.listTools();
+    client.listTools = async () => [descriptor!];
+    const toolset = new McpToolset(client, {
+      server: 'demo',
+      approval: null,
+      naming: new ToolNamer(undefined, 1),
+    });
+    const [first] = await toolset.tools();
+    client.listTools = async () => [];
+    await toolset.tools();
+    client.listTools = async () => [descriptor!];
+    const [restored] = await toolset.tools();
+    assert.equal(restored?.name, first!.name);
+    assert.notEqual(restored, first);
+  });
+
+  it('sends the call arguments supplied before awaiting connection', async () => {
+    const client = connected(handler);
+    const args = { text: 'original' };
+    const result = client.callTool('echo', args);
+    args.text = 'later';
+    assert.deepEqual((await result).content, [{ type: 'text', text: 'echo: original' }]);
   });
 
   it('adapts MCP tools into agent tools with framed, bounded output', async () => {

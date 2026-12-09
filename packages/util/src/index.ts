@@ -5,6 +5,7 @@ export { type Digest, digestEquals, isDigest, parseDigest, sha256 } from './dige
 export { TokenfoldError } from './error.ts';
 export { Glob, type GlobOptions, globMatch } from './glob.ts';
 export { canonicalJson, isJsonObject, type Json, type JsonObject } from './json.ts';
+export { MemoryPromptLock } from './memory-prompt-lock.ts';
 export {
   requireFunction,
   requireInteger,

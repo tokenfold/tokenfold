@@ -89,11 +89,12 @@ export class Redactor {
     if (typeof value === 'boolean') return value;
     if (!Array.isArray(value)) return undefined;
     const items = value.slice(0, this.maxArrayItems);
+    if (items.length === 0) return [];
     const kind = typeof items[0];
-    if (
-      !items.every((item) => typeof item === kind && (kind !== 'number' || Number.isFinite(item)))
-    )
-      return undefined;
+    if (kind !== 'number' && kind !== 'string' && kind !== 'boolean') return undefined;
+    for (const item of items) {
+      if (typeof item !== kind || (kind === 'number' && !Number.isFinite(item))) return undefined;
+    }
     if (kind === 'string') return (items as string[]).map((item) => clip(item, this.maxChars));
     return items as AttributeValue;
   }

@@ -4,7 +4,7 @@ import { FrontmatterParser } from './frontmatter.ts';
 import { GitignoreMatcher } from './gitignore.ts';
 import { baseName, joinPath, normalizeDir, skillPathProblem } from './paths.ts';
 import { MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, SKILL_FILE, SKILL_NAME, Skill } from './skill.ts';
-import type { SkillSource } from './source.ts';
+import { readBytes, type SkillSource } from './source.ts';
 import type { Activation, Diagnostic, Frontmatter } from './types.ts';
 
 export interface SkillLimits {
@@ -27,6 +27,14 @@ export const DEFAULT_SKILL_LIMITS: SkillLimits = Object.freeze({
   totalBytes: 8 * 1024 * 1024,
   paths: 10_000,
 });
+
+export function skillLimits(options?: Partial<SkillLimits>): SkillLimits {
+  const limits = { ...DEFAULT_SKILL_LIMITS, ...options };
+  for (const key of Object.keys(DEFAULT_SKILL_LIMITS) as (keyof SkillLimits)[]) {
+    requireInteger(limits[key], `limits.${key}`, { min: 1 });
+  }
+  return Object.freeze(limits);
+}
 
 export interface SkillLoaderOptions {
   readonly source: SkillSource;
@@ -56,11 +64,7 @@ export class SkillLoader {
     }
     this.#source = options.source;
     this.#parser = options.parser ?? new FrontmatterParser();
-    const limits = { ...DEFAULT_SKILL_LIMITS, ...options.limits };
-    for (const key of ['skillBytes', 'fileBytes', 'files', 'totalBytes', 'paths'] as const) {
-      requireInteger(limits[key], `limits.${key}`, { min: 1 });
-    }
-    this.limits = Object.freeze(limits);
+    this.limits = skillLimits(options.limits);
   }
 
   get source(): SkillSource {
@@ -97,7 +101,7 @@ export class SkillLoader {
     const read = new Map<string, Uint8Array>();
     let ignore: GitignoreMatcher | undefined;
     if (listed.includes('.gitignore')) {
-      const bytes = await this.#source.read(at('.gitignore'), signal);
+      const bytes = await readBytes(this.#source, at('.gitignore'), signal);
       if (bytes.length > this.limits.fileBytes)
         return fail('file_too_large', `.gitignore is larger than ${this.limits.fileBytes} bytes.`);
       const text = decodeUtf8(bytes);
@@ -107,7 +111,7 @@ export class SkillLoader {
       } catch (error) {
         return fail('invalid_gitignore', (error as Error).message, at('.gitignore'));
       }
-      read.set('.gitignore', bytes);
+      read.set('.gitignore', new Uint8Array(bytes));
     }
 
     const paths: string[] = [];
@@ -133,7 +137,7 @@ export class SkillLoader {
     let total = 0;
     let entryBytes: Uint8Array | undefined;
     for (const path of paths.sort()) {
-      const bytes = read.get(path) ?? (await this.#source.read(at(path), signal));
+      const bytes = read.get(path) ?? (await readBytes(this.#source, at(path), signal));
       const limit = path === 'SKILL.md' ? this.limits.skillBytes : this.limits.fileBytes;
       if (bytes.length > limit)
         return fail('file_too_large', `${path} is larger than ${limit} bytes.`, at(path));
@@ -144,8 +148,9 @@ export class SkillLoader {
           `The skill is larger than ${this.limits.totalBytes} bytes.`,
           root,
         );
-      files.set(path, await sha256(bytes));
-      if (path === 'SKILL.md') entryBytes = bytes;
+      const content = path === 'SKILL.md' ? new Uint8Array(bytes) : bytes;
+      files.set(path, await sha256(content));
+      if (path === 'SKILL.md') entryBytes = content;
     }
     return this.#finish(root, 'SKILL.md', baseName(root), entryBytes!, files, diagnostics);
   }
@@ -164,11 +169,14 @@ export class SkillLoader {
     });
     if (!SKILL_FILE.test(entry) || entry === 'SKILL.md')
       return fail('invalid_path', 'A single-file skill is a <name>.md file other than SKILL.md.');
-    const bytes = await this.#source.read(full, signal);
+    const bytes = await readBytes(this.#source, full, signal);
     if (bytes.length > this.limits.skillBytes)
       return fail('file_too_large', `${entry} is larger than ${this.limits.skillBytes} bytes.`);
-    const files = new Map([[entry, await sha256(bytes)]]);
-    return this.#finish(dir, entry, entry.slice(0, -'.md'.length), bytes, files, []);
+    if (bytes.length > this.limits.totalBytes)
+      return fail('skill_too_large', `The skill is larger than ${this.limits.totalBytes} bytes.`);
+    const owned = new Uint8Array(bytes);
+    const files = new Map([[entry, await sha256(owned)]]);
+    return this.#finish(dir, entry, entry.slice(0, -'.md'.length), owned, files, []);
   }
 
   /** Parses the entry file and builds the skill, or reports why it cannot be built. */

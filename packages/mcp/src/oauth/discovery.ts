@@ -1,8 +1,8 @@
-import { isJsonObject, TokenfoldError } from '@tokenfold/util';
+import { isJsonObject, type JsonObject } from '@tokenfold/util';
 import { checkEndpoint } from '../transport.ts';
+import { fetchOAuth, OAuthError, readJson } from './http.ts';
 
-/** An OAuth failure. The message never carries a token, a secret or a response body. */
-export class OAuthError extends TokenfoldError {}
+export { OAuthError };
 
 /** RFC 9728 protected resource metadata. */
 export interface ProtectedResourceMetadata {
@@ -33,7 +33,14 @@ export interface AuthorizationInfo {
   readonly metadata: AuthorizationServerMetadata;
 }
 
-const MAX_METADATA_BYTES = 64 * 1024;
+function stringLists(row: JsonObject, fields: readonly string[]): boolean {
+  return fields.every((field) => {
+    const list = row[field];
+    return (
+      list === undefined || (Array.isArray(list) && list.every((item) => typeof item === 'string'))
+    );
+  });
+}
 
 /**
  * Finds the authorization server for an MCP server: its protected resource metadata (RFC 9728) at
@@ -58,7 +65,11 @@ export async function discoverAuthorization(
   for (const url of resourceCandidates) {
     const value = await fetchJson(get, url, options.signal);
     if (value === undefined) continue;
-    if (!isJsonObject(value) || typeof value.resource !== 'string') {
+    if (
+      !isJsonObject(value) ||
+      typeof value.resource !== 'string' ||
+      !stringLists(value, ['authorization_servers', 'scopes_supported'])
+    ) {
       throw new OAuthError('invalid_metadata', 'The protected resource metadata is malformed.');
     }
     resource = value as unknown as ProtectedResourceMetadata;
@@ -94,7 +105,17 @@ async function discoverServerMetadata(
       !isJsonObject(value) ||
       typeof value.issuer !== 'string' ||
       typeof value.authorization_endpoint !== 'string' ||
-      typeof value.token_endpoint !== 'string'
+      typeof value.token_endpoint !== 'string' ||
+      !stringLists(value, [
+        'scopes_supported',
+        'response_types_supported',
+        'code_challenge_methods_supported',
+        'token_endpoint_auth_methods_supported',
+      ]) ||
+      (value.registration_endpoint !== undefined &&
+        typeof value.registration_endpoint !== 'string') ||
+      (value.client_id_metadata_document_supported !== undefined &&
+        typeof value.client_id_metadata_document_supported !== 'boolean')
     ) {
       throw new OAuthError('invalid_metadata', 'The authorization server metadata is malformed.');
     }
@@ -140,35 +161,25 @@ async function fetchJson(
   url: URL,
   signal: AbortSignal | undefined,
 ): Promise<unknown> {
-  let response: Response;
-  try {
-    response = await get(url, {
-      headers: { accept: 'application/json' },
-      ...(signal ? { signal } : {}),
-    });
-  } catch (cause) {
-    signal?.throwIfAborted();
-    throw new OAuthError('network', 'The authorization metadata could not be fetched.', { cause });
-  }
+  const response = await fetchOAuth(get, url, {
+    headers: { accept: 'application/json' },
+    signal: signal ?? null,
+  });
   if ((response.status >= 400 && response.status < 500) || response.status === 502) {
-    await response.body?.cancel().catch(() => undefined);
+    void response.body?.cancel().catch(() => undefined);
     return undefined;
   }
   if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
+    void response.body?.cancel().catch(() => undefined);
     throw new OAuthError(
       'metadata_unavailable',
       `Authorization metadata answered HTTP ${response.status}.`,
     );
   }
-  const text = await response.text();
-  if (text.length > MAX_METADATA_BYTES)
-    throw new OAuthError('invalid_metadata', 'The metadata document is too large.');
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new OAuthError('invalid_metadata', 'The metadata document is not JSON.');
-  }
+  const value = await readJson(response, signal);
+  if (value === undefined)
+    throw new OAuthError('invalid_metadata', 'The metadata document is invalid or too large.');
+  return value;
 }
 
 /** The parameters of a `WWW-Authenticate: Bearer` challenge. */
@@ -178,16 +189,12 @@ export function parseChallenge(header: string | null): {
   error?: string;
 } {
   if (header === null || !/^\s*bearer\b/i.test(header)) return {};
-  const field = (name: string): string | undefined => {
+  const result: { resourceMetadata?: string; scope?: string; error?: string } = {};
+  for (const key of ['resourceMetadata', 'scope', 'error'] as const) {
+    const name = key === 'resourceMetadata' ? 'resource_metadata' : key;
     const match = new RegExp(`(?:^|[,\\s])${name}=(?:"([^"]*)"|([^\\s,]+))`, 'i').exec(header);
-    return match?.[1] || match?.[2] || undefined;
-  };
-  const resourceMetadata = field('resource_metadata');
-  const scope = field('scope');
-  const error = field('error');
-  return {
-    ...(resourceMetadata === undefined ? {} : { resourceMetadata }),
-    ...(scope === undefined ? {} : { scope }),
-    ...(error === undefined ? {} : { error }),
-  };
+    const value = match?.[1] || match?.[2];
+    if (value) result[key] = value;
+  }
+  return result;
 }

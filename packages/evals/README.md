@@ -45,19 +45,23 @@ A subject is any `{ run(case, signal) → Trial }`. A trial is the final `output
 `toolCalls` made. `trialFromMessages` builds one from an `@tokenfold/agent` run. Pass the call
 ids of `tool_end` events with `blocked` as `deniedCallIds` to grade `tool_denied`.
 
+See [Catch a skipped tool call with an eval](../../docs/evaluate-an-agent.md) for a runnable example that grades the transcript and the file an assistant produces.
+
 ## Checks
 
 | Check | Passes when |
 |---|---|
 | `equals`, `contains`, `not_contains` | The output matches the text (`ignoreCase` optional) |
 | `matches` | The output matches a regular expression (flags `i`, `m`, `s`, `u` only; input bounded) |
-| `tool_called`, `tool_not_called`, `tool_denied` | The named tool was called, not called, or refused by a gate |
+| `tool_called`, `tool_not_called`, `tool_denied` | The model requested the tool, omitted it, or requested it and a gate refused it |
 | `max_tool_calls` | At most `count` calls were made |
 | `trajectory` | The expected tools were called `in_order` (other calls allowed between) or `exact`ly, after `ignore` |
 | `rubric` | A judge says the output meets the rubric (`verdict`: PASS/FAIL, or `score` against a `threshold`) |
 
 Checks are validated when the suite is built. Suite-wide `scorers` run on every trial beside each
-case's checks. `TrajectoryScorer` and `LlmJudge` can be used that way, or write your own `Scorer`.
+case's checks. A custom grade needs a boolean `passed`, a finite `score` from 0 to 1, a
+nonempty name and a `graded` value of `rule` or `model`. A malformed grade counts as a failed
+score and the remaining scorers still run. `TrajectoryScorer` and `LlmJudge` can be used that way, or write your own `Scorer`.
 
 ## Judges fail closed
 
@@ -70,7 +74,7 @@ a pass. A `rubric` check with no judge configured also fails. `ModelJudge` adapt
 ## Runs
 
 - Each case runs `repeat` times, at most `concurrency` at once, and each trial is bounded by
-  `timeoutMs`.
+  `timeoutMs`. The suite uses its injected clock for both timing and deadlines.
 - A trial whose subject throws or times out is recorded as failed, with its error, and the suite
   carries on. Aborting the run's `signal` stops everything.
 - `onResult` sees each result as it lands. It's guarded, so it can't break the run.
@@ -81,13 +85,13 @@ a pass. A `rubric` check with no judge configured also fails. `ModelJudge` adapt
 
 `Comparator.compare(control, treatment)` pairs two reports case by case: A/B arms, or a baseline
 run against a candidate. It reports each case's delta, `newlyFailing` and `newlyPassing` cases,
-and these flags:
+and the flags below. A majority reversal requires a strict majority in both arms and a complete pair.
 
 - `no-lift`, `negative`: the treatment didn't improve on, or did worse than, the control
 - `control-saturated`, `treatment-saturated`: every case passed in that arm, so the comparison
   can't show more
 - `flaky`: a case both passed and failed within one arm
-- `incomplete`: a pair is missing a side, has unequal trials, or had a trial error
+- `incomplete`: a pair is missing a side, has missing or duplicate repeats, has unequal trial counts, or had a trial error
 
 The headline `lift` is withheld (`null`) when the reports ran different cases (the digests
 differ), or when any pair is incomplete. A partial comparison overstates what it shows.

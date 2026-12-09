@@ -95,6 +95,14 @@ export class Summarizer {
         cache: false,
         reasoning: 'low',
       });
+      if (
+        (message.stopReason !== undefined && message.stopReason !== 'stop') ||
+        toolCalls(message).length > 0
+      )
+        throw new TokenfoldError(
+          'incomplete_summary',
+          'The summary model did not finish a text reply.',
+        );
       const text = messageText(message).trim();
       if (text === '')
         throw new TokenfoldError('empty_summary', 'The summary model returned no text.');

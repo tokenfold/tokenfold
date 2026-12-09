@@ -59,7 +59,7 @@ fails at once instead of at its deadline.
 ## Replay
 
 With a `seed` (code mode derives one from the call's operation id), `Math.random()` and every other
-source of randomness draw from a PRNG over the seed. The clock reads `startedAt` throughout. A
+source of randomness draw from a PRNG over the seed. The clock reads `startedAt` throughout. Omitting it uses the unsigned 32-bit seed as epoch milliseconds. A
 replayed script therefore sees the same values, as durable execution needs. Without a seed, the
 VM uses real time and randomness.
 

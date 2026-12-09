@@ -1,30 +1,51 @@
 import type { Batch, SpanRecord } from './types.ts';
 
+interface TraceNode {
+  readonly span: SpanRecord;
+  readonly children: TraceNode[];
+  rendered: boolean;
+}
+
 /** Renders a batch as indented text: spans under their parents, then metrics. */
 export class TraceRenderer {
   render(batch: Batch): string {
     const lines: string[] = [];
-    const ids = new Set(batch.spans.map((s) => s.spanId));
-    const children = new Map<string, SpanRecord[]>();
-    const roots: SpanRecord[] = [];
-    for (const span of [...batch.spans].sort((a, b) => a.startMs - b.startMs)) {
-      if (span.parentSpanId !== undefined && ids.has(span.parentSpanId)) {
-        const list = children.get(span.parentSpanId) ?? [];
-        list.push(span);
-        children.set(span.parentSpanId, list);
-      } else roots.push(span);
+    const nodes: TraceNode[] = [...batch.spans]
+      .sort((a, b) => a.startMs - b.startMs)
+      .map((span) => ({ span, children: [], rendered: false }));
+    const byId = new Map<string, TraceNode>();
+    for (const node of nodes) {
+      const key = `${node.span.traceId}:${node.span.spanId}`;
+      if (!byId.has(key)) byId.set(key, node);
     }
-    const visit = (span: SpanRecord, depth: number): void => {
-      const status = span.status.code === 'error' ? ' ERROR' : '';
-      const attributes = Object.entries(span.attributes)
-        .map(([k, v]) => `${k}=${Array.isArray(v) ? `[${v.join(',')}]` : String(v)}`)
-        .join(' ');
-      lines.push(
-        `${'  '.repeat(depth)}${span.name} ${span.endMs - span.startMs}ms${status}${attributes === '' ? '' : ` ${attributes}`}`,
-      );
-      if (depth < 64) for (const child of children.get(span.spanId) ?? []) visit(child, depth + 1);
+    const roots: TraceNode[] = [];
+    for (const node of nodes) {
+      const { traceId, parentSpanId } = node.span;
+      const parent =
+        parentSpanId === undefined ? undefined : byId.get(`${traceId}:${parentSpanId}`);
+      (parent?.children ?? roots).push(node);
+    }
+    const visit = (root: TraceNode): void => {
+      const stack = [{ node: root, depth: 0 }];
+      while (stack.length > 0) {
+        const { node, depth } = stack.pop()!;
+        if (node.rendered) continue;
+        node.rendered = true;
+        const { span } = node;
+        const status = span.status.code === 'error' ? ' ERROR' : '';
+        const attributes = Object.entries(span.attributes)
+          .map(([k, v]) => `${k}=${Array.isArray(v) ? `[${v.join(',')}]` : String(v)}`)
+          .join(' ');
+        lines.push(
+          `${'  '.repeat(depth)}${span.name} ${span.endMs - span.startMs}ms${status}${attributes === '' ? '' : ` ${attributes}`}`,
+        );
+        for (let i = node.children.length - 1; i >= 0; i--)
+          stack.push({ node: node.children[i]!, depth: Math.min(64, depth + 1) });
+      }
     };
-    for (const root of roots) visit(root, 0);
+    for (const root of roots) visit(root);
+    // Incomplete or inconsistent parentage can leave a component without a root.
+    for (const node of nodes) if (!node.rendered) visit(node);
     for (const metric of batch.metrics) {
       const attributes = Object.entries(metric.attributes)
         .map(([k, v]) => `${k}=${String(v)}`)

@@ -184,7 +184,13 @@ export class CodemodeTool extends BaseTool<Input> {
       });
       const work = Promise.resolve().then(() => {
         checkActive(signal);
-        return this.#engine.run(input.script, host, { deadline, signal, seed, startedAt: seed });
+        return this.#engine.run(input.script, host, {
+          deadline,
+          signal,
+          clock: this.#clock,
+          seed,
+          startedAt: seed,
+        });
       });
       returned = await Promise.race([work, timer]);
       checkActive(signal);
