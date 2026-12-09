@@ -73,9 +73,7 @@ export class BundleBuilder {
     for (const skill of sortedSkills(skills)) {
       if (names.has(skill.name)) throw new TypeError(`Duplicate skill name: ${skill.name}.`);
       names.add(skill.name);
-      const files = Object.fromEntries(
-        [...skill.files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-      );
+      const files = Object.fromEntries([...skill.files].sort());
       entries.push({
         name: skill.name,
         description: skill.description,
