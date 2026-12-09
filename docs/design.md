@@ -516,7 +516,8 @@ export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?
 export class McpToolset { constructor(client, { server, approval /* required, or null */, trustReadOnlyHint?, maxOutputChars?, frame?, naming?, timeoutMs? }); tools(signal?): Promise<Tool[]>; readonly withheld }
 export interface McpToolApproval { check(server, tool, digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }
 export class ApprovalCatalog implements McpToolApproval { approve(server, tool, digest); disable(server, tool); forget(server, tool) }
-export class ToolNamer { name(server, tool) }  ; export function toolDigest(tool): Promise<Digest>
+export class ToolNamer { constructor(isTaken?, maxNames?); name(server, tool) }  // maxNames bounds reservations and suffix attempts per allocation (default 10,000)
+export function toolDigest(tool): Promise<Digest>
 export class McpError, McpHttpError, McpProtocolError, McpTimeoutError extends TokenfoldError
 // './oauth':  discoverAuthorization, parseChallenge, OAuthProvider (beginAuthorization, finishAuthorization, token, onUnauthorized, signOut), TokenStore, MemoryTokenStore, OAuthError
 // './server': McpServerHandler({ name, version, tools, authorizer /* required, or null */, instructions?, legacy?, maxRequestBodySize?, toolTimeoutMs? }).fetch(request)  // peer @modelcontextprotocol/server
