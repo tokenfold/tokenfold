@@ -274,6 +274,47 @@ describe('McpClient against a legacy server', () => {
     });
   }
 
+  for (const cancelFirst of [false, true]) {
+    it(`isolates cancellation of the ${cancelFirst ? 'first' : 'joining'} connect caller`, async () => {
+      const server = new FakeLegacyServer();
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const transport = new StreamableHttpTransport({
+        url: URL_,
+        fetch: async (input, init) => {
+          if (typeof init?.body === 'string' && JSON.parse(init.body).method === 'initialize') {
+            entered.resolve();
+            await release.promise;
+          }
+          return server.fetch(input, init);
+        },
+      });
+      const client = new McpClient({ transport, era: 'legacy' });
+      const controller = new AbortController();
+      const first = client.connect(cancelFirst ? controller.signal : undefined);
+      await entered.promise;
+      const second = client.connect(cancelFirst ? undefined : controller.signal);
+      const reason = new Error('caller stopped waiting');
+      let stopped = false;
+      const cancelled = (cancelFirst ? first : second).catch((error: unknown) => {
+        assert.equal(error, reason);
+        stopped = true;
+      });
+      controller.abort(reason);
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        assert.equal(stopped, true);
+      } finally {
+        release.resolve();
+      }
+      await cancelled;
+      const hello = await (cancelFirst ? second : first);
+      assert.equal(client.hello, hello);
+      await assert.rejects(client.connect(controller.signal), (err) => err === reason);
+      await client.close();
+    });
+  }
+
   it('falls back to initialize, keeps the session, and sends protocol headers', async () => {
     const server = new FakeLegacyServer();
     const client = new McpClient({

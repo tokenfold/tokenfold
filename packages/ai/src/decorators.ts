@@ -1,6 +1,6 @@
-import { type Clock, requireInteger, SystemClock } from '@tokenfold/util';
+import { type Clock, raceAbort, requireInteger, SystemClock } from '@tokenfold/util';
 import { ModelTimeoutError, ProviderError } from './errors.ts';
-import { closeIterator, raceAbort } from './stream-iterator.ts';
+import { closeIterator } from './stream-iterator.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
 
 /**

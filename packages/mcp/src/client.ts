@@ -2,6 +2,7 @@ import {
   type Clock,
   isJsonObject,
   type JsonObject,
+  raceAbort,
   requireInteger,
   requireOneOf,
   requireString,
@@ -161,7 +162,7 @@ export class McpClient {
   };
   readonly #updated = new Set<(uri: string) => void>();
   #hello: ServerHello | undefined;
-  #connecting: Promise<ServerHello> | undefined;
+  #connecting: Promise<ServerHello | undefined> | undefined;
   #listening = false;
   #nextId = 1;
   readonly #lifetime = new AbortController();
@@ -197,13 +198,23 @@ export class McpClient {
   }
 
   /** Connects, or returns the existing connection. Other methods connect on first use. */
-  connect(signal?: AbortSignal): Promise<ServerHello> {
-    if (this.#lifetime.signal.aborted) return Promise.reject(this.#lifetime.signal.reason);
-    if (this.#hello !== undefined) return Promise.resolve(this.#hello);
-    this.#connecting ??= this.#handshake(this.#openSignal(signal)).finally(() => {
-      this.#connecting = undefined;
-    });
-    return this.#connecting;
+  async connect(signal?: AbortSignal): Promise<ServerHello> {
+    const caller = this.#openSignal(signal);
+    while (true) {
+      caller.throwIfAborted();
+      if (this.#hello !== undefined) return this.#hello;
+      this.#connecting ??= this.#handshake(caller)
+        .catch((error: unknown) => {
+          if (!caller.aborted) throw error;
+          // A caller still waiting can retry a handshake cancelled by its initiator.
+          return undefined;
+        })
+        .finally(() => {
+          this.#connecting = undefined;
+        });
+      const hello = await raceAbort(this.#connecting, caller);
+      if (hello !== undefined) return hello;
+    }
   }
 
   /** Every tool the server lists, across pages. Refuses repeated cursors and runaway listings. */

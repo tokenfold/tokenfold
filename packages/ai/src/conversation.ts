@@ -1,6 +1,6 @@
-import { safeCall } from '@tokenfold/util';
+import { raceAbort, safeCall } from '@tokenfold/util';
 import { InvalidResponseError } from './errors.ts';
-import { closeIterator, raceAbort } from './stream-iterator.ts';
+import { closeIterator } from './stream-iterator.ts';
 import type { AssistantMessage, Model, ModelEvent, ModelRequest, Pricing, Usage } from './types.ts';
 
 /**

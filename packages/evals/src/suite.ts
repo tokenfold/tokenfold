@@ -3,6 +3,7 @@ import {
   canonicalJson,
   type Digest,
   type Json,
+  raceAbort,
   requireInteger,
   requireString,
   SystemClock,
@@ -275,25 +276,4 @@ export class EvalSuite<I extends Json = string> {
       results: sorted,
     };
   }
-}
-
-function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    work.catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const onAbort = (): void => reject(signal.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  work.then(
-    (v) => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(v);
-    },
-    (e: unknown) => {
-      signal.removeEventListener('abort', onAbort);
-      reject(e);
-    },
-  );
-  return promise;
 }

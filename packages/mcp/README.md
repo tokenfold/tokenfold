@@ -31,7 +31,7 @@ transparently, since the server didn't run the request it rejected.
 
 | `McpClient` | |
 |---|---|
-| `connect()` | Handshakes, or returns the existing connection. Other methods connect on first use |
+| `connect(signal?)` | Shares a handshake across callers. Each caller can cancel its wait. If the caller that started the handshake cancels, remaining callers can reconnect. |
 | `listTools()` | Every tool across pages. Refuses repeated cursors, more than `maxPages` pages or `maxTools` tools |
 | `callTool(name, args, { signal, timeoutMs, onProgress })` | Calls a tool. Progress notifications go to `onProgress` |
 | `listResources()`, `listResourceTemplates()` | Every resource or template across pages, up to `maxResources` (1,000 by default) |
