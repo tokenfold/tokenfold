@@ -627,6 +627,21 @@ describe('McpToolset', () => {
     authorizer: null,
   });
 
+  it('publishes available tools when the shared namer fills up', async () => {
+    const toolset = new McpToolset(connected(handler), {
+      server: 'demo',
+      approval: null,
+      naming: new ToolNamer(undefined, 1),
+    });
+    const [echo] = await toolset.tools();
+    assert.equal(echo?.name, 'demo__echo');
+    assert.deepEqual(toolset.withheld, [
+      { name: 'fail', reason: 'name_unavailable' },
+      { name: 'rich', reason: 'name_unavailable' },
+    ]);
+    assert.equal((await toolset.tools())[0], echo);
+  });
+
   it('adapts MCP tools into agent tools with framed, bounded output', async () => {
     const toolset = new McpToolset(connected(handler), {
       server: 'demo',
@@ -749,6 +764,8 @@ describe('McpToolset', () => {
     };
     client.listTools = async () => [{ ...original[0]!, description: 'Changed' }, original[2]!];
     const refreshed = await toolset.tools();
+    assert.equal(refreshed[0]!.name, echo!.name);
+    assert.notEqual(refreshed[0], echo);
     for (const handle of [echo!, fail!]) {
       const result = await handle.execute({}, ctx);
       assert.ok(typeof result !== 'string' && result.isError);
@@ -835,6 +852,17 @@ describe('McpToolset', () => {
 });
 
 describe('ToolNamer', () => {
+  it('bounds reservations and collision retries', () => {
+    let calls = 0;
+    const namer = new ToolNamer(() => ++calls <= 4, 2);
+    assert.throws(() => namer.name('s', 't'), RangeError);
+    assert.equal(calls, 3);
+    assert.match(namer.name('s', 't'), /^s__t_/);
+    assert.equal(namer.name('s', 'u'), 's__u');
+    assert.throws(() => namer.name('s', 'v'), RangeError);
+    assert.throws(() => new ToolNamer(undefined, 0), RangeError);
+  });
+
   it('sanitizes, shortens and keeps names distinct', () => {
     const namer = new ToolNamer((n) => n === 'taken__x');
     assert.equal(namer.name('git hub', 'search.code'), 'git_hub__search_code');

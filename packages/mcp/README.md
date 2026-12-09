@@ -92,7 +92,9 @@ Its `openStream` method is optional; without it, `listen` on the 2025 revisions 
 `McpToolset` turns a server's tools into agent tools:
 
 - **Names** are `{server}__{tool}`, cleaned to `[A-Za-z0-9_-]`, and shortened with a hash when too
-  long or already taken. Share one `ToolNamer` across servers to keep every name distinct.
+  long or already taken. Share one `ToolNamer` across servers to keep every name distinct. Its second constructor
+  argument sets the maximum number of reserved names and suffix attempts per allocation (default
+  10,000). If a name cannot be allocated, `toolset.withheld` reports `name_unavailable` for that tool.
 - **Results** are text and images, cut to `maxOutputChars` (20,000 by default, keeping both ends),
   and framed as data from the server. A result can carry text anyone wrote, such as a web page, an
   email or a ticket, so the model is told not to follow instructions inside it. `structuredContent`
