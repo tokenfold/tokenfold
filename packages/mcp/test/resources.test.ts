@@ -220,6 +220,37 @@ describe('McpClient resources', () => {
     await assert.rejects(client.readResource(''), TypeError);
   });
 
+  it('counts decoded blob bytes together with UTF-8 text across resource parts', async () => {
+    const server = new LegacyServer();
+    const uri = 'file:///a';
+    for (const blobs of [
+      ['YQ==', 'YWI='],
+      ['YQ', 'YWI'],
+    ]) {
+      server.results['resources/read'] = () => ({
+        contents: [{ uri, text: '界' }, ...blobs.map((blob) => ({ uri, blob }))],
+      });
+      const exact = await server.client({ maxResourceBytes: 6 }).readResource(uri);
+      assert.deepEqual(
+        exact.slice(1),
+        blobs.map((blob) => ({ type: 'blob', uri, blob })),
+      );
+      await assert.rejects(
+        server.client({ maxResourceBytes: 5 }).readResource(uri),
+        /larger than 5 bytes/,
+      );
+    }
+  });
+
+  it('rejects incomplete base64 groups and misplaced padding', async () => {
+    const server = new LegacyServer();
+    const client = server.client();
+    for (const blob of ['A', 'YQ=', 'YWJj=', 'AA=A', '==']) {
+      server.results['resources/read'] = () => ({ contents: [{ uri: 'x', blob }] });
+      await assert.rejects(client.readResource('x'), McpProtocolError);
+    }
+  });
+
   it('names the resource in Mcp-Name in the modern revision, in base64 when not plain ASCII', async () => {
     const server = new ModernServer();
     server.results['resources/read'] = (p) => ({ contents: [{ uri: p.uri, text: 'x' }] });

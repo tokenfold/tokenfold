@@ -1,8 +1,6 @@
 // AWS event-stream framing (`application/vnd.amazon.eventstream`), as Bedrock streams replies.
 
-import { TokenfoldError } from '@tokenfold/util';
-
-import { readChunks } from '../read-chunks.ts';
+import { readChunks, TokenfoldError } from '@tokenfold/util';
 
 export interface EventStreamMessage {
   readonly headers: Readonly<Record<string, string | number | boolean>>;

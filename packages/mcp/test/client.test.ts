@@ -519,6 +519,74 @@ describe('StreamableHttpTransport', () => {
     );
   });
 
+  it('cancels an SSE reply that the caller has not started reading', async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+    });
+    const controller = new AbortController();
+    await transport.send({ jsonrpc: '2.0', method: 'ping', id: 1 }, { signal: controller.signal });
+    controller.abort();
+    assert.ok(cancelled);
+    assert.equal(body.locked, false);
+  });
+
+  it('limits outgoing JSON by UTF-8 bytes before sending', async () => {
+    let calls = 0;
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      maxMessageBytes: 1024,
+      fetch: async () => {
+        calls++;
+        return new Response(null, { status: 202 });
+      },
+    });
+    const message = { jsonrpc: '2.0', method: 'notifications/ping', params: { text: '' } } as const;
+    const room = 1024 - JSON.stringify(message).length;
+    const text = '界'.repeat(Math.floor(room / 3)) + 'x'.repeat(room % 3);
+    await transport.send({ ...message, params: { text } }, { signal: signal() });
+    await assert.rejects(
+      transport.send({ ...message, params: { text: `${text}x` } }, { signal: signal() }),
+      /too large/,
+    );
+    assert.equal(calls, 1);
+  });
+
+  for (const type of ['application/json', 'text/event-stream']) {
+    it(`enforces the UTF-8 message boundary for ${type}`, async () => {
+      const reply = { jsonrpc: '2.0', id: 1, result: { text: '' } };
+      const room = 1024 - JSON.stringify(reply).length;
+      let text = '界'.repeat(Math.floor(room / 3)) + 'x'.repeat(room % 3);
+      const read = async () => {
+        const data = JSON.stringify({ ...reply, result: { text } });
+        const body = type === 'application/json' ? data : `data: ${data}\n\n`;
+        const transport = new StreamableHttpTransport({
+          url: URL_,
+          maxMessageBytes: 1024,
+          fetch: async () => new Response(body, { headers: { 'content-type': type } }),
+        });
+        const replies = await transport.send(
+          { jsonrpc: '2.0', id: 1, method: 'ping' },
+          { signal: signal() },
+        );
+        const messages = [];
+        for await (const item of replies) messages.push(item);
+        return messages;
+      };
+      assert.deepEqual(await read(), [{ ...reply, result: { text } }]);
+      text += 'x';
+      await assert.rejects(read(), /too large/);
+      text = 'a'.repeat(room);
+      assert.equal((await read()).length, 1);
+    });
+  }
+
   it('refuses oversized and malformed replies', async () => {
     const big = new StreamableHttpTransport({
       url: URL_,

@@ -1,6 +1,6 @@
 import { parseRetryAfter } from '@tokenfold/ai';
 import { SseDecoder } from '@tokenfold/ai/sse';
-import { isJsonObject, requireInteger } from '@tokenfold/util';
+import { isJsonObject, readChunks, requireInteger } from '@tokenfold/util';
 import type { AuthProvider } from './auth.ts';
 import { McpHttpError, McpProtocolError } from './errors.ts';
 import type { JsonRpcMessage } from './types.ts';
@@ -53,7 +53,7 @@ export interface StreamableHttpOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly auth?: AuthProvider;
   readonly fetch?: typeof fetch;
-  /** Largest message accepted from the server. Defaults to 16 MiB. */
+  /** Maximum UTF-8 bytes in a JSON request, JSON response, or SSE data payload. Defaults to 16 MiB. */
   readonly maxMessageBytes?: number;
 }
 
@@ -106,7 +106,8 @@ export class StreamableHttpTransport implements McpTransport {
     this.#headers = { ...options.headers };
     this.#auth = options.auth;
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
-    this.#sse = new SseDecoder({ maxEventBytes: this.maxMessageBytes });
+    // A one-line SSE payload also has room for its `data: ` prefix.
+    this.#sse = new SseDecoder({ maxEventBytes: this.maxMessageBytes + 6 });
   }
 
   get sessionId(): string | undefined {
@@ -119,9 +120,8 @@ export class StreamableHttpTransport implements McpTransport {
 
   async send(message: JsonRpcMessage, options: SendOptions): Promise<Replies> {
     const body = JSON.stringify(message);
-    if (body.length > this.maxMessageBytes)
-      throw new McpProtocolError('the outgoing message is too large.');
-    const response = await this.#authorized(() => this.#post(body, options), options.signal);
+    checkMessageSize(body, this.maxMessageBytes);
+    const response = await this.#request(options, body);
     const type = contentType(response);
     if (!response.ok) {
       // The modern revision sends JSON-RPC errors with a matching HTTP status: read those as replies.
@@ -132,7 +132,7 @@ export class StreamableHttpTransport implements McpTransport {
         type.startsWith('application/json') &&
         response.body !== null
       ) {
-        const replies = await this.#json(abortable(response.body, options.signal)).catch(() => {
+        const replies = await this.#json(response.body, options.signal).catch(() => {
           options.signal.throwIfAborted();
           return [];
         });
@@ -148,25 +148,22 @@ export class StreamableHttpTransport implements McpTransport {
       cancelBody(response.body);
       return [];
     }
-    // Piped through the signal, so a stalled stream is cancelled when the request is.
-    const stream = abortable(response.body, options.signal);
-    if (type.startsWith('text/event-stream')) return this.#events(stream, options.signal);
-    if (type.startsWith('application/json')) return this.#json(stream);
+    const stream = response.body;
+    if (type.startsWith('text/event-stream'))
+      return this.#events(stream, options.signal, (message) => message);
+    if (type.startsWith('application/json')) return this.#json(stream, options.signal);
     cancelBody(stream);
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
   /** Opens the GET stream. A 405 means the server offers none. */
   async openStream(options: StreamOptions): Promise<AsyncIterable<StreamEvent> | undefined> {
-    const response = await this.#authorized(async () => {
-      const headers = await this.#requestHeaders(options.headers ?? {}, options.signal);
-      headers.set('accept', 'text/event-stream');
-      if (options.lastEventId !== undefined) headers.set('last-event-id', options.lastEventId);
-      return this.#fetchChecked({ method: 'GET', headers, signal: options.signal });
-    }, options.signal);
+    const response = await this.#request(options);
     const type = contentType(response);
     if (response.ok && response.body !== null && type.startsWith('text/event-stream')) {
-      return this.#streamEvents(abortable(response.body, options.signal), options.signal);
+      return this.#events(response.body, options.signal, (message, id) =>
+        id === undefined ? { message } : { message, id },
+      );
     }
     cancelBody(response.body);
     if (response.status === 405) return undefined;
@@ -192,24 +189,32 @@ export class StreamableHttpTransport implements McpTransport {
   }
 
   /** Sends a request; on 401 the `auth` provider gets one chance to refresh before it is sent again. */
-  async #authorized(send: () => Promise<Response>, signal: AbortSignal): Promise<Response> {
+  async #request(options: StreamOptions, body?: string): Promise<Response> {
+    const { signal } = options;
     signal.throwIfAborted();
-    const response = await send();
-    if (response.status !== 401 || this.#auth?.onUnauthorized === undefined) return response;
-    try {
-      const refreshed = await this.#auth.onUnauthorized(response, signal);
-      signal.throwIfAborted();
-      return refreshed ? send() : response;
-    } finally {
-      cancelBody(response.body);
+    for (let attempt = 0; ; attempt++) {
+      const headers = await this.#requestHeaders(options.headers ?? {}, signal);
+      headers.set(
+        'accept',
+        body === undefined ? 'text/event-stream' : 'application/json, text/event-stream',
+      );
+      if (body !== undefined) headers.set('content-type', 'application/json');
+      else if (options.lastEventId !== undefined) headers.set('last-event-id', options.lastEventId);
+      const response = await this.#fetchChecked({
+        method: body === undefined ? 'GET' : 'POST',
+        headers,
+        signal,
+        body: body ?? null,
+      });
+      if (attempt > 0 || response.status !== 401 || !this.#auth?.onUnauthorized) return response;
+      try {
+        const refreshed = await this.#auth.onUnauthorized(response, signal);
+        signal.throwIfAborted();
+        if (!refreshed) return response;
+      } finally {
+        cancelBody(response.body);
+      }
     }
-  }
-
-  async #post(body: string, options: SendOptions): Promise<Response> {
-    const headers = await this.#requestHeaders(options.headers ?? {}, options.signal);
-    headers.set('content-type', 'application/json');
-    headers.set('accept', 'application/json, text/event-stream');
-    return this.#fetchChecked({ method: 'POST', headers, body, signal: options.signal });
   }
 
   async #fetchChecked(init: RequestInit & { signal: AbortSignal }): Promise<Response> {
@@ -261,21 +266,14 @@ export class StreamableHttpTransport implements McpTransport {
     return new McpHttpError(status, code, { retryAfterMs });
   }
 
-  async #json(body: ReadableStream<Uint8Array>): Promise<JsonRpcMessage[]> {
-    const reader = body.getReader();
+  async #json(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<JsonRpcMessage[]> {
     const decoder = new TextDecoder();
     let text = '';
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        text += decoder.decode(chunk.value, { stream: true });
-        if (text.length > this.maxMessageBytes)
-          throw new McpProtocolError('the server message is too large.');
-      }
-    } finally {
-      void reader.cancel().catch(() => undefined);
-      reader.releaseLock();
+    let bytes = 0;
+    for await (const chunk of readChunks(body, signal)) {
+      bytes += chunk.byteLength;
+      checkMessageSize(bytes, this.maxMessageBytes);
+      text += decoder.decode(chunk, { stream: true });
     }
     text += decoder.decode();
     if (text.trim() === '') return [];
@@ -283,26 +281,30 @@ export class StreamableHttpTransport implements McpTransport {
     return Array.isArray(value) ? value.map(toMessage) : [toMessage(value)];
   }
 
-  async *#events(
+  #events<T>(
     body: ReadableStream<Uint8Array>,
     signal: AbortSignal,
-  ): AsyncGenerator<JsonRpcMessage> {
-    for await (const event of this.#streamEvents(body, signal)) yield event.message;
-  }
-
-  async *#streamEvents(
-    body: ReadableStream<Uint8Array>,
-    signal: AbortSignal,
-  ): AsyncGenerator<StreamEvent> {
-    for await (const event of this.#sse.decode(body, signal)) {
-      if (event.data.trim() === '') continue;
-      const value = parseJson(event.data);
-      const id = event.id !== undefined && event.id.length <= 256 ? { id: event.id } : {};
-      for (const item of Array.isArray(value) ? value : [value]) {
-        signal.throwIfAborted();
-        yield { ...id, message: toMessage(item) };
+    project: (message: JsonRpcMessage, id?: string) => T,
+  ): AsyncIterable<T> {
+    // An unopened reply still belongs to the request. Once reading starts, the decoder owns cancellation.
+    const cancel = (): void => cancelBody(body);
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+    const events = this.#sse.decode(body, signal);
+    const max = this.maxMessageBytes;
+    return (async function* () {
+      signal.removeEventListener('abort', cancel);
+      for await (const event of events) {
+        checkMessageSize(event.data, max);
+        if (event.data.trim() === '') continue;
+        const value = parseJson(event.data);
+        const id = event.id !== undefined && event.id.length <= 256 ? event.id : undefined;
+        for (const item of Array.isArray(value) ? value : [value]) {
+          signal.throwIfAborted();
+          yield project(toMessage(item), id);
+        }
       }
-    }
+    })();
   }
 }
 
@@ -315,46 +317,15 @@ export function isRedirect(response: Response): boolean {
   );
 }
 
-/**
- * `body`, erroring as soon as `signal` aborts and cancelling the source, so a stream that stalls
- * without closing cannot outlive its request. Works the same on every runtime.
- */
-function abortable(
-  body: ReadableStream<Uint8Array>,
-  signal: AbortSignal,
-): ReadableStream<Uint8Array> {
-  const reader = body.getReader();
-  let onAbort: () => void;
-  const cancel = (reason: unknown): void => {
-    signal.removeEventListener('abort', onAbort);
-    void reader.cancel(reason).catch(() => undefined);
-    reader.releaseLock();
-  };
-  return new ReadableStream({
-    start(controller) {
-      onAbort = () => {
-        controller.error(signal.reason);
-        cancel(signal.reason);
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    },
-    async pull(controller) {
-      try {
-        const chunk = await reader.read();
-        if (!chunk.done) {
-          controller.enqueue(chunk.value);
-          return;
-        }
-        controller.close();
-      } catch (error) {
-        controller.error(error);
-      }
-      signal.removeEventListener('abort', onAbort);
-      reader.releaseLock();
-    },
-    cancel,
-  });
+function checkMessageSize(value: string | number, max: number): void {
+  if (
+    typeof value === 'number'
+      ? value > max
+      : value.length > max ||
+        (value.length * 3 > max && new TextEncoder().encode(value).byteLength > max)
+  ) {
+    throw new McpProtocolError('the message is too large.');
+  }
 }
 
 function cancelBody(body: ReadableStream<Uint8Array> | null): void {
