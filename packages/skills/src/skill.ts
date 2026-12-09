@@ -34,7 +34,7 @@ export class Skill implements SkillMeta {
   readonly dir: string;
   /** The file with the frontmatter and instructions, relative to `dir`. */
   readonly entry: string;
-  readonly files: FileDigests;
+  readonly #files: FileDigests;
   readonly digest: Digest;
   readonly #body: string;
 
@@ -65,12 +65,20 @@ export class Skill implements SkillMeta {
     this.name = init.name;
     this.description = init.description;
     this.activation = init.activation;
-    this.fields = Object.freeze({ ...init.fields });
+    this.fields = Object.freeze(structuredClone(init.fields));
+    for (const value of Object.values(this.fields)) {
+      if (typeof value === 'object' && value !== null) Object.freeze(value);
+    }
     this.dir = init.dir;
     this.entry = entry;
-    this.files = new Map(init.files);
+    this.#files = new Map(init.files);
     this.digest = init.digest;
     this.#body = init.body;
+    if (new.target === Skill) Object.freeze(this);
+  }
+
+  get files(): FileDigests {
+    return new Map(this.#files);
   }
 
   /** The instructions, with `args` put where they ask for `$ARGUMENTS` (appended otherwise). */
@@ -87,4 +95,9 @@ export class Skill implements SkillMeta {
       fields: this.fields,
     };
   }
+}
+
+/** Skills in deterministic name order for manifests and registries. */
+export function sortedSkills(skills: Iterable<Skill>): Skill[] {
+  return [...skills].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }

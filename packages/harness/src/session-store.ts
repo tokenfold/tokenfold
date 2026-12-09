@@ -1,5 +1,11 @@
 import type { Message } from '@tokenfold/ai';
-import { isJsonObject, requireInteger, requireString, TokenfoldError } from '@tokenfold/util';
+import {
+  isJsonObject,
+  MemoryPromptLock,
+  requireInteger,
+  requireString,
+  TokenfoldError,
+} from '@tokenfold/util';
 
 /**
  * A compaction of an append-only transcript. The transcript is never rewritten: a compaction
@@ -34,6 +40,7 @@ export const MAX_SUMMARY_CHARS: number = 64 * 1024;
 export class MemorySessionStore implements SessionStore {
   readonly maxMessages: number;
   readonly #messages: Message[];
+  readonly promptLock: MemoryPromptLock = new MemoryPromptLock();
   readonly #operationIds = new Set<string>();
   #compaction: Compaction | undefined;
 
@@ -79,12 +86,16 @@ export class MemorySessionStore implements SessionStore {
 
   async writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    this.#compaction = { ...compaction };
+    this.#compaction = compactionRecord(compaction);
   }
 }
 
 /** Validates a stored compaction against the transcript it indexes. */
 export function parseCompaction(value: unknown, transcript: readonly Message[]): Compaction {
+  return compactionRecord(value, transcript);
+}
+
+function compactionRecord(value: unknown, transcript?: readonly Message[]): Compaction {
   const fail = (reason: string): never => {
     throw new TokenfoldError('invalid_compaction', `Invalid compaction: ${reason}.`);
   };
@@ -96,26 +107,30 @@ export function parseCompaction(value: unknown, transcript: readonly Message[]):
     typeof firstKept !== 'number' ||
     !Number.isSafeInteger(firstKept) ||
     firstKept < 1 ||
-    firstKept > transcript.length
+    (transcript !== undefined && firstKept > transcript.length)
   ) {
     fail('firstKept does not match the transcript');
   }
-  if (transcript[firstKept as number]?.role === 'tool')
+  if (transcript?.[firstKept as number]?.role === 'tool')
     fail('it splits a tool call from its result');
-  if (typeof tokensBefore !== 'number' || !Number.isSafeInteger(tokensBefore) || tokensBefore < 0)
+  if (
+    typeof tokensBefore !== 'number' ||
+    !Number.isSafeInteger(Math.ceil(tokensBefore)) ||
+    tokensBefore < 0
+  )
     fail('bad token count');
   if (
     typeof madeAt !== 'number' ||
     !Number.isSafeInteger(madeAt) ||
     madeAt < (firstKept as number) ||
-    madeAt > transcript.length
+    (transcript !== undefined && madeAt > transcript.length)
   ) {
     fail('madeAt does not match the transcript');
   }
   return {
     summary: summary as string,
     firstKept: firstKept as number,
-    tokensBefore: tokensBefore as number,
+    tokensBefore: Math.ceil(tokensBefore as number),
     madeAt: madeAt as number,
   };
 }

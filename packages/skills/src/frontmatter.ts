@@ -1,3 +1,4 @@
+import { requireInteger } from '@tokenfold/util';
 import type { Diagnostic, Frontmatter, FrontmatterValue } from './types.ts';
 
 export interface FrontmatterLimits {
@@ -47,17 +48,9 @@ export class FrontmatterParser {
   readonly maxItems: number;
 
   constructor(limits: FrontmatterLimits = {}) {
-    this.maxChars = limits.maxChars ?? 64 * 1024;
-    this.maxKeys = limits.maxKeys ?? 128;
-    this.maxItems = limits.maxItems ?? 256;
-    for (const [name, value] of [
-      ['maxChars', this.maxChars],
-      ['maxKeys', this.maxKeys],
-      ['maxItems', this.maxItems],
-    ] as const) {
-      if (!Number.isSafeInteger(value) || value < 1)
-        throw new RangeError(`${name} must be a positive integer.`);
-    }
+    this.maxChars = requireInteger(limits.maxChars ?? 64 * 1024, 'maxChars', { min: 1 });
+    this.maxKeys = requireInteger(limits.maxKeys ?? 128, 'maxKeys', { min: 1 });
+    this.maxItems = requireInteger(limits.maxItems ?? 256, 'maxItems', { min: 1 });
   }
 
   parse(text: string): ParsedSkillMarkdown {

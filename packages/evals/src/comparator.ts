@@ -4,18 +4,33 @@ interface CaseTally {
   passes: number;
   trials: number;
   errors: number;
+  rounds: Set<number>;
 }
 
 function tally(results: readonly TrialResult[]): Map<string, CaseTally> {
   const byCase = new Map<string, CaseTally>();
   for (const r of results) {
-    const t = byCase.get(r.caseId) ?? { passes: 0, trials: 0, errors: 0 };
+    const t = byCase.get(r.caseId) ?? {
+      passes: 0,
+      trials: 0,
+      errors: 0,
+      rounds: new Set<number>(),
+    };
     t.trials++;
+    t.rounds.add(r.trial);
     if (r.passed) t.passes++;
     if (r.error !== undefined) t.errors++;
     byCase.set(r.caseId, t);
   }
   return byCase;
+}
+
+function completeRepeats(t: CaseTally, expected: number): boolean {
+  if (t.errors > 0 || t.trials !== expected || t.rounds.size !== t.trials) return false;
+  for (const round of t.rounds) {
+    if (!Number.isInteger(round) || round < 0 || round >= t.trials) return false;
+  }
+  return true;
 }
 
 const rate = (t: CaseTally | undefined): number | null =>
@@ -35,8 +50,23 @@ export class Comparator {
       blocked.push(`different suites: ${control.suite} and ${treatment.suite}`);
     if (control.casesDigest !== treatment.casesDigest)
       blocked.push('the reports ran different cases');
+    const sameCases = blocked.length === 0;
     const c = tally(control.results);
     const t = tally(treatment.results);
+    for (const [report, tallies] of [
+      [control, c],
+      [treatment, t],
+    ] as const) {
+      if (
+        report.trials !== report.results.length ||
+        report.cases !== tallies.size ||
+        tallies.size === 0
+      )
+        blocked.push(`incomplete result counts for arm ${report.arm}`);
+    }
+    let expected = 0;
+    for (const arm of [c, t])
+      for (const entry of arm.values()) expected = Math.max(expected, entry.trials);
     const ids = [...new Set([...c.keys(), ...t.keys()])].sort();
     const cases: CaseComparison[] = [];
     const newlyFailing: string[] = [];
@@ -52,11 +82,12 @@ export class Comparator {
       const tr = rate(tt);
       const flags: Flag[] = [];
       const incomplete =
+        !sameCases ||
         ct === undefined ||
         tt === undefined ||
         ct.trials !== tt.trials ||
-        ct.errors > 0 ||
-        tt.errors > 0;
+        !completeRepeats(ct, expected) ||
+        !completeRepeats(tt, expected);
       if (incomplete) {
         flags.push('incomplete');
         blocked.push(`case ${id} is incomplete`);
@@ -70,9 +101,9 @@ export class Comparator {
         if (cr !== 1) controlAll = false;
         if (tr !== 1) treatmentAll = false;
       }
-      if (cr !== null && tr !== null) {
-        if (cr >= 0.5 && tr < 0.5) newlyFailing.push(id);
-        if (cr < 0.5 && tr >= 0.5) newlyPassing.push(id);
+      if (delta !== null && cr !== null && tr !== null) {
+        if (cr > 0.5 && tr < 0.5) newlyFailing.push(id);
+        if (cr < 0.5 && tr > 0.5) newlyPassing.push(id);
       }
       cases.push({ caseId: id, control: cr, treatment: tr, delta, flags });
     }
@@ -81,8 +112,8 @@ export class Comparator {
     if (blocked.length > 0) flags.add('incomplete');
     if (lift !== null && lift === 0) flags.add('no-lift');
     if (lift !== null && lift < 0) flags.add('negative');
-    if (complete > 0 && controlAll) flags.add('control-saturated');
-    if (complete > 0 && treatmentAll) flags.add('treatment-saturated');
+    if (lift !== null && controlAll) flags.add('control-saturated');
+    if (lift !== null && treatmentAll) flags.add('treatment-saturated');
     if (cases.some((x) => x.flags.includes('flaky'))) flags.add('flaky');
     return {
       control: control.arm,

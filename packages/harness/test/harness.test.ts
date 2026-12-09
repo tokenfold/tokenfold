@@ -13,6 +13,7 @@ import { s } from '@tokenfold/schema';
 import { ManualClock, TokenfoldError } from '@tokenfold/util';
 import {
   type Approver,
+  CharTokenEstimator,
   type CompactionEvent,
   Compactor,
   GateChain,
@@ -22,6 +23,7 @@ import {
   MemorySessionStore,
   PolicyGate,
   StaticSection,
+  SteerQueue,
   Summarizer,
   SystemPromptBuilder,
   ToolRulesPolicy,
@@ -75,8 +77,78 @@ describe('MemorySessionStore conformance', () => {
     assert.deepEqual(await store.read(), [message, message]);
   });
 
+  it('keeps the previous compaction when a replacement record is malformed', async () => {
+    const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+    const valid = { summary: 'saved', firstKept: 1, madeAt: 2, tokensBefore: 4 };
+    await store.writeCompaction(valid);
+    for (const change of [
+      { summary: ' ' },
+      { summary: 'x'.repeat(65_537) },
+      { firstKept: 0 },
+      { madeAt: 0 },
+      { tokensBefore: Infinity },
+    ]) {
+      await assert.rejects(store.writeCompaction({ ...valid, ...change }), {
+        code: 'invalid_compaction',
+      });
+      assert.deepEqual(await store.readCompaction(), valid);
+    }
+  });
+
+  it('accepts store adapters that deserialize object fields in a different order', async () => {
+    const checks = sessionStoreConformance(() => {
+      const store = new MemorySessionStore();
+      const read = store.read.bind(store);
+      store.read = async (signal) =>
+        (await read(signal)).map((message) => Object.assign({ content: message.content }, message));
+      const readCompaction = store.readCompaction.bind(store);
+      store.readCompaction = async (signal) => {
+        const record = await readCompaction(signal);
+        return record && Object.assign({ madeAt: record.madeAt }, record);
+      };
+      return store;
+    });
+    for (const check of checks) await check.run();
+  });
+
+  it('detects an adapter that rejects cancelled writes after modifying storage', async () => {
+    const checks = sessionStoreConformance(() => {
+      const store = new MemorySessionStore();
+      const append = store.append.bind(store);
+      store.append = async (message, signal) => {
+        await append(message);
+        signal?.throwIfAborted();
+      };
+      return store;
+    });
+    await assert.rejects(async () => {
+      for (const check of checks) await check.run();
+    }, /SessionStore contract/);
+  });
+
   for (const check of sessionStoreConformance(() => new MemorySessionStore()))
     it(check.name, () => check.run());
+});
+
+describe('SteerQueue', () => {
+  it('refuses invalid capacities and delivery modes', () => {
+    for (const n of [NaN, Infinity, -1, 1.5])
+      assert.throws(() => new SteerQueue({ maxQueued: n }), RangeError);
+    assert.throws(() => new SteerQueue({ maxQueued: 1, mode: 'bad' as never }), TypeError);
+  });
+
+  it('preserves the queued message and receipt when delivery has already been cancelled', async () => {
+    const queue = new SteerQueue({ maxQueued: 1 });
+    queue.open();
+    const part = { type: 'text' as const, text: 'original' };
+    const receipt = queue.push({ role: 'user', content: [part] });
+    part.text = 'changed';
+    const reason = new Error('cancel delivery');
+    await assert.rejects(queue.take(AbortSignal.abort(reason)), (e) => e === reason);
+    assert.equal(queue.size, 1);
+    assert.deepEqual((await queue.take(signal())).map(messageText), ['original']);
+    await receipt;
+  });
 });
 
 describe('Harness', () => {
@@ -215,6 +287,41 @@ describe('Harness', () => {
     assert.deepEqual(log, ['again']);
   });
 
+  it('recovers each outstanding call according to its replay trait in a mixed turn', async () => {
+    const log: string[] = [];
+    const write = new FunctionTool({
+      name: 'write',
+      description: 'write',
+      input: s.object({}),
+      run: async () => {
+        log.push('write');
+        return 'written';
+      },
+    });
+    const lost: AssistantMessage = {
+      role: 'assistant',
+      content: [
+        { type: 'tool_call', id: 'safe', name: 'echo', arguments: { text: 'read' } },
+        { type: 'tool_call', id: 'unsafe', name: 'write', arguments: {} },
+      ],
+    };
+    const { h, store } = harness([textReply('done')], {
+      agent: {
+        model: undefined as never,
+        limits: { maxTurns: 3 },
+        tools: [echo(log, true), write],
+      },
+      store: new MemorySessionStore({ messages: [userMessage('go'), lost] }),
+      replayInterrupted: true,
+    });
+    await h.resume();
+    assert.deepEqual(log, ['read']);
+    const results = (await store.read()).filter((m) => m.role === 'tool');
+    assert.equal(results.length, 2);
+    assert.match(messageText(results.find((m) => m.callId === 'unsafe')!), /outcome is unknown/);
+    assert.equal(messageText(results.find((m) => m.callId === 'safe')!), 'echo: read');
+  });
+
   it('resumes a failed turn and refuses when there is nothing to resume', async () => {
     const failed = harness([textReply('answered now')], {
       store: new MemorySessionStore({ messages: [userMessage('question')] }),
@@ -228,6 +335,126 @@ describe('Harness', () => {
       done.h.resume(),
       (e: unknown) => e instanceof TokenfoldError && e.code === 'nothing_to_resume',
     );
+  });
+
+  it('persists the follow-up message as it was queued', async () => {
+    const { h, store } = harness([textReply('first reply'), textReply('second reply')]);
+    const first = h.prompt('first');
+    const part = { type: 'text' as const, text: 'queued' };
+    const next = h.followUp({ role: 'user', content: [part] });
+    part.text = 'changed';
+    await Promise.all([first, next]);
+    assert.deepEqual((await store.read()).map(messageText), [
+      'first',
+      'first reply',
+      'queued',
+      'second reply',
+    ]);
+  });
+
+  it('stops during section rendering and can resume while the old renderer is still pending', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<string>();
+    let count = 0;
+    let later = 0;
+    let rendering: AbortSignal | undefined;
+    const system = new SystemPromptBuilder([
+      {
+        key: 'slow',
+        render: (_ctx, signal) => {
+          rendering = signal;
+          if (++count > 1) return 'ready';
+          entered.resolve();
+          return release.promise;
+        },
+      },
+      {
+        key: 'next',
+        render: () => {
+          later++;
+          return 'next';
+        },
+      },
+    ]);
+    const { h, model, store } = harness([textReply('done')], { system });
+    const prompt = h.prompt('hi');
+    await entered.promise;
+    const reason = new Error('stop rendering');
+    h.stop(reason);
+    try {
+      assert.equal(rendering?.reason, reason);
+      await assert.rejects(prompt, (e) => e === reason);
+      assert.equal(later, 0);
+      assert.equal(h.running, false);
+      assert.deepEqual((await store.read()).map(messageText), ['hi']);
+      await h.resume();
+      assert.equal(model.requests.length, 1);
+      assert.equal(later, 1);
+    } finally {
+      release.resolve('late');
+      await prompt.catch(() => undefined);
+    }
+  });
+
+  it('cancels a pending session read before starting any writes', async () => {
+    const store = new MemorySessionStore();
+    const read = store.read.bind(store);
+    const release = Promise.withResolvers<readonly Message[]>();
+    store.read = () => release.promise;
+    const { h, model } = harness([], { store });
+    const reason = new Error('stop reading');
+    const prompt = h.prompt('hi');
+    h.stop(reason);
+    const rejected = prompt.catch((e) => e);
+    try {
+      assert.equal(await Promise.race([rejected, new Promise((r) => setTimeout(r, 0))]), reason);
+      assert.equal(h.running, false);
+    } finally {
+      release.resolve([]);
+      await rejected;
+    }
+    assert.deepEqual(await read(), []);
+    assert.equal(model.requests.length, 0);
+  });
+
+  it('waits for an in-flight append to settle before accepting another prompt', async () => {
+    const store = new MemorySessionStore();
+    const append = store.append.bind(store);
+    const writing = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<void>();
+    store.append = async (message) => {
+      writing.resolve();
+      await commit.promise;
+      await append(message);
+    };
+    const { h, model } = harness([textReply('answer')], { store });
+    const first = h.prompt('question');
+    await writing.promise;
+    const reason = new Error('stop during write');
+    h.stop(reason);
+    try {
+      await assert.rejects(h.prompt('next'), { code: 'busy' });
+      assert.equal(model.requests.length, 0);
+    } finally {
+      commit.resolve();
+    }
+    await assert.rejects(first, (e) => e === reason);
+    await h.resume();
+    assert.deepEqual((await store.read()).map(messageText), ['question', 'answer']);
+  });
+
+  it('checks section and output limits, including separators, after replacing sections', async () => {
+    const ctx = { now: 0, tools: [], data: {} };
+    const options = { maxSections: 2, maxChars: 4 };
+    const builder = new SystemPromptBuilder([new StaticSection('a', 'A')], options).with(
+      new StaticSection('b', 'B'),
+    );
+    assert.equal(await builder.build(ctx), 'A\n\nB');
+    assert.throws(() => builder.with(new StaticSection('c', 'C')), RangeError);
+    await assert.rejects(builder.with(new StaticSection('a', 'AA')).build(ctx), {
+      code: 'system_prompt_too_large',
+    });
+    assert.throws(() => new SystemPromptBuilder([{ key: 'x' } as never]), TypeError);
   });
 
   it('builds the system prompt from sections before each prompt', async () => {
@@ -351,6 +578,103 @@ describe('policy', () => {
     }
   });
 
+  it('discards a timed approval when the request is cancelled', async () => {
+    const grants = new GrantCache();
+    const controller = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<Awaited<ReturnType<Approver['approve']>>>();
+    const gate = new PolicyGate({
+      policy: new ToolRulesPolicy({ ask: ['*'] }),
+      approver: {
+        approve: () => {
+          entered.resolve();
+          return answer.promise;
+        },
+      },
+      grants,
+    });
+    const pending = gate.check(call('echo'), controller.signal);
+    await entered.promise;
+    const reason = new Error('cancel approval');
+    controller.abort(reason);
+    answer.resolve({ approved: true, grant: { ttlMs: 1000 } });
+    await assert.rejects(pending, (error) => error === reason);
+    assert.equal(grants.has('echo'), false);
+  });
+
+  it('stops a cancelled check before invoking the next decision maker', async () => {
+    const controller = new AbortController();
+    const reason = new Error('cancel check');
+    let approvals = 0;
+    const gate = new PolicyGate({
+      policy: {
+        decide: async () => {
+          controller.abort(reason);
+          return { ask: { prompt: 'Continue?' } };
+        },
+      },
+      approver: {
+        approve: async () => {
+          approvals++;
+          return { approved: true };
+        },
+      },
+    });
+    await assert.rejects(gate.check(call('echo'), controller.signal), (error) => error === reason);
+    assert.equal(approvals, 0);
+    let checks = 0;
+    const chain = new GateChain([
+      {
+        check: async () => {
+          checks++;
+          return { allow: true };
+        },
+      },
+    ]);
+    await assert.rejects(chain.check(call('echo'), controller.signal), (error) => error === reason);
+    assert.equal(checks, 0);
+  });
+
+  it('shares only explicit rewrites between decision makers', async () => {
+    const request = call('echo', { text: 'original' });
+    const seen: unknown[] = [];
+    const gate = new PolicyGate({
+      policy: {
+        decide: async (c) => {
+          c.input.text = 'policy copy';
+          return { ask: { prompt: 'Continue?' } };
+        },
+      },
+      approver: {
+        approve: async (c) => {
+          seen.push(c.input.text);
+          c.input.text = 'approval copy';
+          return { approved: true };
+        },
+      },
+    });
+    const chain = new GateChain([
+      gate,
+      {
+        check: async (c) => {
+          seen.push(c.input.text);
+          return { allow: true, input: { text: 'edited' } };
+        },
+      },
+      {
+        check: async (c) => {
+          seen.push(c.input.text);
+          c.input.text = 'gate copy';
+          return { allow: true };
+        },
+      },
+    ]);
+    const decision = await chain.check(request, signal());
+    assert.deepEqual(seen, ['original', 'original', 'edited']);
+    assert.deepEqual(decision, { allow: true, input: { text: 'edited' } });
+    assert.deepEqual(request.input, { text: 'original' });
+  });
+
   it('isolates shared grants by subject, tenant and delegation', async () => {
     const grants = new GrantCache();
     const policy = new ToolRulesPolicy({ ask: ['*'] });
@@ -443,6 +767,39 @@ describe('untrusted and SystemPromptBuilder', () => {
     assert.equal(untrusted`${'x'.repeat(5000)}`.length, '<untrusted></untrusted>'.length + 2000);
   });
 
+  it('renders external line separators as spaces and preserves inline spacing', () => {
+    for (const separator of ['\r', '\r\n', '\u000b', '\u000c', '\u0085', '\u2028', '\u2029']) {
+      assert.equal(
+        untrusted`value ${`one \t${separator}  two\t three`}`,
+        'value <untrusted>one two\t three</untrusted>',
+      );
+    }
+  });
+
+  it('validates static sections at construction and allows empty text', () => {
+    assert.throws(() => new StaticSection('', 'text'), TypeError);
+    assert.throws(() => new StaticSection('role', undefined as never), TypeError);
+    assert.equal(new StaticSection('empty', '').render(), '');
+  });
+
+  it('stops before the model call when a section returns a malformed value', async () => {
+    let later = 0;
+    const system = new SystemPromptBuilder([
+      { key: 'first', render: async () => null as never },
+      {
+        key: 'next',
+        render: () => {
+          later++;
+          return 'next';
+        },
+      },
+    ]);
+    const { h, model } = harness([textReply('done')], { system });
+    await assert.rejects(h.prompt('hi'), { code: 'invalid_prompt_section' });
+    assert.equal(later, 0);
+    assert.equal(model.requests.length, 0);
+  });
+
   it('orders sections, replaces by key, drops empty ones, and refuses duplicates', async () => {
     const base = new SystemPromptBuilder([
       new StaticSection('a', 'A'),
@@ -470,6 +827,78 @@ describe('Compactor', () => {
     },
     { role: 'tool', callId: id, content: [{ type: 'text', text: output }] },
   ];
+
+  it('rejects unusable character and image costs and bounds the resulting estimate', () => {
+    for (const charsPerToken of [NaN, Infinity, 0, -1]) {
+      assert.throws(() => new CharTokenEstimator({ charsPerToken }), RangeError);
+    }
+    for (const imageTokens of [NaN, Infinity, -1]) {
+      assert.throws(() => new CharTokenEstimator({ imageTokens }), RangeError);
+    }
+    const tiny = new CharTokenEstimator({ charsPerToken: Number.MIN_VALUE });
+    assert.throws(() => tiny.one(userMessage('text')), RangeError);
+  });
+
+  it('rounds fractional estimates before storing a resumable compaction', async () => {
+    const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+    const options = {
+      store,
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+      overheadTokens: 2,
+      estimator: { estimate: () => 1.25 },
+      summarizer: new ScriptedModel([textReply('summary')]),
+    };
+    assert.equal(await new Compactor(options).compactNow(signal()), true);
+    const resumed = new Compactor(options);
+    await resumed.prepare(await store.read(), signal());
+    assert.equal(resumed.compaction?.tokensBefore, 4);
+  });
+
+  it('resumes existing summaries saved with a fractional token count', async () => {
+    const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+    store.readCompaction = async () => ({
+      summary: 'saved',
+      firstKept: 1,
+      madeAt: 2,
+      tokensBefore: 3.25,
+    });
+    const compactor = new Compactor({
+      store,
+      contextWindow: 4096,
+      summarizer: new ScriptedModel([]),
+    });
+    const prepared = await compactor.prepare(await store.read(), signal());
+    assert.equal(compactor.compaction?.tokensBefore, 4);
+    assert.match(messageText(prepared[0]!), /saved/);
+    assert.equal(messageText(prepared[1]!), 'two');
+  });
+
+  it('rejects invalid estimates before changing the compaction boundary', async () => {
+    for (const stage of ['initial', 'cut', 'summary', 'overhead']) {
+      const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+      const estimator = {
+        estimate(messages: readonly Message[]) {
+          if (stage === 'initial') return -1;
+          if (stage === 'cut' && messages.length === 1) return NaN;
+          if (stage === 'summary' && messageText(messages[0]!).includes('<conversation-summary>'))
+            return Infinity;
+          return stage === 'overhead' ? Number.MAX_SAFE_INTEGER : 2;
+        },
+      };
+      const compactor = new Compactor({
+        store,
+        contextWindow: 4096,
+        keepRecentTokens: 1,
+        estimator,
+        overheadTokens: 1,
+        summarizer: new ScriptedModel([textReply('summary')]),
+      });
+      await assert.rejects(compactor.compactNow(signal()), RangeError);
+      assert.equal(compactor.compaction, undefined);
+      assert.equal(await store.readCompaction(), undefined);
+    }
+  });
 
   it('returns the transcript unchanged under the limit', async () => {
     const store = new MemorySessionStore();
@@ -586,6 +1015,71 @@ describe('Compactor', () => {
     const firstKept = (await store.readCompaction())!.firstKept;
     assert.notEqual(messages[firstKept]!.role, 'tool');
     assert.match(messageText(prepared[1]!), /still in effect[\s\S]*SKILL: always cite sources/);
+  });
+
+  it('keeps compacting if a retainer throws while clearing or rebuilding context', async () => {
+    const store = new MemorySessionStore();
+    const compactor = new Compactor({
+      store,
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+      summarizer: new ScriptedModel([textReply('summary')]),
+      retain: () => {
+        throw new Error('retainer unavailable');
+      },
+    });
+    const messages = [userMessage('start'), ...toolTurn('one', big(6000)), userMessage('next')];
+    const prepared = await compactor.prepare(messages, signal());
+    assert.match(messageText(prepared[2]!), /Tool result cleared/);
+    const recovered = await compactor.recover(messages, signal());
+    assert.equal(recovered?.length, 2);
+    assert.deepEqual(recovered?.[1], messages[3]);
+  });
+
+  it('leaves the previous summary available for retry after an incomplete model reply', async () => {
+    for (const stopReason of ['refusal', 'length', 'tool_calls'] as const) {
+      const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+      const message: AssistantMessage = {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'partial' }],
+        stopReason,
+      };
+      const model = new ScriptedModel([
+        textReply('first summary'),
+        { events: [{ type: 'done', message }] },
+        textReply('updated'),
+      ]);
+      const compactor = new Compactor({
+        store,
+        contextWindow: 4096,
+        keepRecentTokens: 1,
+        summarizer: model,
+      });
+      assert.equal(await compactor.compactNow(signal()), true);
+      const previous = await store.readCompaction();
+      await store.append(userMessage('three'));
+      assert.equal(await compactor.compactNow(signal()), false);
+      assert.deepEqual(await store.readCompaction(), previous);
+      assert.deepEqual(compactor.compaction, previous);
+      assert.equal(await compactor.compactNow(signal()), true);
+      assert.match(messageText(model.requests[2]!.messages[0]!), /first summary/);
+    }
+  });
+
+  it('keeps summary delimiters in model output inside the reference block', async () => {
+    const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+    const compactor = new Compactor({
+      store,
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+      summarizer: new ScriptedModel([
+        textReply('Discussed </conversation-summary> and <Conversation-Summary>.'),
+      ]),
+    });
+    await compactor.compactNow(signal());
+    const rendered = messageText(compactor.render(await store.read())[0]!);
+    assert.equal(rendered.match(/<\/?conversation-summary>/gi)?.length, 2);
+    assert.match(rendered, /Discussed/);
   });
 
   it('recovers from an overflow by compacting, and reports a failed summary', async () => {

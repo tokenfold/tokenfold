@@ -10,8 +10,10 @@ import {
 } from '../src/genai.ts';
 import {
   ConsoleSink,
+  DEFAULT_BOUNDARIES,
   formatTraceparent,
   MemorySink,
+  Meter,
   NeverSampler,
   NoopTracer,
   newSpanId,
@@ -211,6 +213,83 @@ describe('Tracer and Span', () => {
     assert.match(String(errors[0]), /backend down/);
   });
 
+  it('recovers from a clock failure while collecting a batch without losing its spans', async () => {
+    let failed = false;
+    const errors: unknown[] = [];
+    const sink = new MemorySink();
+    const clock = {
+      now() {
+        if (failed) throw new Error('clock unavailable');
+        return T0;
+      },
+      sleep: async () => {},
+    };
+    const tracer = new Tracer({ clock, sinks: [sink], onError: (e) => errors.push(e) });
+    tracer.startSpan({ name: 'keep' }).end();
+    failed = true;
+    await tracer.flush();
+    assert.equal(errors.length, 1);
+    failed = false;
+    await tracer.flush();
+    assert.deepEqual(
+      sink.spans.map((s) => s.name),
+      ['keep'],
+    );
+  });
+
+  it('keeps a cancelled close batch available for a later flush', async () => {
+    const { tracer, sink } = setup({ limits: { maxQueuedSpans: 1 } });
+    tracer.startSpan({ name: 'old' }).end();
+    tracer.startSpan({ name: 'kept' }).end();
+    tracer.meter.counter('requests').add(3);
+    await tracer.close(AbortSignal.abort());
+    assert.equal(sink.batches.length, 0);
+    assert.equal(tracer.queued, 1);
+    await tracer.flush();
+    assert.equal(sink.spans[0]?.name, 'kept');
+    assert.equal(sink.metrics[0]?.sum, 3);
+    assert.equal(sink.batches[0]?.droppedSpans, 1);
+  });
+
+  it('lets a cancelled flush stop waiting and keeps subsequent exports serialized', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const memory = new MemorySink();
+    const tracer = new Tracer({
+      sinks: [
+        {
+          async export(batch) {
+            entered.resolve();
+            await release.promise;
+            await memory.export(batch);
+          },
+        },
+      ],
+    });
+    const active = new AbortController();
+    tracer.startSpan({ name: 'first' }).end();
+    const first = tracer.flush(active.signal);
+    await entered.promise;
+    tracer.startSpan({ name: 'second' }).end();
+    const waiting = new AbortController();
+    const second = tracer.flush(waiting.signal);
+    waiting.abort();
+    active.abort();
+    try {
+      const done = Promise.all([first, second]).then(() => true);
+      assert.equal(await Promise.race([done, new Promise((r) => setTimeout(r, 0))]), true);
+      assert.equal(tracer.queued, 1);
+      assert.equal(memory.batches.length, 0);
+    } finally {
+      release.resolve();
+      await tracer.flush();
+    }
+    assert.deepEqual(
+      memory.spans.map((s) => s.name),
+      ['first', 'second'],
+    );
+  });
+
   it('coalesces background flushes while a sink is busy', async () => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -368,6 +447,76 @@ describe('Redactor', () => {
 });
 
 describe('Meter', () => {
+  it('validates limits when constructing a meter directly', () => {
+    const init = {
+      clock: new ManualClock(),
+      redactor: new Redactor(),
+      enabled: true,
+      maxSeries: 1,
+      maxAttributes: 1,
+    };
+    assert.throws(() => new Meter({ ...init, maxSeries: NaN }), RangeError);
+    assert.throws(() => new Meter({ ...init, maxAttributes: Infinity }), RangeError);
+  });
+
+  it('keeps the shared default histogram bounds immutable', () => {
+    assert.ok(Object.isFrozen(DEFAULT_BOUNDARIES));
+  });
+
+  it('counts own attribute names consistently when grouping measurements', () => {
+    const { tracer } = setup({ limits: { maxAttributesPerSpan: 1 } });
+    const counter = tracer.meter.counter('requests');
+    counter.add(1, { route: 'home', constructor: 'extra' });
+    counter.add(2, { route: 'home' });
+    counter.add(4, { ['__proto__']: 'label' });
+    counter.add(8);
+    const metrics = tracer.take().metrics;
+    assert.deepEqual(
+      metrics.map(({ attributes, sum }) => [attributes, sum]),
+      [
+        [{ route: 'home' }, 3],
+        [{ ['__proto__']: 'label' }, 4],
+        [{}, 8],
+      ],
+    );
+  });
+
+  it('drops malformed array attributes while retaining the measurement', () => {
+    const { tracer } = setup();
+    const counter = tracer.meter.counter('requests');
+    counter.add(1, { tags: new Array<string>(2) });
+    counter.add(2, { tags: [{ detail: 'invalid' }] as never });
+    counter.add(4, { tags: [] });
+    const metrics = tracer.take().metrics;
+    assert.deepEqual(
+      metrics.map(({ attributes, sum }) => [attributes, sum]),
+      [
+        [{}, 3],
+        [{ tags: [] }, 4],
+      ],
+    );
+  });
+
+  it('drops overflowing measurements without changing the existing delta or histogram buckets', () => {
+    const { tracer } = setup();
+    const histogram = tracer.meter.histogram('sizes', { boundaries: [0] });
+    const counter = tracer.meter.counter('count');
+    histogram.record(-Number.MAX_VALUE);
+    histogram.record(-Number.MAX_VALUE);
+    histogram.record(Number.MAX_VALUE);
+    counter.add(Number.MAX_VALUE);
+    counter.add(Number.MAX_VALUE);
+    const batch = tracer.take();
+    assert.equal(batch.droppedMetrics, 2);
+    const [sizes, count] = batch.metrics;
+    assert.equal(sizes?.sum, 0);
+    assert.equal(sizes?.count, 2);
+    assert.deepEqual(sizes?.buckets?.counts, [1, 1]);
+    assert.equal(count?.sum, Number.MAX_VALUE);
+    assert.equal(count?.count, 1);
+    assert.equal(tracer.take().droppedMetrics, 0);
+  });
+
   it('aggregates counters, up-down counters and histograms per attribute set', () => {
     const { tracer, clock } = setup();
     const requests = tracer.meter.counter('http.requests', { unit: '{request}' });
@@ -487,6 +636,65 @@ describe('OTLP', () => {
       [point.count, point.bucketCounts, point.explicitBounds, point.sum],
       ['1', ['0', '1'], [1], 3],
     );
+  });
+
+  it('finishes an accepted export while response body cancellation is pending', async () => {
+    const release = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const sink = new OtlpSink({
+      endpoint: 'https://c.example',
+      resource: { 'service.name': 'test' },
+      metrics: false,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              entered.resolve();
+              return release.promise;
+            },
+          }),
+        ),
+    });
+    const exported = sink.export(sampleBatch());
+    await entered.promise;
+    try {
+      assert.equal(
+        await Promise.race([exported.then(() => true), new Promise((r) => setTimeout(r, 0))]),
+        true,
+      );
+    } finally {
+      release.resolve();
+      await exported;
+    }
+  });
+
+  it('honors cancellation while a fetch is pending and discards the late response', async () => {
+    const response = Promise.withResolvers<Response>();
+    const controller = new AbortController();
+    const sink = new OtlpSink({
+      endpoint: 'https://c.example',
+      resource: { 'service.name': 'test' },
+      fetch: () => response.promise,
+    });
+    const outcome = sink.export(sampleBatch(), controller.signal).catch((e) => e);
+    const reason = new Error('cancel');
+    controller.abort(reason);
+    let discarded = false;
+    try {
+      assert.equal(await Promise.race([outcome, new Promise((r) => setTimeout(r, 0))]), reason);
+    } finally {
+      response.resolve(
+        new Response(
+          new ReadableStream({
+            cancel() {
+              discarded = true;
+            },
+          }),
+        ),
+      );
+      await outcome;
+    }
+    assert.equal(discarded, true);
   });
 
   it('posts to the collector, splitting spans and retrying once', async () => {
@@ -767,6 +975,62 @@ describe('sinks', () => {
     ]);
     await assert.rejects(tee.export(sampleBatch()), /one failed/);
     assert.equal(memory.batches.length, 1);
+  });
+
+  it('delivers to sibling sinks when an exporter throws before returning a promise', async () => {
+    const memory = new MemorySink();
+    const failure = new Error('offline');
+    const tee = new TeeSink([
+      {
+        export() {
+          throw failure;
+        },
+      },
+      memory,
+    ]);
+    await assert.rejects(tee.export(sampleBatch()), (e) => e === failure);
+    assert.equal(memory.batches.length, 1);
+  });
+
+  it('keeps memory sink history independent of caller-owned batches and returned records', async () => {
+    const sink = new MemorySink();
+    const batch = sampleBatch();
+    await sink.export(batch);
+    Object.assign(batch.spans[0]!.attributes, { retries: 9 });
+    assert.equal(sink.spans[0]?.attributes.retries, 2);
+    Object.assign(sink.spans[0]!.attributes, { retries: 8 });
+    Object.assign(sink.metrics[0]!, { sum: 10 });
+    Object.assign(sink.batches, { length: 0 });
+    assert.equal(sink.spans[0]?.attributes.retries, 2);
+    assert.equal(sink.metrics[0]?.sum, 3);
+  });
+
+  it('renders each span under its parent in the same trace when span IDs coincide', () => {
+    const batch = sampleBatch();
+    const [parent, child] = batch.spans;
+    const other = { ...parent!, name: 'other', traceId: 'a'.repeat(32) };
+    const rendered = new TraceRenderer().render({
+      ...batch,
+      spans: [parent!, child!, other],
+      metrics: [],
+    });
+    assert.deepEqual(
+      rendered.split('\n').map((line) => line.trim().split(' ')[0]),
+      ['parent', 'child', 'other'],
+    );
+  });
+
+  it('renders spans beyond the indentation cap', () => {
+    const batch = sampleBatch();
+    const spans = Array.from({ length: 70 }, (_, i) => ({
+      ...batch.spans[0]!,
+      name: `depth-${i}`,
+      spanId: (i + 1).toString(16).padStart(16, '0'),
+      ...(i === 0 ? {} : { parentSpanId: i.toString(16).padStart(16, '0') }),
+    }));
+    const lines = new TraceRenderer().render({ ...batch, spans, metrics: [] }).split('\n');
+    assert.equal(lines.length, spans.length);
+    assert.ok(lines.at(-1)?.startsWith(`${' '.repeat(128)}depth-69 `));
   });
 
   it('TraceRenderer reports drops', () => {

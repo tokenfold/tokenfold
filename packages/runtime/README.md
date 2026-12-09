@@ -88,8 +88,7 @@ operation seed in milliseconds since the Unix epoch. Replaying the same operatio
 the script the same clock and random seed. The deadline uses the host clock.
 
 `ScriptEngine` is the interface a sandbox implements. `@tokenfold/quickjs` provides one.
-The `/testing` entry exports `FakeScriptEngine`, which runs registered test functions. Pass the
-same `clock` to the tool and the fake when testing deadlines with `ManualClock`. The fake keeps
+The `/testing` entry exports `FakeScriptEngine`, which runs registered test functions. The tool passes its deadline clock to the engine. Use `scriptEngineConformance` from the same entry point to check seeded replay, deadline handling and cancellation. The fake keeps
 its latest 1,000 runs by default. Set `maxRuns` to change that limit.
 
 ## Durable steps
@@ -107,7 +106,17 @@ an explicit retry.
 
 `DurableAgent` runs each prompt as a step over a transcript (the harness `MemorySessionStore` fits).
 Persistent transcripts must implement `appendOnce(operationId, message, signal?)` by committing
-the message and the unique operation ID in the same transaction.
+the message and the unique operation ID in the same transaction. Implement
+the transcript’s `promptLock` across all workers sharing the store. Its `run(name, work, signal)`
+atomically reserves the name before any transcript writes and holds exclusive access until
+`work` settles. Persist the reserved name across crashes and between retries.
+`complete(name, signal)` clears the reservation only when the name matches. The agent calls it
+after the durable step records success, including on replay of a completed step.
+
+The in-memory store uses `MemoryPromptLock` from `@tokenfold/util`. An overlapping attempt
+receives `queue_full`. After a failed attempt, another name receives `prompt_pending`.
+Retry the original name to finish recovery, including after a timeout whose callback succeeded
+later. Prompt names must be unique within a transcript.
 
 - A completed prompt never runs again on replay.
 - The new message is appended exactly once.

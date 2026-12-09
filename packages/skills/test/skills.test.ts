@@ -211,6 +211,34 @@ describe('SkillLoader', () => {
     assert.deepEqual(codes((await loader.load('none')).diagnostics), ['missing_skill_md']);
   });
 
+  it('uses the same source path rules for initial files and later writes', () => {
+    const source = new MemorySkillSource();
+    for (const path of ['', '/absolute']) {
+      assert.throws(() => new MemorySkillSource({ [path]: 'abc' }), TypeError);
+      assert.throws(() => source.write(path, 'abc'), TypeError);
+    }
+  });
+
+  it('applies the total byte limit to single-file skills', async () => {
+    const loader = new SkillLoader({
+      source: new MemorySkillSource({ 'a.md': skillMd('a', 'Test.') }),
+      limits: { totalBytes: 1 },
+    });
+    assert.deepEqual(codes((await loader.loadFile('a.md')).diagnostics), ['skill_too_large']);
+  });
+
+  it('retains loaded file digests when callers edit their map copy', async () => {
+    const loader = new SkillLoader({
+      source: new MemorySkillSource({ 'a/SKILL.md': skillMd('a', 'Test.') }),
+    });
+    const { skill } = await loader.load('a');
+    assert.ok(skill);
+    assert.ok(Object.isFrozen(skill));
+    const files = skill.files;
+    if (files instanceof Map) files.clear();
+    assert.ok(skill.files.has('SKILL.md'));
+  });
+
   it('enforces size and count limits and refuses unsafe paths', async () => {
     const source = new MemorySkillSource({
       'big/SKILL.md': skillMd('big', 'desc', 'x'.repeat(2000)),
@@ -303,6 +331,24 @@ describe('SkillRegistry', () => {
     assert.equal(new SkillRegistry().index(), '');
   });
 
+  it('skips an incomplete root and still discovers later roots', async () => {
+    const source = new MemorySkillSource({
+      'first/a/SKILL.md': skillMd('a', 'First.'),
+      'first/b/SKILL.md': skillMd('b', 'Second.'),
+      'second/c/SKILL.md': skillMd('c', 'Third.'),
+    });
+    const { registry, diagnostics } = await SkillRegistry.discover(
+      new SkillLoader({ source }),
+      ['first', 'second'],
+      { maxPaths: 1 },
+    );
+    assert.deepEqual(
+      registry.list().map((s) => s.name),
+      ['c'],
+    );
+    assert.deepEqual(codes(diagnostics), ['too_many_paths']);
+  });
+
   it('bounds discovery', async () => {
     const { diagnostics } = await SkillRegistry.discover(new SkillLoader({ source }), ['project'], {
       maxPaths: 2,
@@ -370,6 +416,73 @@ describe('bundles', () => {
     assert.match(digest, /^sha256:/);
   });
 
+  it('keeps manifest metadata independent of caller-owned views', async () => {
+    const { source, digest } = await makeBundle();
+    const bundle = await SkillBundle.open(source, 'bundle/manifest.json', { digest });
+    assert.ok(Object.isFrozen(bundle));
+    const initial = structuredClone(bundle.manifest);
+    Object.assign(bundle.manifest.skills[0]!, { description: 'local note' });
+    Object.assign(bundle.list()[0]!.fields, { note: 'local' });
+    assert.deepEqual(bundle.manifest, initial);
+  });
+
+  it('returns verified bytes independently of source buffer reuse', async () => {
+    const { source, digest } = await makeBundle();
+    const read = source.read.bind(source);
+    const shared = await read('bundle/pdf/references/fields.md');
+    source.read = (path, signal) =>
+      path.endsWith('fields.md') ? Promise.resolve(shared) : read(path, signal);
+    const bundle = await SkillBundle.open(source, 'bundle/manifest.json', { digest });
+    const bytes = await bundle.readFile('pdf', 'references/fields.md');
+    shared.fill(0);
+    assert.equal(new TextDecoder().decode(bytes), 'Field guide');
+  });
+
+  it('preserves the cancellation reason during a pending signature read', async () => {
+    const { source } = await makeBundle();
+    const read = source.read.bind(source);
+    const entered = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Uint8Array>();
+    source.read = (path, signal) => {
+      if (!path.endsWith('.sig')) return read(path, signal);
+      entered.resolve();
+      return pending.promise;
+    };
+    const controller = new AbortController();
+    const opening = SkillBundle.open(
+      source,
+      'bundle/manifest.json',
+      { keys: {} },
+      { signal: controller.signal },
+    );
+    await entered.promise;
+    const reason = new Error('cancel');
+    controller.abort(reason);
+    try {
+      assert.equal(
+        await Promise.race([opening.catch((e) => e), new Promise((r) => setTimeout(r, 0))]),
+        reason,
+      );
+    } finally {
+      pending.resolve(new Uint8Array());
+      await opening.catch(() => undefined);
+    }
+  });
+
+  it('enforces file count and cumulative byte limits, counting repeat reads once', async () => {
+    const { source, digest } = await makeBundle();
+    const open = (limits: { files?: number; totalBytes?: number }) =>
+      SkillBundle.open(source, 'bundle/manifest.json', { digest }, { limits });
+    await assert.rejects(open({ files: 0 }), RangeError);
+    await assert.rejects(open({ files: 1 }), { code: 'too_many_files' });
+    const length = (await source.read('bundle/pdf/SKILL.md')).length;
+    const bundle = await open({ totalBytes: length });
+    await Promise.all([bundle.activate('pdf'), bundle.activate('pdf')]);
+    await assert.rejects(bundle.readFile('pdf', 'references/fields.md'), {
+      code: 'skill_too_large',
+    });
+  });
+
   it('opens with a pinned digest and refuses a different one', async () => {
     const { source, digest } = await makeBundle();
     const bundle = await SkillBundle.open(source, 'bundle/manifest.json', { digest });
@@ -392,6 +505,21 @@ describe('bundles', () => {
       SkillBundle.open(source, 'bundle/manifest.json', {}),
       /pinned digest, trusted keys/,
     );
+  });
+
+  it('keeps the supplied verification keys for the duration of an open operation', async () => {
+    const { source, digest } = await makeBundle();
+    const pair = await BundleSigner.generateKeyPair();
+    const signature = await new BundleSigner(pair.privateKey, 'release').sign(digest);
+    source.write('bundle/manifest.json.sig', JSON.stringify(signature));
+    const keys = new Map([['release', pair.publicKey]]);
+    const opening = SkillBundle.open(source, 'bundle/manifest.json', { keys });
+    keys.clear();
+    assert.equal((await opening).digest, digest);
+    keys.get = () => {
+      throw new Error('key store unavailable');
+    };
+    assert.equal(await verifyBundleSignature(signature, digest, keys), false);
   });
 
   it('signs and verifies with Ed25519, refusing a wrong key or tampered signature', async () => {

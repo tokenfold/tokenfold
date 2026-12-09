@@ -37,6 +37,7 @@ export class SystemClock implements Clock {
 
 interface Sleeper {
   readonly at: number;
+  readonly remainder: number;
   readonly resolve: () => void;
 }
 
@@ -63,9 +64,14 @@ export class ManualClock implements Clock {
       return Promise.reject(new RangeError('The sleep deadline must be finite.'));
     if (at === this.#now)
       return Promise.reject(new RangeError('The delay is below the clock precision.'));
+    // FastTwoSum recovers the part of the deadline lost to rounding.
+    const remainder = Math.abs(this.#now) >= ms ? ms - (at - this.#now) : this.#now - (at - ms);
+    if (at === Number.MAX_VALUE && remainder > 0)
+      return Promise.reject(new RangeError('The sleep deadline exceeds the clock range.'));
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const sleeper: Sleeper = {
       at,
+      remainder,
       resolve: () => {
         signal?.removeEventListener('abort', onAbort);
         resolve();
@@ -88,7 +94,9 @@ export class ManualClock implements Clock {
     if (ms > 0 && next === this.#now)
       throw new RangeError('The advance is below the clock precision.');
     this.#now = next;
-    const due = [...this.#sleepers].filter((s) => s.at <= next).sort((a, b) => a.at - b.at);
+    const due = [...this.#sleepers]
+      .filter((s) => s.at < next || (s.at === next && s.remainder <= 0))
+      .sort((a, b) => a.at - b.at || a.remainder - b.remainder);
     for (const sleeper of due) {
       this.#sleepers.delete(sleeper);
       sleeper.resolve();

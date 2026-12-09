@@ -1,4 +1,4 @@
-import type { Json } from '@tokenfold/util';
+import type { Clock, Json } from '@tokenfold/util';
 
 /** What a script can reach: tool calls and printing. Nothing else, unless an engine adds it. */
 export interface ScriptHost {
@@ -11,12 +11,14 @@ export interface ScriptHost {
 }
 
 export interface ScriptRunOptions {
+  /** Clock defining the deadline. Defaults to the system clock. */
+  readonly clock?: Clock;
   /** Epoch milliseconds when the script must stop. */
   readonly deadline: number;
   readonly signal: AbortSignal;
   /** Seed for the script's randomness, so a replayed script behaves the same. */
   readonly seed?: number;
-  /** The time the script sees as its start, for the same reason. */
+  /** Time visible to a seeded script. Defaults to the unsigned 32-bit seed in epoch milliseconds. */
   readonly startedAt?: number;
 }
 

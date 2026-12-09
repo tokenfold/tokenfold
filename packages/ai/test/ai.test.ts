@@ -489,6 +489,85 @@ describe('ChatCompletionsModel', () => {
     assert.match(call?.type === 'tool_call' ? (call.argumentsError ?? '') : '', /not valid JSON/);
   });
 
+  it('checks cancellation between events decoded from a single provider chunk', async () => {
+    const { model } = create(() =>
+      streamResponse(
+        sse([
+          {
+            choices: [
+              {
+                delta: { reasoning_content: 'thinking', content: 'answer' },
+                finish_reason: 'stop',
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+    const controller = new AbortController();
+    const iterator = model.stream({ messages: [], signal: controller.signal });
+    assert.equal((await iterator.next()).value?.type, 'reasoning');
+    const reason = new Error('stop between events');
+    controller.abort(reason);
+    try {
+      await assert.rejects(iterator.next(), (e) => e === reason);
+    } finally {
+      await iterator.return(undefined);
+    }
+  });
+
+  it('abandons a pending payload hook or fetch and cancels a late response body', async () => {
+    for (const phase of ['payload', 'fetch']) {
+      const started = Promise.withResolvers<void>();
+      const payload = Promise.withResolvers<undefined>();
+      const response = Promise.withResolvers<Response>();
+      let fetches = 0;
+      let cancelled = false;
+      const model = new ChatCompletionsModel({
+        model: 'm',
+        baseUrl: 'https://example.com',
+        apiKey: 'test',
+        onPayload: () => {
+          if (phase === 'payload') {
+            started.resolve();
+            return payload.promise;
+          }
+          return undefined;
+        },
+        fetch: async () => {
+          fetches++;
+          started.resolve();
+          return response.promise;
+        },
+      });
+      const controller = new AbortController();
+      const pending = collect(model.stream({ messages: [], signal: controller.signal }));
+      await started.promise;
+      const reason = new Error('stop request');
+      controller.abort(reason);
+      try {
+        assert.equal(
+          await Promise.race([pending.catch((e) => e), new Promise((r) => setTimeout(r, 0))]),
+          reason,
+        );
+      } finally {
+        payload.resolve(undefined);
+        response.resolve(
+          new Response(
+            new ReadableStream({
+              cancel() {
+                cancelled = true;
+              },
+            }),
+          ),
+        );
+        await pending.catch(() => undefined);
+      }
+      assert.equal(fetches, phase === 'fetch' ? 1 : 0);
+      assert.equal(cancelled, phase === 'fetch');
+    }
+  });
+
   it('cancels a stalled HTTP error body when the request aborts', async () => {
     const reading = Promise.withResolvers<void>();
     let cancelled = false;
@@ -767,6 +846,116 @@ class InstantClock implements Clock {
 describe('decorators', () => {
   const retryable = new ProviderError('p', 'unavailable', 'down', { retryable: true });
 
+  it('recovers when the first provider attempt ends without any events', async () => {
+    const reply = textReply('ok');
+    const retry = new RetryingModel(new ScriptedModel([{}, reply]), { clock: new InstantClock() });
+    const fallback = new FallbackModel([new ScriptedModel([{}]), new ScriptedModel([reply])]);
+    for (const model of [retry, fallback]) {
+      const { message } = await complete(model, { messages: [], signal: signal() });
+      assert.deepEqual(message.content, [{ type: 'text', text: 'ok' }]);
+    }
+  });
+
+  it('reports a truncated committed stream without starting another attempt', async () => {
+    for (const wrap of [
+      (m: Model) => new RetryingModel(m),
+      (m: Model) => new FallbackModel([m, m]),
+    ]) {
+      const inner = new ScriptedModel([
+        { events: [{ type: 'text', index: 0, text: 'partial' }] },
+        textReply('duplicate'),
+      ]);
+      const seen: ModelEvent[] = [];
+      await assert.rejects(
+        async () => {
+          for await (const event of wrap(inner).stream({ messages: [], signal: signal() }))
+            seen.push(event);
+        },
+        { code: 'incomplete' },
+      );
+      assert.equal(seen.length, 1);
+      assert.equal(inner.requests.length, 1);
+    }
+  });
+
+  it('signals early consumer exit to the selected retry and fallback provider', async () => {
+    for (const wrap of [(m: Model) => new RetryingModel(m), (m: Model) => new FallbackModel([m])]) {
+      let stoppedAtCleanup = false;
+      const inner: Model = {
+        id: 'm',
+        provider: 'p',
+        info: {},
+        async *stream(request) {
+          try {
+            yield { type: 'text', index: 0, text: 'one' };
+          } finally {
+            stoppedAtCleanup = request.signal.aborted;
+          }
+        },
+      };
+      const outer = signal();
+      const stream = wrap(inner).stream({ messages: [], signal: outer });
+      await stream.next();
+      await stream.return(undefined);
+      assert.equal(stoppedAtCleanup, true);
+      assert.equal(outer.aborted, false);
+    }
+  });
+
+  it('honors caller cancellation while the retry clock is still sleeping', async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const inner = new ScriptedModel([{ error: retryable }, textReply('late')]);
+    const model = new RetryingModel(inner, {
+      clock: {
+        now: () => 0,
+        sleep: () => {
+          entered.resolve();
+          return release.promise;
+        },
+      },
+    });
+    const controller = new AbortController();
+    const read = model.stream({ messages: [], signal: controller.signal }).next();
+    await entered.promise;
+    const reason = new Error('stop');
+    controller.abort(reason);
+    try {
+      assert.equal(
+        await Promise.race([read.catch((e) => e), new Promise((r) => setTimeout(r, 0))]),
+        reason,
+      );
+    } finally {
+      release.resolve();
+      await read.catch(() => undefined);
+    }
+    assert.equal(inner.requests.length, 1);
+  });
+
+  it('charges synchronous provider stream setup to the first-event deadline', async () => {
+    const clock = new ManualClock();
+    const inner = new ScriptedModel([textReply('late')]);
+    const model: Model = {
+      id: 'm',
+      provider: 'p',
+      info: {},
+      stream(request) {
+        clock.advance(10);
+        return inner.stream(request);
+      },
+    };
+    const stream = new TimeoutModel(model, { clock, firstEventMs: 5 }).stream({
+      messages: [],
+      signal: signal(),
+    });
+    try {
+      await assert.rejects(stream.next(), ModelTimeoutError);
+    } finally {
+      await stream.return(undefined);
+    }
+    assert.equal(clock.pending, 0);
+  });
+
   it('RetryingModel retries retryable errors before the first event, with backoff', async () => {
     const inner = new ScriptedModel([{ error: retryable }, { error: retryable }, textReply('ok')]);
     const clock = new InstantClock();
@@ -1024,6 +1213,27 @@ describe('decorators', () => {
 });
 
 describe('complete and cost', () => {
+  it('ends the provider request before cleaning up the terminal reply', async () => {
+    const caller = signal();
+    let stopped = false;
+    const model: Model = {
+      id: 'm',
+      provider: 'p',
+      info: {},
+      async *stream(request) {
+        try {
+          yield* textReply('ok').events!;
+        } finally {
+          stopped = request.signal.aborted;
+        }
+      },
+    };
+    const { message } = await complete(model, { messages: [], signal: caller });
+    assert.deepEqual(message.content, [{ type: 'text', text: 'ok' }]);
+    assert.equal(stopped, true);
+    assert.equal(caller.aborted, false);
+  });
+
   it('complete preserves separately reported usage and isolates observer changes', async () => {
     const usage = { inputTokens: 9, outputTokens: 2 };
     const reply = textReply('original').events!.at(-1)!;

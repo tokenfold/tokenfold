@@ -165,12 +165,17 @@ export class QuickJsEngine implements ScriptEngine {
     if (!Number.isFinite(deadline)) throw new RangeError('deadline must be finite.');
     const finished = new AbortController();
     const signal = AbortSignal.any([options.signal, finished.signal]);
+    const hostClock = options.clock ?? new SystemClock();
+    const remaining = deadline - hostClock.now();
+    // A synchronous VM cannot yield to advance a manual clock or service a timer.
+    const cpuDeadline = performance.now() + remaining;
+    const expired = (): boolean => hostClock.now() >= deadline || performance.now() >= cpuDeadline;
     const checkActive = (): void => {
       signal.throwIfAborted();
-      if (Date.now() >= deadline) throw new ScriptError('The script ran past its deadline.');
+      if (expired()) throw new ScriptError('The script ran past its deadline.');
     };
     checkActive();
-    const ended = new SystemClock().sleep(Math.max(0, deadline - Date.now()), signal).then(() => {
+    const ended = hostClock.sleep(Math.max(0, remaining), signal).then(() => {
       throw new ScriptError('The script ran past its deadline.');
     });
     let closed = false;
@@ -183,14 +188,14 @@ export class QuickJsEngine implements ScriptEngine {
           ? undefined
           : {
               creating: true,
-              startedAt: options.startedAt ?? Date.now(),
+              startedAt: options.startedAt ?? options.seed >>> 0,
               seed: options.seed >>> 0,
             };
       const creating = QuickJS.create({
         wasm: module,
         memoryLimit: this.memoryLimitBytes,
         maxStackSize: this.maxStackBytes,
-        interruptHandler: () => signal.aborted || Date.now() >= deadline,
+        interruptHandler: () => signal.aborted || expired(),
         wasi: (clock === undefined ? discardOutput : seededWasi(clock)) as never,
       }).then((created) => {
         if (closed) created.dispose();
@@ -200,14 +205,7 @@ export class QuickJsEngine implements ScriptEngine {
       const active = await Promise.race([creating, ended]);
       checkActive();
       if (clock !== undefined) clock.creating = false;
-      const result = await this.#execute(
-        active,
-        script,
-        host,
-        { signal, deadline },
-        ended,
-        checkActive,
-      );
+      const result = await this.#execute(active, script, host, signal, ended, checkActive, expired);
       checkActive();
       return result;
     } finally {
@@ -221,11 +219,11 @@ export class QuickJsEngine implements ScriptEngine {
     vm: QuickJS,
     script: string,
     host: ScriptHost,
-    options: ScriptRunOptions,
+    signal: AbortSignal,
     ended: Promise<never>,
     checkActive: () => void,
+    expired: () => boolean,
   ): Promise<Json> {
-    const { signal, deadline } = options;
     let alive = true;
     let inFlight = 0;
     let running: JSValueHandle | undefined;
@@ -330,8 +328,7 @@ export class QuickJsEngine implements ScriptEngine {
     } catch (error) {
       if (signal.aborted) throw signal.reason;
       if (error instanceof ScriptError) throw error;
-      if (Date.now() >= deadline)
-        throw new ScriptError('The script ran past its deadline.', { cause: error });
+      if (expired()) throw new ScriptError('The script ran past its deadline.', { cause: error });
       throw new ScriptError(describe(error), { cause: error });
     } finally {
       alive = false;

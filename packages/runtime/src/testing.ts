@@ -1,8 +1,8 @@
 // Test helpers: a script engine that runs functions, and conformance checks for `Workspace` and
 // `DurableStep`.
 
-import { type Clock, type Json, requireInteger, SystemClock } from '@tokenfold/util';
-import type { DurableStep } from './durable.ts';
+import { type Clock, type Json, ManualClock, requireInteger, SystemClock } from '@tokenfold/util';
+import type { DurableStep, PromptLock } from './durable.ts';
 import { WorkspaceError } from './errors.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
 import type { Workspace } from './workspace.ts';
@@ -32,7 +32,8 @@ export class FakeScriptEngine implements ScriptEngine {
 
   async run(script: string, host: ScriptHost, options: ScriptRunOptions): Promise<Json> {
     options.signal.throwIfAborted();
-    const remaining = options.deadline - this.#clock.now();
+    const clock = options.clock ?? this.#clock;
+    const remaining = options.deadline - clock.now();
     const overdue = new Error('The script ran past its deadline.');
     if (!Number.isFinite(remaining) || remaining <= 0) throw overdue;
     if (this.runs.length >= this.#maxRuns) this.runs.shift();
@@ -47,20 +48,22 @@ export class FakeScriptEngine implements ScriptEngine {
     const timer = (async () => {
       let delay = remaining;
       while (delay > 0) {
-        await this.#clock.sleep(delay, signal);
-        delay = options.deadline - this.#clock.now();
+        await clock.sleep(delay, signal);
+        delay = options.deadline - clock.now();
       }
       throw overdue;
     })();
     const work = Promise.resolve().then(() => {
       signal.throwIfAborted();
-      if (this.#clock.now() >= options.deadline) throw overdue;
-      return fn(host, { ...options, signal });
+      if (clock.now() >= options.deadline) throw overdue;
+      const start =
+        options.startedAt ?? (options.seed === undefined ? undefined : options.seed >>> 0);
+      return fn(host, { ...options, ...(start === undefined ? {} : { startedAt: start }), signal });
     });
     try {
       const result = await Promise.race([work, timer]);
       signal.throwIfAborted();
-      if (this.#clock.now() >= options.deadline) throw overdue;
+      if (clock.now() >= options.deadline) throw overdue;
       return result;
     } finally {
       lifetime.abort();
@@ -72,6 +75,143 @@ export class FakeScriptEngine implements ScriptEngine {
 export interface ConformanceCase {
   readonly name: string;
   run(): Promise<void>;
+}
+
+/**
+ * Supply a script that returns [virtual start time, a seeded random number], and one that
+ * awaits host.call("wait", {}). Engines may use any script language.
+ */
+export function scriptEngineConformance(
+  create: () => ScriptEngine | Promise<ScriptEngine>,
+  scripts: { replay: string; wait: string },
+): ConformanceCase[] {
+  const host: ScriptHost = {
+    tools: ['wait'],
+    print: () => undefined,
+    call: async () => {
+      throw new Error('Unexpected tool call.');
+    },
+  };
+  return [
+    {
+      name: 'replays time and randomness with a seed',
+      async run() {
+        const engine = await create();
+        const clock = new ManualClock();
+        const options = { clock, deadline: 10_000, signal: new AbortController().signal, seed: 42 };
+        const first = await engine.run(scripts.replay, host, options);
+        const again = await engine.run(scripts.replay, host, options);
+        if (
+          !Array.isArray(first) ||
+          first.length !== 2 ||
+          first[0] !== 42 ||
+          typeof first[1] !== 'number' ||
+          !Number.isFinite(first[1]) ||
+          JSON.stringify(first) !== JSON.stringify(again)
+        )
+          throw new Error('Seeded runs must reproduce the virtual time and random value.');
+      },
+    },
+    ...(['abort', 'deadline'] as const).map((stop) => ({
+      name: `stops a pending tool call on ${stop}`,
+      async run(): Promise<void> {
+        const engine = await create();
+        const clock = new ManualClock();
+        const controller = new AbortController();
+        const entered = Promise.withResolvers<AbortSignal>();
+        const release = Promise.withResolvers<Json>();
+        const watchdog = new AbortController();
+        const timeout = new SystemClock().sleep(5_000, watchdog.signal).then(() => {
+          throw new Error('ScriptEngine conformance case timed out.');
+        });
+        try {
+          const work = engine.run(
+            scripts.wait,
+            {
+              ...host,
+              call: async (_name, _input, signal) => {
+                entered.resolve(signal);
+                return release.promise;
+              },
+            },
+            { clock, deadline: 10_000, signal: controller.signal },
+          );
+          const settled = work.then(
+            () => ({ ok: true as const }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+          const callSignal = await Promise.race([
+            entered.promise,
+            timeout,
+            settled.then(() => {
+              throw new Error('Script ended before its pending tool call could be stopped.');
+            }),
+          ]);
+          if (stop === 'abort') controller.abort();
+          else clock.advance(10_000);
+          const result = await Promise.race([settled, timeout]);
+          if (
+            result.ok ||
+            !callSignal.aborted ||
+            (stop === 'abort' && result.error !== controller.signal.reason)
+          )
+            throw new Error(`Engine must reject and cancel pending host calls on ${stop}.`);
+        } finally {
+          watchdog.abort();
+          controller.abort();
+          release.resolve(null);
+        }
+      },
+    })),
+  ];
+}
+
+/** Checks retry ownership and acknowledgement ordering on a fresh transcript lock. */
+export function promptLockConformance(
+  create: () => PromptLock | Promise<PromptLock>,
+): ConformanceCase[] {
+  return [
+    {
+      name: 'retains an interrupted prompt until its matching completion',
+      async run() {
+        const lock = await create();
+        const signal = new AbortController().signal;
+        const interrupted = new Error('interrupted');
+        try {
+          await lock.run(
+            'first',
+            async () => {
+              throw interrupted;
+            },
+            signal,
+          );
+          throw new Error('The lock must propagate callback failure.');
+        } catch (error) {
+          if (error !== interrupted) throw error;
+        }
+        await lock.complete('older', signal);
+        let entered = false;
+        const refused = await lock
+          .run(
+            'second',
+            async () => {
+              entered = true;
+            },
+            signal,
+          )
+          .then(
+            () => false,
+            () => true,
+          );
+        if (!refused || entered) throw new Error('A different prompt entered before recovery.');
+        await lock.run('first', async () => undefined, signal);
+        await lock.complete('first', signal);
+        const value = await lock.run('second', async () => 2, signal);
+        if (value !== 2) throw new Error('The next prompt must run after completion.');
+        await lock.complete('second', signal);
+      },
+    },
+  ];
 }
 
 /** Checks every `Workspace` should pass. `create` returns an empty workspace with room for at least 100 files and 1 MiB. */

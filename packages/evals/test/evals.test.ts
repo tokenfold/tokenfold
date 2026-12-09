@@ -5,6 +5,7 @@ import { RecordingObserver } from '@tokenfold/agent/testing';
 import { userMessage } from '@tokenfold/ai';
 import { ScriptedModel, textReply, toolCallReply } from '@tokenfold/ai/testing';
 import { s } from '@tokenfold/schema';
+import { ManualClock } from '@tokenfold/util';
 import {
   CheckScorer,
   Comparator,
@@ -153,6 +154,104 @@ describe('LlmJudge', () => {
     assert.deepEqual([scored.score, scored.passed], [0.65, true]);
   });
 
+  it('rejects caller cancellation before invoking the judge and ignores a late PASS', async () => {
+    const controller = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<string>();
+    let calls = 0;
+    const judge = new LlmJudge({
+      rubric: 'correct',
+      judge: {
+        judge: async () => {
+          calls++;
+          entered.resolve();
+          return release.promise;
+        },
+      },
+    });
+    const grading = judge.score({ id: 'a', input: 'q' }, trial('a'), controller.signal);
+    await entered.promise;
+    const reason = new Error('cancel');
+    controller.abort(reason);
+    try {
+      const stopped = grading.then(
+        () => false,
+        (error) => error === reason,
+      );
+      assert.equal(await Promise.race([stopped, new Promise((r) => setTimeout(r, 0))]), true);
+    } finally {
+      release.resolve('PASS');
+      await grading.catch(() => undefined);
+    }
+    await assert.rejects(
+      judge.score({ id: 'a', input: 'q' }, trial('a'), controller.signal),
+      (e) => e === reason,
+    );
+    assert.equal(calls, 1);
+  });
+
+  it('times out a judge that keeps working after its deadline', async () => {
+    let judgeSignal: AbortSignal | undefined;
+    const release = Promise.withResolvers<string>();
+    const judge = new LlmJudge({
+      rubric: 'correct',
+      timeoutMs: 5,
+      judge: {
+        judge: ({ signal }) => {
+          judgeSignal = signal;
+          return release.promise;
+        },
+      },
+    });
+    const watchdog = setTimeout(() => release.resolve('PASS'), 1000);
+    try {
+      const result = await judge.score({ id: 'q', input: 'q' }, trial('a'), signal());
+      assert.equal(result.passed, false);
+      assert.ok(judgeSignal?.aborted);
+    } finally {
+      clearTimeout(watchdog);
+      release.resolve('PASS');
+    }
+  });
+
+  it('cancels a direct model judge stream and requests iterator cleanup', async () => {
+    const input = Promise.withResolvers<IteratorResult<{ type: string }>>();
+    const entered = Promise.withResolvers<void>();
+    let closed = 0;
+    const model = new ModelJudge({
+      stream: () => ({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => {
+              entered.resolve();
+              return input.promise;
+            },
+            return: async () => {
+              closed++;
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      }),
+    });
+    const controller = new AbortController();
+    const request = model.judge({ user: 'q', system: 'grade', signal: controller.signal });
+    await entered.promise;
+    const reason = new Error('stop judging');
+    controller.abort(reason);
+    try {
+      const stopped = request.then(
+        () => false,
+        (e) => e === reason,
+      );
+      assert.equal(await Promise.race([stopped, new Promise((r) => setTimeout(r, 0))]), true);
+      assert.equal(closed, 1);
+    } finally {
+      input.resolve({ done: true, value: undefined });
+      await request.catch(() => undefined);
+    }
+  });
+
   it('fails closed on garbage, out-of-range scores and errors', async () => {
     for (const answer of ['Looks good to me', 'SCORE: 140', new Error('down')]) {
       const scale = typeof answer === 'string' && answer.startsWith('SCORE') ? 'score' : 'verdict';
@@ -269,6 +368,102 @@ describe('EvalSuite', () => {
     assert.equal(report.results[0]!.scores[0]!.score, 1);
   });
 
+  it('honors cancellation while the final cases digest is pending', async () => {
+    const suite = new EvalSuite({ name: 'digest', cases });
+    const saved = await suite.digest();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<typeof saved>();
+    suite.digest = () => {
+      started.resolve();
+      return release.promise;
+    };
+    const controller = new AbortController();
+    const run = suite.run(correct, { signal: controller.signal });
+    await started.promise;
+    const reason = new Error('cancel report');
+    controller.abort(reason);
+    try {
+      assert.equal(
+        await Promise.race([run.catch((e) => e), new Promise((r) => setTimeout(r, 0))]),
+        reason,
+      );
+    } finally {
+      release.resolve(saved);
+      await run.catch(() => undefined);
+    }
+  });
+
+  it('rejects malformed tool records and non-finite report measurements', async () => {
+    const outputs = [
+      trial('x', [], { toolCalls: [{ name: 'a', denied: 'false' as never }] }),
+      trial('x', [], { toolCalls: [{} as never] }),
+      trial('x', [], { usage: { inputTokens: -1, outputTokens: 0 } }),
+      trial('x', [], { costUsd: NaN }),
+      trial('x', [], { ms: Infinity }),
+    ];
+    const suite = new EvalSuite({
+      name: 'invalid trials',
+      cases: outputs.map((_, input) => ({ id: String(input), input })),
+    });
+    const report = await suite.run({ run: async (c) => outputs[c.input]! });
+    assert.equal(report.passRate, 0);
+    assert.ok(report.results.every((r) => typeof r.error === 'string'));
+  });
+
+  it('uses the suite clock for deadlines and skips scoring a late subject result', async () => {
+    const clock = new ManualClock();
+    let scored = false;
+    const suite = new EvalSuite({
+      name: 'deadline',
+      cases: [cases[0]!],
+      timeoutMs: 5,
+      clock,
+      scorers: [
+        {
+          name: 'late',
+          score: async () => {
+            scored = true;
+            return { name: 'late', passed: true, graded: 'rule', score: 1 };
+          },
+        },
+      ],
+    });
+    const report = await suite.run({
+      run: async () => {
+        clock.advance(5);
+        return trial('Paris');
+      },
+    });
+    assert.match(report.results[0]!.error ?? '', /Timed out after 5 ms/);
+    assert.equal(scored, false);
+    assert.equal(clock.pending, 0);
+  });
+
+  it('records malformed custom grades as failures and continues scoring', async () => {
+    const good = { name: 'x', passed: true, score: 1, graded: 'rule' } as const;
+    const suite = new EvalSuite({
+      name: 'grades',
+      cases: [{ id: 'a', input: 'x' }],
+      scorers: [
+        { ...good, passed: 'false' },
+        { ...good, score: NaN },
+        { ...good, score: 2 },
+        { ...good, graded: 'other' },
+        good,
+      ].map((value) => ({
+        name: 'x',
+        score: async () => value as typeof good,
+      })),
+    });
+    const report = await suite.run(correct);
+    assert.equal(report.passRate, 0);
+    assert.deepEqual(
+      report.results[0]!.scores.map((s) => s.passed),
+      [false, false, false, false, true],
+    );
+    assert.equal(report.results[0]!.score, 0.2);
+  });
+
   it('times out a scorer that ignores cancellation and skips the remaining scorers', async () => {
     const called: string[] = [];
     const suite = new EvalSuite({
@@ -291,6 +486,10 @@ describe('EvalSuite', () => {
   });
 
   it('bounds concurrency, captures errors and times out slow trials', async () => {
+    const clock = new ManualClock();
+    const slowStarted = Promise.withResolvers<void>();
+    const othersFinished = Promise.withResolvers<void>();
+    let completed = 0;
     let active = 0;
     let peak = 0;
     const subject: Subject = {
@@ -299,11 +498,13 @@ describe('EvalSuite', () => {
         peak = Math.max(peak, active);
         try {
           if (c.id === 'boom') throw new Error('subject exploded');
-          if (c.id === 'slow')
+          if (c.id === 'slow') {
+            slowStarted.resolve();
             await new Promise((_, reject) =>
               sig.addEventListener('abort', () => reject(sig.reason)),
             );
-          await new Promise((r) => setTimeout(r, 5));
+          }
+          await Promise.resolve();
           return trial('ok');
         } finally {
           active--;
@@ -315,12 +516,20 @@ describe('EvalSuite', () => {
       { id: 'boom', input: 'x' },
       { id: 'slow', input: 'x' },
     ];
-    const report = await new EvalSuite({
+    const running = new EvalSuite({
       name: 'robust',
       cases: many,
       concurrency: 2,
       timeoutMs: 50,
-    }).run(subject);
+      clock,
+    }).run(subject, {
+      onResult: () => {
+        if (++completed === many.length - 1) othersFinished.resolve();
+      },
+    });
+    await Promise.all([slowStarted.promise, othersFinished.promise]);
+    clock.advance(50);
+    const report = await running;
     assert.equal(peak, 2);
     const byId = new Map(report.results.map((r) => [r.caseId, r]));
     assert.equal(byId.get('boom')!.error, 'subject exploded');
@@ -445,15 +654,15 @@ describe('Comparator', () => {
       suite: 's',
       arm,
       casesDigest: digest,
-      cases: 2,
+      cases: new Set(results.map(([id]) => id)).size,
       trials: results.length,
       passRate: 0,
       ci95: [0, 1],
-      results: results.map(([caseId, passed, error], trial) => ({
+      results: results.map(([caseId, passed, error], index) => ({
         suite: 's',
         arm,
         caseId,
-        trial,
+        trial: results.slice(0, index).filter(([id]) => id === caseId).length,
         passed,
         score: passed ? 1 : 0,
         scores: [],
@@ -484,6 +693,51 @@ describe('Comparator', () => {
     assert.deepEqual(c.newlyPassing, []);
     assert.deepEqual(c.cases.find((x) => x.caseId === 'b')!.flags, ['flaky']);
     assert.ok(c.flags.includes('negative') && c.flags.includes('flaky'));
+  });
+
+  it('withholds lift for duplicate repeats and reports missing the same case', () => {
+    const whole = report('control', [
+      ['a', true],
+      ['a', true],
+      ['b', true],
+    ]);
+    const duplicate = {
+      ...whole,
+      results: whole.results.map((r, i) => (i === 1 ? { ...r, trial: 0 } : r)),
+    };
+    assert.equal(compare.compare(whole, duplicate).lift, null);
+    const partial = { ...whole, results: whole.results.slice(0, 2) };
+    assert.equal(compare.compare(partial, partial).lift, null);
+  });
+
+  it('withholds conclusions when both arms omit a repeat or reuse case IDs across different suites', () => {
+    const partial = report('c', [
+      ['a', true],
+      ['a', true],
+      ['b', true],
+    ]);
+    assert.equal(compare.compare(partial, partial).lift, null);
+    const baseline = report('c', [['a', true]]);
+    const other = { ...report('t', [['a', false]]), suite: 'another' };
+    const diff = compare.compare(baseline, other);
+    assert.equal(diff.cases[0]?.delta, null);
+    assert.deepEqual(diff.newlyFailing, []);
+  });
+
+  it('does not report an errored case or a tied vote as a majority reversal', () => {
+    const c = report('c', [
+      ['a', true],
+      ['a', false],
+      ['b', true],
+    ]);
+    const t = report('t', [
+      ['a', false],
+      ['a', false],
+      ['b', false, 'timeout'],
+    ]);
+    const diff = compare.compare(c, t);
+    assert.deepEqual(diff.newlyFailing, []);
+    assert.deepEqual(diff.newlyPassing, []);
   });
 
   it('withholds the lift for incomplete pairs, errors and different cases', () => {

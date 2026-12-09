@@ -60,7 +60,9 @@ in an object store or in memory (`MemorySkillSource`).
   load.
 - `SkillRegistry.discover(loader, roots)` treats every directory with a SKILL.md as a skill and
   does not look inside it for more. When two skills share a name, the first root wins and the other
-  is reported as `name_collision`.
+  is reported as `name_collision`. When a root exceeds `maxPaths` (default 100,000), discovery
+  skips that root and continues with the next. A partial listing cannot establish which
+  directories are nested inside another skill.
 - **Single-file skills.** A `<name>.md` file with frontmatter directly under a root is a skill with
   no other files (`skill.entry` is its file name; `SkillLoader.loadFile(path)` loads one). Markdown
   without frontmatter, such as a README, is skipped. In one root, a directory skill hides a single
@@ -112,7 +114,11 @@ const instructions = await bundle.activate('pdf', 'form.pdf');
   the digest, so a signature can't be replayed over other data. Editing the manifest invalidates
   it.
 - **Files are checked again on every read.** `activate` and `readFile` compare each file with its
-  digest, so content changed in storage after opening is refused (`digest_mismatch`).
+  digest, so content changed in storage after opening is refused (`digest_mismatch`). Returned
+  bytes and metadata are independent snapshots.
+- **Bundle limits.** Opening checks each manifest entry against `files` and `paths`. The bundle
+  enforces `totalBytes` per skill as distinct files are verified. Reading a file again checks
+  its digest without charging the byte limit again.
 
 A single-file skill's manifest entry carries `entry`, its file name. Directory skills don't, so
 their bundle digests are the same as before.

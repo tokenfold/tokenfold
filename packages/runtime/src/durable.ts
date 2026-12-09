@@ -2,8 +2,10 @@ import { Agent, type RunResult } from '@tokenfold/agent';
 import { type Message, type ToolMessage, toolCalls, type UserMessage } from '@tokenfold/ai';
 import {
   type Clock,
+  canonicalJson,
   type Json,
   requireInteger,
+  requireOneOf,
   requireString,
   SystemClock,
   TokenfoldError,
@@ -74,7 +76,12 @@ export class MemoryStep implements DurableStep {
     const completed = options.completed ?? {};
     if (Object.keys(completed).length > this.#maxSteps)
       throw new RangeError('completed exceeds maxSteps.');
-    this.#completed = new Map(Object.entries(structuredClone(completed)));
+    this.#completed = new Map(
+      Object.entries(completed).map(([name, value]) => [
+        requireString(name, 'name', { maxLength: 256 }),
+        copyRecord(value),
+      ]),
+    );
   }
 
   /** Recorded results by step name. */
@@ -121,50 +128,56 @@ export class MemoryStep implements DurableStep {
     name: string,
     fn: (ctx: { attempt: number }) => Promise<T>,
     options: StepOptions,
-    onTimeout: (error: TokenfoldError) => void,
+    onTimeout: (error: unknown) => void,
   ): Promise<Json> {
-    const limit = requireInteger(options.retries?.limit ?? 0, 'retries.limit');
-    if (options.retries) requireInteger(options.retries.delayMs, 'retries.delayMs');
-    if (options.timeoutMs !== undefined)
-      requireInteger(options.timeoutMs, 'timeoutMs', { max: 2_147_483_647 });
+    const { retries, timeoutMs } = options;
+    const limit = requireInteger(retries?.limit ?? 0, 'retries.limit');
+    const delayMs = retries === undefined ? 0 : requireInteger(retries.delayMs, 'retries.delayMs');
+    const backoff = requireOneOf(retries?.backoff ?? 'constant', 'backoff', [
+      'constant',
+      'linear',
+      'exponential',
+    ]);
+    if (timeoutMs !== undefined) requireInteger(timeoutMs, 'timeoutMs', { max: 2_147_483_647 });
     for (let attempt = 1; ; attempt++) {
       if (!this.#runs.has(name) && this.#runs.size >= this.#maxSteps)
         this.#runs.delete(this.#runs.keys().next().value!);
       this.#runs.set(name, (this.#runs.get(name) ?? 0) + 1);
       let timedOut = false;
-      const timer =
-        options.timeoutMs === undefined
+      const cancelTimeout =
+        timeoutMs === undefined
           ? undefined
-          : startTimeout(options.timeoutMs, name, (error) => {
+          : startTimeout(this.#clock, timeoutMs, name, (error) => {
               timedOut = true;
               onTimeout(error);
             });
-      let delay: number;
+      let delay: number | undefined;
+      let value: Json = null;
       try {
-        const value = await fn({ attempt });
-        return structuredClone(value ?? null);
+        value = await fn({ attempt });
       } catch (error) {
         if (timedOut || attempt > limit) throw error;
-        const retry = options.retries!;
         const base =
-          retry.backoff === 'exponential'
-            ? retry.delayMs * 2 ** (attempt - 1)
-            : retry.backoff === 'linear'
-              ? retry.delayMs * attempt
-              : retry.delayMs;
+          backoff === 'exponential'
+            ? delayMs * 2 ** (attempt - 1)
+            : backoff === 'linear'
+              ? delayMs * attempt
+              : delayMs;
         delay =
           error instanceof TransientStepError && error.retryAfterMs !== undefined
             ? Math.max(base, error.retryAfterMs)
             : base;
       } finally {
-        clearTimeout(timer);
+        cancelTimeout?.();
       }
+      if (delay === undefined) return copyRecord(value ?? null);
       await this.#clock.sleep(delay);
     }
   }
 
   async sleepUntil(name: string, at: number): Promise<void> {
     await this.do(name, async () => {
+      if (!Number.isFinite(at)) throw new RangeError('at must be a finite timestamp.');
       const wait = at - this.#clock.now();
       if (wait > 0) await this.#clock.sleep(wait);
       return null;
@@ -176,25 +189,32 @@ export class MemoryStep implements DurableStep {
     options: { type: string; timeoutMs: number },
   ): Promise<T> {
     return this.do(name, () => {
-      requireString(options.type, 'type', { maxLength: 256 });
+      const type = requireString(options.type, 'type', { maxLength: 256 });
       requireInteger(options.timeoutMs, 'timeoutMs', { max: 2_147_483_647 });
-      const queued = this.#events.get(options.type);
+      const queued = this.#events.get(type);
       if (queued !== undefined && queued.length > 0) {
         const value = queued.shift() as T;
         this.#queuedEvents--;
-        if (queued.length === 0) this.#events.delete(options.type);
+        if (queued.length === 0) this.#events.delete(type);
         return Promise.resolve(value);
       }
-      const { promise, resolve } = Promise.withResolvers<Json>();
-      const list = this.#waiters.get(options.type) ?? [];
+      const { promise, resolve, reject } = Promise.withResolvers<Json>();
+      const list = this.#waiters.get(type) ?? [];
       list.push(resolve);
-      this.#waiters.set(options.type, list);
-      return withTimeout(promise, options.timeoutMs, name).finally(() => {
+      this.#waiters.set(type, list);
+      const fail = (error: unknown): void => {
         const index = list.indexOf(resolve);
         if (index >= 0) list.splice(index, 1);
-        if (list.length === 0 && this.#waiters.get(options.type) === list)
-          this.#waiters.delete(options.type);
-      }) as Promise<T>;
+        if (list.length === 0 && this.#waiters.get(type) === list) this.#waiters.delete(type);
+        reject(error);
+      };
+      try {
+        const cancelTimeout = startTimeout(this.#clock, options.timeoutMs, name, fail);
+        return promise.finally(cancelTimeout) as Promise<T>;
+      } catch (error) {
+        fail(error);
+        return promise as Promise<T>;
+      }
     });
   }
 
@@ -203,7 +223,7 @@ export class MemoryStep implements DurableStep {
     requireString(type, 'type', { maxLength: 256 });
     const waiters = this.#waiters.get(type);
     if (waiters?.length) {
-      const value = structuredClone(payload);
+      const value = copyRecord(payload);
       waiters.shift()!(value);
       if (waiters.length === 0) this.#waiters.delete(type);
       return;
@@ -214,41 +234,53 @@ export class MemoryStep implements DurableStep {
         `At most ${this.#maxQueuedEvents} queued events are allowed.`,
       );
     const queue = this.#events.get(type) ?? [];
-    queue.push(structuredClone(payload));
+    queue.push(copyRecord(payload));
     this.#events.set(type, queue);
     this.#queuedEvents++;
   }
 }
 
-function startTimeout(
-  ms: number,
-  name: string,
-  reject: (error: TokenfoldError) => void,
-): ReturnType<typeof setTimeout> {
-  return setTimeout(
-    () => reject(new TokenfoldError('step_timeout', `Step ${name} took longer than ${ms} ms.`)),
-    ms,
-  );
+function copyRecord(value: Json): Json {
+  let copy: Json;
+  try {
+    copy = structuredClone(value);
+  } catch {
+    throw new TokenfoldError('invalid_json', 'A durable step requires a JSON value.');
+  }
+  canonicalJson(copy);
+  return copy;
 }
 
-function withTimeout<T>(work: Promise<T>, ms: number, name: string): Promise<T> {
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const timer = startTimeout(ms, name, reject);
-  work.then(
-    (value) => {
-      clearTimeout(timer);
-      resolve(value);
+function startTimeout(
+  clock: Clock,
+  ms: number,
+  name: string,
+  reject: (error: unknown) => void,
+): () => void {
+  const controller = new AbortController();
+  void clock.sleep(ms, controller.signal).then(
+    () => {
+      if (!controller.signal.aborted)
+        reject(new TokenfoldError('step_timeout', `Step ${name} took longer than ${ms} ms.`));
     },
     (error: unknown) => {
-      clearTimeout(timer);
-      reject(error);
+      if (!controller.signal.aborted) reject(error);
     },
   );
-  return promise;
+  return () => controller.abort();
+}
+
+/** Ownership of one transcript across durable attempts. Persistent stores share this across workers. */
+export interface PromptLock {
+  /** Atomically reserve the name and run exclusively. Retain the name after work settles. */
+  run<T>(name: string, work: () => Promise<T>, signal: AbortSignal): Promise<T>;
+  /** Atomically clear a matching reservation after the step records success. Other names are untouched. */
+  complete(name: string, signal: AbortSignal): Promise<void>;
 }
 
 /** Where a durable agent's conversation lives. The harness `MemorySessionStore` satisfies it. */
 export interface DurableTranscript {
+  readonly promptLock: PromptLock;
   /** Atomically persist the message and ID. A repeated ID succeeds without appending. */
   appendOnce(operationId: string, message: Message, signal?: AbortSignal): Promise<void>;
   read(signal?: AbortSignal): Promise<readonly Message[]>;
@@ -276,7 +308,7 @@ export interface DurableRunSummary {
  * Runs an agent prompt as a durable step. What it guarantees:
  *
  * - A completed prompt never runs again on replay; its recorded summary is returned.
- * - The new message is appended once, in a step of its own.
+ * - The new message is appended once, under its stable operation ID.
  * - Every message is saved to the transcript as it is produced, so a replay after a crash
  *   continues from what was saved instead of starting over.
  * - Tool calls a crash left unanswered are run again if their tool is replay-safe, and otherwise
@@ -300,7 +332,9 @@ export class DurableAgent {
     if (!(options.agent instanceof Agent)) throw new TypeError('agent must be an Agent.');
     if (typeof options.step?.do !== 'function') throw new TypeError('step must be a DurableStep.');
     if (
-      typeof options.transcript?.read !== 'function' ||
+      typeof options.transcript?.promptLock?.run !== 'function' ||
+      typeof options.transcript.promptLock.complete !== 'function' ||
+      typeof options.transcript.read !== 'function' ||
       typeof options.transcript.append !== 'function' ||
       typeof options.transcript.appendOnce !== 'function'
     )
@@ -314,52 +348,59 @@ export class DurableAgent {
   async run(input: DurableRunInput): Promise<DurableRunSummary> {
     requireString(input.name, 'name', { maxLength: 200 });
     const { signal } = input;
-    if (input.message !== undefined) {
-      const message = input.message;
-      await this.#step.do(`${input.name}:message`, async () => {
-        await this.#transcript.appendOnce(`${input.name}:message`, message, signal);
-        return null;
-      });
-    }
+    signal.throwIfAborted();
     const summary = await this.#step.do(
       `${input.name}:run`,
-      async () => {
-        const messages = [...(await this.#transcript.read(signal))];
-        const open = Agent.unresolvedCalls(messages);
-        for (const call of open) {
-          if (this.#agent.tools.get(call.name)?.traits?.replaySafe === true) continue;
-          const result = unknownOutcome(call.id);
-          await this.#transcript.append(result, signal);
-          messages.push(result);
-        }
-        const last = messages.at(-1);
-        if (
-          last?.role === 'assistant' &&
-          toolCalls(last).length === 0 &&
-          last.interrupted !== true
-        ) {
-          return {
-            end: { type: 'end', reason: 'complete' },
-            added: 0,
-            usage: { inputTokens: 0, outputTokens: 0 },
-          } as Json;
-        }
-        const result = await this.#agent.run({
-          ...(input.system === undefined ? {} : { system: input.system }),
-          messages,
-          checkpointer: { save: (message, s) => this.#transcript.append(message, s) },
+      () =>
+        this.#transcript.promptLock.run(
+          input.name,
+          async () => {
+            if (input.message !== undefined)
+              await this.#transcript.appendOnce(`${input.name}:message`, input.message, signal);
+            const messages = [...(await this.#transcript.read(signal))];
+            const open = Agent.unresolvedCalls(messages);
+            for (const call of open) {
+              if (this.#agent.tools.get(call.name)?.traits?.replaySafe === true) continue;
+              const result = unknownOutcome(call.id);
+              await this.#transcript.append(result, signal);
+              messages.push(result);
+            }
+            const last = messages.at(-1);
+            if (
+              last?.role === 'assistant' &&
+              toolCalls(last).length === 0 &&
+              last.interrupted !== true
+            ) {
+              return {
+                end: { type: 'end', reason: 'complete' },
+                added: 0,
+                usage: { inputTokens: 0, outputTokens: 0 },
+              } as Json;
+            }
+            const result = await this.#agent.run({
+              ...(input.system === undefined ? {} : { system: input.system }),
+              messages,
+              checkpointer: { save: (message, s) => this.#transcript.append(message, s) },
+              signal,
+              resume: open.length > 0,
+              ...(input.operationScope === undefined
+                ? {}
+                : { operationScope: input.operationScope }),
+            });
+            return {
+              end: result.end,
+              added: result.added.length,
+              usage: {
+                inputTokens: result.usage.inputTokens,
+                outputTokens: result.usage.outputTokens,
+              },
+            } as unknown as Json;
+          },
           signal,
-          resume: open.length > 0,
-          ...(input.operationScope === undefined ? {} : { operationScope: input.operationScope }),
-        });
-        return {
-          end: result.end,
-          added: result.added.length,
-          usage: { inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens },
-        } as unknown as Json;
-      },
+        ),
       this.#options,
     );
+    await this.#transcript.promptLock.complete(input.name, signal);
     return summary as unknown as DurableRunSummary;
   }
 }

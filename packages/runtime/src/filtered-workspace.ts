@@ -114,9 +114,9 @@ export class FilteredWorkspace implements Workspace {
     if (stat?.type === 'dir') {
       const below = await this.#inner.list(normal, {
         recursive: true,
-        limit: this.maxRemoveScan,
+        limit: Math.min(this.maxRemoveScan + 1, Number.MAX_SAFE_INTEGER),
       });
-      if (below.length >= this.maxRemoveScan || below.some((e) => this.isHidden(e.path))) {
+      if (below.length > this.maxRemoveScan || below.some((e) => this.isHidden(e.path))) {
         throw new WorkspaceError(
           'invalid_path',
           normal,

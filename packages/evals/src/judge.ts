@@ -1,4 +1,12 @@
-import { clip, type Json, requireInteger, requireNumber } from '@tokenfold/util';
+import {
+  clip,
+  type Json,
+  raceAbort,
+  requireInteger,
+  requireNumber,
+  SystemClock,
+} from '@tokenfold/util';
+import { EvalDeadline } from './deadline.ts';
 import type { EvalCase, Judge, Score, Scorer, Trial } from './types.ts';
 
 /** The regions a judge prompt opens. */
@@ -88,6 +96,7 @@ export class LlmJudge implements Scorer<Json> {
   }
 
   async score(evalCase: EvalCase<Json>, trial: Trial, signal: AbortSignal): Promise<Score> {
+    signal.throwIfAborted();
     const fail = (detail: string): Score => ({
       name: this.name,
       score: 0,
@@ -103,14 +112,20 @@ export class LlmJudge implements Scorer<Json> {
       fence('output', clip(trial.output, this.maxChars)),
     ].join('\n\n');
     let text: string;
+    const deadline = new EvalDeadline(new SystemClock(), this.timeoutMs, signal);
     try {
-      const waiting = AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]);
       text = (
-        await this.#judge.judge({ system: judgeSystem(this.scale), user, signal: waiting })
+        await raceAbort(
+          this.#judge.judge({ system: judgeSystem(this.scale), user, signal: deadline.signal }),
+          deadline.signal,
+        )
       ).trim();
+      deadline.check();
     } catch {
       signal.throwIfAborted();
       return fail('The judge could not be reached.');
+    } finally {
+      deadline.close();
     }
     if (this.scale === 'verdict') {
       const verdict = VERDICT.exec(text);
@@ -166,17 +181,40 @@ export class ModelJudge implements Judge {
   }
 
   async judge(request: { system: string; user: string; signal: AbortSignal }): Promise<string> {
-    for await (const event of this.#model.stream({
-      system: request.system,
-      messages: [{ role: 'user', content: [{ type: 'text', text: request.user }] }],
-      signal: request.signal,
-      cache: false,
-    })) {
-      if (event.type === 'done' && event.message !== undefined) {
-        return event.message.content.map((p) => (p.type === 'text' ? (p.text ?? '') : '')).join('');
+    const { signal } = request;
+    signal.throwIfAborted();
+    const events = this.#model
+      .stream({
+        system: request.system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: request.user }] }],
+        signal,
+        cache: false,
+      })
+      [Symbol.asyncIterator]();
+    let finished = false;
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const next = await raceAbort(events.next(), signal);
+        signal.throwIfAborted();
+        if (next.done) {
+          finished = true;
+          throw new TypeError('The judge model ended without a reply.');
+        }
+        const event = next.value;
+        if (event.type === 'done' && event.message !== undefined)
+          return event.message.content
+            .map((p) => (p.type === 'text' ? (p.text ?? '') : ''))
+            .join('');
+      }
+    } finally {
+      if (!finished && events.return) {
+        try {
+          await raceAbort(events.return(), signal);
+        } finally {
+          signal.throwIfAborted();
+        }
       }
     }
-    request.signal.throwIfAborted();
-    throw new TypeError('The judge model ended without a reply.');
   }
 }

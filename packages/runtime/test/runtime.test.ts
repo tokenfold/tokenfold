@@ -17,7 +17,7 @@ import {
 } from '@tokenfold/ai';
 import { ScriptedModel, type ScriptedReply, textReply, toolCallReply } from '@tokenfold/ai/testing';
 import { s } from '@tokenfold/schema';
-import { type Json, ManualClock } from '@tokenfold/util';
+import { type Json, ManualClock, MemoryPromptLock } from '@tokenfold/util';
 import {
   CodemodeTool,
   DurableAgent,
@@ -32,7 +32,25 @@ import {
   WorkspaceError,
   WorkspaceToolkit,
 } from '../src/index.ts';
-import { durableStepConformance, FakeScriptEngine, workspaceConformance } from '../src/testing.ts';
+import {
+  durableStepConformance,
+  FakeScriptEngine,
+  promptLockConformance,
+  scriptEngineConformance,
+  workspaceConformance,
+} from '../src/testing.ts';
+
+describe('FakeScriptEngine conformance', () => {
+  for (const probe of scriptEngineConformance(
+    () =>
+      new FakeScriptEngine({
+        replay: async (_host, options) => [options.startedAt ?? null, 0.5],
+        wait: (host, options) => host.call('wait', {}, options.signal),
+      }),
+    { replay: 'replay', wait: 'wait' },
+  ))
+    it(probe.name, probe.run);
+});
 
 const ctx = (overrides: Partial<ToolContext> = {}): ToolContext => ({
   callId: 'c1',
@@ -248,6 +266,16 @@ describe('FilteredWorkspace', () => {
     assert.equal(await ws.stat('docs'), null);
   });
 
+  it('allows directory removal exactly at the scan limit and refuses larger directories', async () => {
+    const inner = workspace({ 'dir/a': 'a', 'dir/b': 'b' });
+    const ws = new FilteredWorkspace({ workspace: inner, hide: ['hidden'], maxRemoveScan: 1 });
+    await assert.rejects(ws.remove('dir'), code('invalid_path'));
+    assert.equal(await inner.read('dir/a'), 'a');
+    await ws.remove('dir/b');
+    await ws.remove('dir');
+    assert.equal(await inner.stat('dir'), null);
+  });
+
   it('keeps hidden files out of every toolkit tool, grep and find_files included', async () => {
     const registry = new ToolRegistry(new WorkspaceToolkit(filtered()).tools());
     await assert.rejects(
@@ -302,6 +330,48 @@ describe('WorkspaceToolkit', () => {
     );
     await call(edit, { path: 'code.ts', old_text: '= ', new_text: ':= ', replace_all: true });
     assert.equal(await ws.read('code.ts'), 'let a := $&;\nlet b := 1;\n');
+  });
+
+  it('preserves the UTF-8 byte order mark and line endings during edits', async () => {
+    const ws = workspace({ file: '\uFEFFone\r\ntwo\r\n' });
+    const edit = tools(ws).get('edit_file')!;
+    assert.match(
+      text(await call(edit, { path: 'file', old_text: 'one', new_text: 'three' })),
+      /Replaced/,
+    );
+    assert.deepEqual(
+      await ws.readBytes('file'),
+      new TextEncoder().encode('\uFEFFthree\r\ntwo\r\n'),
+    );
+  });
+
+  it('preserves bytes and version when a text edit encounters invalid UTF-8', async () => {
+    const ws = workspace();
+    const original = Uint8Array.of(65, 255, 66);
+    await ws.write('file', original);
+    const stat = await ws.stat('file');
+    const result = await call(tools(ws).get('edit_file')!, {
+      path: 'file',
+      old_text: 'A',
+      new_text: 'C',
+    });
+    assert.ok(typeof result !== 'string' && result.isError);
+    assert.deepEqual(await ws.readBytes('file'), original);
+    assert.deepEqual(await ws.stat('file'), stat);
+  });
+
+  it('propagates cancellation while grep reads the final file', async () => {
+    const ws = workspace({ file: 'hello' });
+    const controller = new AbortController();
+    const reason = new Error('stop searching');
+    ws.read = async () => {
+      controller.abort(reason);
+      throw reason;
+    };
+    await assert.rejects(
+      call(tools(ws).get('grep')!, { pattern: 'hello' }, ctx({ signal: controller.signal })),
+      (error) => error === reason,
+    );
   });
 
   it('applies the write limit to new files and to the complete replacement result', async () => {
@@ -417,6 +487,108 @@ describe('ShellTool', () => {
     ] as const) {
       const tool = new ShellTool(shell, { maxOutputBytes: limit });
       assert.equal(text(await call(tool, { command: 'run' })), `exit code 0\n${expected}`);
+    }
+  });
+
+  it('bounds progress across both streams and ignores output after completion', async () => {
+    let emit: Parameters<Shell['exec']>[1]['onOutput'];
+    const shell: Shell = {
+      exec: async (_, options) => {
+        emit = options.onOutput;
+        emit?.('é', 'stdout');
+        emit?.('🍊later', 'stderr');
+        emit?.('x', 'stdout');
+        return { exitCode: 0, output: 'done', truncated: false, timedOut: false };
+      },
+    };
+    const progress: string[] = [];
+    const result = await call(
+      new ShellTool(shell, { maxOutputBytes: 6 }),
+      { command: 'run' },
+      ctx({ progress: (t) => progress.push(t) }),
+    );
+    emit?.('late', 'stdout');
+    assert.deepEqual(progress, ['é', '🍊']);
+    assert.equal(text(result), 'exit code 0\ndone');
+  });
+
+  it('closes the progress callback after success or adapter failure', async () => {
+    for (const fails of [false, true]) {
+      let emit: Parameters<Shell['exec']>[1]['onOutput'];
+      const tool = new ShellTool({
+        exec: async (_, options) => {
+          emit = options.onOutput;
+          if (fails) throw new Error('adapter failed');
+          return { exitCode: 0, output: '', truncated: false, timedOut: false };
+        },
+      });
+      const progress: string[] = [];
+      const running = call(tool, { command: 'run' }, ctx({ progress: (t) => progress.push(t) }));
+      if (fails) await assert.rejects(running, /adapter failed/);
+      else await running;
+      emit?.('late', 'stdout');
+      assert.deepEqual(progress, []);
+    }
+  });
+
+  it('rejects cancellation before dispatch and while waiting for a shell', async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<Shell['exec']>>>();
+    const entered = Promise.withResolvers<void>();
+    const reason = new Error('stop shell');
+    const controller = new AbortController();
+    let calls = 0;
+    let emit: Parameters<Shell['exec']>[1]['onOutput'];
+    const shell: Shell = {
+      exec: async (_, options) => {
+        calls++;
+        emit = options.onOutput;
+        entered.resolve();
+        return pending.promise;
+      },
+    };
+    const tool = new ShellTool(shell);
+    const progress: string[] = [];
+    const running = call(
+      tool,
+      { command: 'run' },
+      ctx({ signal: controller.signal, progress: (t) => progress.push(t) }),
+    );
+    await entered.promise;
+    controller.abort(reason);
+    emit?.('late', 'stderr');
+    const stopped = running.then(
+      () => false,
+      (e) => e === reason,
+    );
+    try {
+      assert.equal(
+        await Promise.race([
+          stopped,
+          new Promise((resolve) => setTimeout(() => resolve(false), 0)),
+        ]),
+        true,
+      );
+    } finally {
+      pending.resolve({ exitCode: 0, output: '', truncated: false, timedOut: false });
+    }
+    await assert.rejects(
+      call(tool, { command: 'run' }, ctx({ signal: controller.signal })),
+      (e) => e === reason,
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(progress, []);
+  });
+
+  it('rejects malformed shell results before reporting command success', async () => {
+    const valid = { exitCode: 0, output: 'done', truncated: false, timedOut: false };
+    for (const fields of [
+      { exitCode: NaN },
+      { output: 42 },
+      { timedOut: undefined },
+      { truncated: 'false' },
+    ]) {
+      const tool = new ShellTool({ exec: async () => ({ ...valid, ...fields }) as never });
+      await assert.rejects(call(tool, { command: 'run' }), TypeError);
     }
   });
 
@@ -920,6 +1092,105 @@ describe('MemoryStep conformance', () => {
 });
 
 describe('MemoryStep', () => {
+  it('never repeats successful work when its result cannot be recorded', async () => {
+    for (const invalid of [() => 1, NaN, new Map(), { value: undefined }]) {
+      const step = new MemoryStep({ maxSteps: 1 });
+      let calls = 0;
+      await assert.rejects(
+        step.do(
+          'one',
+          async () => {
+            calls++;
+            return invalid as never;
+          },
+          { retries: { limit: 2, delayMs: 0 } },
+        ),
+      );
+      assert.equal(calls, 1);
+      assert.deepEqual(step.snapshot(), {});
+      assert.equal(await step.do('two', async () => 1), 1);
+    }
+  });
+
+  it('delivers an event arriving just after a previous waiter times out', async () => {
+    const clock = new ManualClock();
+    const step = new MemoryStep({ clock });
+    const first = step.waitForEvent('first', { type: 'ready', timeoutMs: 5 });
+    const second = step.waitForEvent('second', { type: 'ready', timeoutMs: 10 });
+    clock.advance(5);
+    await Promise.resolve();
+    step.send('ready', 42);
+    const settled = Promise.allSettled([first, second]);
+    clock.advance(5);
+    const [expired, delivered] = await settled;
+    assert.equal(expired.status, 'rejected');
+    assert.deepEqual(delivered, { status: 'fulfilled', value: 42 });
+    assert.equal(clock.pending, 0);
+  });
+
+  it('keeps the next event when the clock throws while starting a timeout', async () => {
+    const clock = {
+      now: () => 0,
+      sleep: (): Promise<void> => {
+        throw new Error('clock unavailable');
+      },
+    };
+    const step = new MemoryStep({ clock });
+    await assert.rejects(
+      step.waitForEvent('first', { type: 'ready', timeoutMs: 5 }),
+      /clock unavailable/,
+    );
+    step.send('ready', 42);
+    assert.equal(await step.waitForEvent('second', { type: 'ready', timeoutMs: 5 }), 42);
+  });
+
+  it('rejects non-JSON events before consuming a waiter or queue slot', async () => {
+    const step = new MemoryStep({ maxQueuedEvents: 1 });
+    assert.throws(() => step.send('queued', NaN));
+    step.send('queued', 1);
+    assert.equal(await step.waitForEvent('one', { type: 'queued', timeoutMs: 100 }), 1);
+    const waiting = step.waitForEvent('two', { type: 'waiting', timeoutMs: 100 });
+    assert.throws(() => step.send('waiting', new Set() as never));
+    step.send('waiting', 2);
+    assert.equal(await waiting, 2);
+  });
+
+  it('validates restored results and rejects invalid sleep targets without recording a step', async () => {
+    assert.throws(() => new MemoryStep({ completed: { bad: Infinity } }));
+    const step = new MemoryStep();
+    for (const at of [NaN, -Infinity, 'later' as never]) {
+      await assert.rejects(step.sleepUntil('wake', at), RangeError);
+      assert.deepEqual(step.snapshot(), {});
+    }
+  });
+
+  it('validates and snapshots retry settings before running work', async () => {
+    const step = new MemoryStep();
+    let calls = 0;
+    await assert.rejects(
+      step.do('bad', async () => ++calls, {
+        retries: { limit: 1, delayMs: 0, backoff: 'other' as never },
+      }),
+      TypeError,
+    );
+    assert.equal(calls, 0);
+    const retries = { limit: 1, delayMs: 0 };
+    assert.equal(
+      await step.do(
+        'again',
+        async ({ attempt }) => {
+          if (attempt === 1) {
+            retries.delayMs = NaN;
+            throw new Error('retry');
+          }
+          return attempt;
+        },
+        { retries },
+      ),
+      2,
+    );
+  });
+
   it('reserves capacity and shares pending work by name', async () => {
     const step = new MemoryStep({ maxSteps: 1 });
     const pending = Promise.withResolvers<{ value: number }>();
@@ -934,6 +1205,28 @@ describe('MemoryStep', () => {
     assert.deepEqual(a, b);
     assert.notEqual(a, b);
     assert.equal(step.runs('one'), 1);
+  });
+
+  it('uses the configured clock for attempt and event deadlines and releases completed timers', async () => {
+    const clock = new ManualClock();
+    const step = new MemoryStep({ clock });
+    const work = Promise.withResolvers<number>();
+    const running = step.do('work', () => work.promise, { timeoutMs: 50 });
+    const waiting = step.waitForEvent('wait', { type: 'tick', timeoutMs: 50 });
+    try {
+      assert.equal(clock.pending, 2);
+      clock.advance(50);
+      await Promise.all([
+        assert.rejects(running, { code: 'step_timeout' }),
+        assert.rejects(waiting, { code: 'step_timeout' }),
+      ]);
+    } finally {
+      work.resolve(1);
+      step.send('tick', 1);
+      await Promise.allSettled([running, waiting]);
+    }
+    assert.equal(await step.do('quick', async () => 2, { timeoutMs: 50 }), 2);
+    assert.equal(clock.pending, 0);
   });
 
   it('holds a timed-out callback’s reservation and records its late success', async () => {
@@ -1050,9 +1343,14 @@ describe('MemoryStep', () => {
 });
 
 describe('DurableAgent', () => {
+  for (const probe of promptLockConformance(() => new MemoryPromptLock()))
+    it(probe.name, probe.run);
+
   class Transcript {
     readonly messages: Message[] = [];
     readonly keys = new Set<string>();
+    readonly promptLock = new MemoryPromptLock();
+
     async appendOnce(id: string, message: Message): Promise<void> {
       if (this.keys.has(id)) return;
       this.messages.push(structuredClone(message));
@@ -1070,6 +1368,56 @@ describe('DurableAgent', () => {
     const model = new ScriptedModel(replies);
     return { model, agent: new Agent({ model, tools, limits: { maxTurns: 4 } }) };
   };
+
+  it('refuses overlapping prompts on the same transcript before writing', async () => {
+    const transcript = new Transcript();
+    const { model, agent } = make([textReply('hello'), textReply('again')], []);
+    const step = new MemoryStep();
+    const prompt = (name: string) =>
+      new DurableAgent({ agent, step, transcript }).run({
+        name,
+        message: userMessage(name),
+        signal: new AbortController().signal,
+      });
+    const first = prompt('one');
+    await assert.rejects(prompt('two'), { code: 'queue_full' });
+    await first;
+    await prompt('two');
+    assert.deepEqual(
+      model.requests.map((r) => r.messages.map(messageText)),
+      [['one'], ['one', 'hello', 'two']],
+    );
+  });
+
+  it('keeps the transcript locked after a caller times out until the attempt settles', async () => {
+    const transcript = new Transcript();
+    const { agent } = make([textReply('first'), textReply('second')], []);
+    const reading = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const read = transcript.read.bind(transcript);
+    transcript.read = async () => {
+      reading.resolve();
+      await resume.promise;
+      return read();
+    };
+    const step = new MemoryStep();
+    const first = new DurableAgent({ agent, step, transcript, stepOptions: { timeoutMs: 5 } });
+    const second = new DurableAgent({ agent, step, transcript });
+    const input = (name: string) => ({
+      name,
+      message: userMessage(name),
+      signal: new AbortController().signal,
+    });
+    const timedOut = assert.rejects(first.run(input('one')), { code: 'step_timeout' });
+    await reading.promise;
+    await timedOut;
+    try {
+      await assert.rejects(second.run(input('two')), { code: 'queue_full' });
+      assert.deepEqual(transcript.messages.map(messageText), ['one']);
+    } finally {
+      resume.resolve();
+    }
+  });
 
   it('runs a prompt once; a replay returns the recorded result without asking the model', async () => {
     const transcript = new Transcript();
@@ -1094,6 +1442,27 @@ describe('DurableAgent', () => {
     assert.deepEqual(again, summary);
     assert.equal(model.requests.length, 1);
     assert.equal(transcript.messages.length, 2, 'the message was appended once');
+  });
+
+  it('releases the reservation by replaying a recorded step after a lost acknowledgement', async () => {
+    const transcript = new Transcript();
+    const { model, agent } = make([textReply('one'), textReply('two')], []);
+    const step = new MemoryStep();
+    const durable = new DurableAgent({ agent, step, transcript });
+    const prompt = (name: string) =>
+      durable.run({ name, message: userMessage(name), signal: new AbortController().signal });
+    const complete = transcript.promptLock.complete.bind(transcript.promptLock);
+    transcript.promptLock.complete = async () => {
+      throw new Error('lost acknowledgement');
+    };
+    await assert.rejects(prompt('one'), /lost acknowledgement/);
+    assert.ok(step.snapshot()['one:run']);
+    transcript.promptLock.complete = complete;
+    await assert.rejects(prompt('two'), { code: 'prompt_pending' });
+    await prompt('one');
+    await prompt('two');
+    assert.equal(model.requests.length, 2);
+    assert.deepEqual(transcript.messages.map(messageText), ['one', 'one', 'two', 'two']);
   });
 
   it('recovers a prompt whose append committed before the step was recorded', async () => {
@@ -1140,7 +1509,8 @@ describe('DurableAgent', () => {
       content: [{ type: 'tool_call', id: 't1', name: 'read', arguments: {} }],
     };
     const safe = new Transcript();
-    safe.messages.push(userMessage('go'), crashed);
+    await safe.appendOnce('p:message', userMessage('go'));
+    safe.messages.push(crashed);
     const { agent } = make([textReply('finished')], [tool('read', true)]);
     // The message step completed before the crash; the run step did not.
     const step = new MemoryStep({ completed: { 'p:message': null } });

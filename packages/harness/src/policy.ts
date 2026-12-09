@@ -10,6 +10,7 @@ import {
   Glob,
   isJsonObject,
   type JsonObject,
+  raceAbort,
   requireInteger,
   SystemClock,
 } from '@tokenfold/util';
@@ -188,6 +189,8 @@ export class PolicyGate implements ToolGate {
   }
 
   async check(call: ToolCall, signal: AbortSignal): Promise<GateDecision> {
+    signal.throwIfAborted();
+    const request = structuredClone(call);
     const principal = this.#principal;
     const scope =
       principal === undefined
@@ -198,7 +201,12 @@ export class PolicyGate implements ToolGate {
             ...(principal.tenant === undefined ? {} : { tenant: principal.tenant }),
             ...(principal.onBehalfOf === undefined ? {} : { onBehalfOf: principal.onBehalfOf }),
           });
-    const decision = structuredClone(await this.#policy.decide(call, scope, signal));
+    const verdict = await raceAbort(
+      Promise.resolve(this.#policy.decide(structuredClone(request), scope, signal)),
+      signal,
+    );
+    signal.throwIfAborted();
+    const decision = structuredClone(verdict);
     if (!isJsonObject(decision as unknown)) throw new TypeError('Invalid tool policy decision.');
     if ('ask' in decision) {
       if (
@@ -217,7 +225,7 @@ export class PolicyGate implements ToolGate {
         if (!isJsonObject(decision.ask.payload)) throw new TypeError('Invalid approval payload.');
         canonicalJson(decision.ask.payload);
       }
-      return this.#ask(call, decision.ask, scope, signal);
+      return this.#ask(request, decision.ask, scope, signal);
     }
     if ('rewrite' in decision) {
       if ('allow' in decision || 'input' in decision || !isJsonObject(decision.rewrite))
@@ -246,7 +254,12 @@ export class PolicyGate implements ToolGate {
         ...ids,
       };
     }
-    const answer = structuredClone(await this.#approver.approve(call, prompt, signal));
+    const response = await raceAbort(
+      Promise.resolve(this.#approver.approve(call, prompt, signal)),
+      signal,
+    );
+    signal.throwIfAborted();
+    const answer = structuredClone(response);
     if (!isJsonObject(answer as unknown) || typeof answer.approved !== 'boolean')
       throw new TypeError('Invalid tool approval answer.');
     if (!answer.approved) {
@@ -290,10 +303,16 @@ export class GateChain implements ToolGate {
   }
 
   async check(call: ToolCall, signal: AbortSignal): Promise<GateDecision> {
-    let current = call;
+    signal.throwIfAborted();
+    let current = structuredClone(call);
     let rewritten = false;
     for (const gate of this.#gates) {
-      const decision = parseGateDecision(await gate.check(current, signal));
+      const verdict = await raceAbort(
+        Promise.resolve(gate.check(structuredClone(current), signal)),
+        signal,
+      );
+      signal.throwIfAborted();
+      const decision = parseGateDecision(verdict);
       if (!decision.allow) return decision;
       if (decision.input !== undefined) {
         current = { ...current, input: decision.input };
