@@ -95,7 +95,10 @@ async function prepare(): Promise<void> {
           // Apps load the QuickJS binary themselves, so they depend on quickjs-wasi directly.
           'quickjs-wasi': await catalogVersion('quickjs-wasi'),
         },
-        devDependencies: { '@types/node': await catalogVersion('@types/node') },
+        devDependencies: {
+          '@types/node': await catalogVersion('@types/node'),
+          '@cloudflare/workers-types': await catalogVersion('@cloudflare/workers-types'),
+        },
       },
       null,
       2,
@@ -167,6 +170,8 @@ async function prepare(): Promise<void> {
 async function typecheck(): Promise<void> {
   step('types: a consumer against the shipped .d.ts files');
   run(bin('tsc'), ['-p', join(out, 'tsconfig.json')]);
+  step('types: MCP with Cloudflare Workers globals');
+  run(bin('tsc'), ['-p', join(out, 'src', 'tsconfig.workers.json')]);
 }
 
 async function node(): Promise<void> {
