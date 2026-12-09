@@ -189,6 +189,7 @@ export class BoundedQueue<T> {                                                  
 }
 export class Glob { constructor(pattern: string, o?: { ignoreCase?: boolean }); matches(value: string): boolean; readonly literal: boolean }
 export function requireString(...): string; /* also requireInteger, requireNumber, requireFunction, requireOneOf: option checks for constructors */
+export function readChunks(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Uint8Array>;  // cancels the reader on abort or early exit
 export function safeCall<A extends unknown[]>(fn: ((...a: A) => unknown) | undefined, args: A, onError?: (e: unknown) => void): void;  // calls an observer; throws and rejections go to onError
 ```
 

@@ -1,6 +1,4 @@
-import { safeCall, TokenfoldError } from '@tokenfold/util';
-
-import { readChunks } from './read-chunks.ts';
+import { readChunks, safeCall, TokenfoldError } from '@tokenfold/util';
 
 /** One server-sent event. */
 export interface SseEvent {

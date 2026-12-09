@@ -1,6 +1,6 @@
 import { parseRetryAfter } from '@tokenfold/ai';
 import { SseDecoder } from '@tokenfold/ai/sse';
-import { isJsonObject, requireInteger } from '@tokenfold/util';
+import { isJsonObject, readChunks, requireInteger } from '@tokenfold/util';
 import type { AuthProvider } from './auth.ts';
 import { McpHttpError, McpProtocolError } from './errors.ts';
 import type { JsonRpcMessage } from './types.ts';
@@ -267,28 +267,13 @@ export class StreamableHttpTransport implements McpTransport {
   }
 
   async #json(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<JsonRpcMessage[]> {
-    const reader = body.getReader();
-    const cancel = (): void => {
-      void reader.cancel(signal.reason).catch(() => undefined);
-    };
-    signal.addEventListener('abort', cancel, { once: true });
     const decoder = new TextDecoder();
     let text = '';
     let bytes = 0;
-    try {
-      while (true) {
-        signal.throwIfAborted();
-        const chunk = await reader.read();
-        signal.throwIfAborted();
-        if (chunk.done) break;
-        bytes += chunk.value.byteLength;
-        checkMessageSize(bytes, this.maxMessageBytes);
-        text += decoder.decode(chunk.value, { stream: true });
-      }
-    } finally {
-      signal.removeEventListener('abort', cancel);
-      cancel();
-      reader.releaseLock();
+    for await (const chunk of readChunks(body, signal)) {
+      bytes += chunk.byteLength;
+      checkMessageSize(bytes, this.maxMessageBytes);
+      text += decoder.decode(chunk, { stream: true });
     }
     text += decoder.decode();
     if (text.trim() === '') return [];

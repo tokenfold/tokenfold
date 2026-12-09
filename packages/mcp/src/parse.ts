@@ -16,7 +16,7 @@ import type {
 
 const MAX_NAME = 256;
 const MAX_URI = 8192;
-const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const BASE64 = /^([A-Za-z0-9+/]*)={0,2}$/;
 
 function object(value: unknown, what: string): JsonObject {
   if (!isJsonObject(value))
@@ -99,11 +99,21 @@ export function parseResourceContents(value: unknown, maxBytes: number): McpReso
     if (typeof row.text === 'string') {
       bytes += encoder.encode(row.text).length;
       out.push({ type: 'text', uri, ...mime, text: row.text });
-    } else if (typeof row.blob === 'string' && BASE64.test(row.blob)) {
-      bytes += Math.floor((row.blob.length * 3) / 4);
-      out.push({ type: 'blob', uri, ...mime, blob: row.blob });
     } else {
-      throw new McpProtocolError('the server sent resource contents without text or base64 data.');
+      const blob = row.blob;
+      const digits = typeof blob === 'string' ? BASE64.exec(blob)?.[1]?.length : undefined;
+      if (
+        typeof blob !== 'string' ||
+        digits === undefined ||
+        digits % 4 === 1 ||
+        (digits !== blob.length && blob.length % 4 !== 0)
+      ) {
+        throw new McpProtocolError(
+          'the server sent resource contents without text or base64 data.',
+        );
+      }
+      bytes += Math.floor((digits * 3) / 4);
+      out.push({ type: 'blob', uri, ...mime, blob });
     }
     if (bytes > maxBytes)
       throw new McpProtocolError(`the resource is larger than ${maxBytes} bytes.`);

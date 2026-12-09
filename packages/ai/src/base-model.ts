@@ -1,11 +1,10 @@
-import { type JsonObject, requireString } from '@tokenfold/util';
+import { type JsonObject, readChunks, requireString } from '@tokenfold/util';
 import {
   AuthenticationError,
   ContextOverflowError,
   ProviderError,
   RateLimitError,
 } from './errors.ts';
-import { readChunks } from './read-chunks.ts';
 import { SseDecoder } from './sse.ts';
 import type { StrictToolTransform } from './strict-tools.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';

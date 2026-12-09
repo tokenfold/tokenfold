@@ -13,6 +13,7 @@ export {
   requireString,
 } from './options.ts';
 export { randomId } from './random.ts';
+export { readChunks } from './read-chunks.ts';
 export { safeCall } from './safe-call.ts';
 export { Semaphore, type SemaphoreOptions } from './semaphore.ts';
 export { clip } from './text.ts';
