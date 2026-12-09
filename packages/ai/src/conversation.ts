@@ -1,5 +1,6 @@
 import { safeCall } from '@tokenfold/util';
 import { InvalidResponseError } from './errors.ts';
+import { closeIterator, raceAbort } from './stream-iterator.ts';
 import type { AssistantMessage, Model, ModelEvent, ModelRequest, Pricing, Usage } from './types.ts';
 
 /**
@@ -11,13 +12,31 @@ export async function complete(
   request: ModelRequest,
   observer?: (event: ModelEvent) => void,
 ): Promise<{ message: AssistantMessage; usage?: Usage }> {
-  for await (const event of model.stream(request)) {
-    safeCall(observer, [event]);
-    if (event.type === 'done') {
-      return { message: event.message, ...(event.usage ? { usage: event.usage } : {}) };
+  const { signal } = request;
+  signal.throwIfAborted();
+  const iterator = model.stream(request)[Symbol.asyncIterator]();
+  let finished = false;
+  let usage: Usage | undefined;
+  try {
+    while (true) {
+      const next = await raceAbort(iterator.next(), signal);
+      signal.throwIfAborted();
+      if (next.done) {
+        finished = true;
+        break;
+      }
+      const event = next.value;
+      if (observer !== undefined) safeCall(observer, [structuredClone(event)]);
+      signal.throwIfAborted();
+      if (event.type === 'usage') usage = event.usage;
+      if (event.type === 'done') {
+        usage = event.usage ?? usage;
+        return { message: event.message, ...(usage === undefined ? {} : { usage }) };
+      }
     }
+  } finally {
+    if (!finished) await raceAbort(closeIterator(iterator), signal);
   }
-  request.signal.throwIfAborted();
   throw new InvalidResponseError(model.provider, 'the stream ended without a reply.');
 }
 

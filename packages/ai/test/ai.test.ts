@@ -1024,6 +1024,50 @@ describe('decorators', () => {
 });
 
 describe('complete and cost', () => {
+  it('complete preserves separately reported usage and isolates observer changes', async () => {
+    const usage = { inputTokens: 9, outputTokens: 2 };
+    const reply = textReply('original').events!.at(-1)!;
+    const model = new ScriptedModel([{ events: [{ type: 'usage', usage }, reply] }]);
+    const result = await complete(model, { messages: [], signal: signal() }, (event) => {
+      if (event.type === 'usage') Object.assign(event.usage, { inputTokens: 100 });
+      if (event.type === 'done') Object.assign(event.message, { content: [] });
+    });
+    assert.deepEqual(result.usage, { inputTokens: 9, outputTokens: 2 });
+    assert.deepEqual(result.message.content, [{ type: 'text', text: 'original' }]);
+  });
+
+  it('complete abandons a stalled read and its cleanup on caller cancellation', async () => {
+    const started = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const reason = new Error('stopped');
+    const pending = complete(
+      {
+        id: 'm',
+        provider: 'p',
+        info: {},
+        async *stream() {
+          started.resolve();
+          await released.promise;
+          yield { type: 'text', index: 0, text: 'late' };
+        },
+      },
+      { messages: [], signal: controller.signal },
+    );
+    await started.promise;
+    controller.abort(reason);
+    try {
+      const result = await Promise.race([
+        pending.catch((error) => error),
+        new Promise((resolve) => setTimeout(resolve, 0)),
+      ]);
+      assert.equal(result, reason);
+    } finally {
+      released.resolve();
+      await pending.catch(() => undefined);
+    }
+  });
+
   it('complete returns the reply and lets an observer watch safely', async () => {
     const seen: string[] = [];
     const { message } = await complete(

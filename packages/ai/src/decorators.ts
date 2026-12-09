@@ -1,5 +1,6 @@
 import { type Clock, requireInteger, SystemClock } from '@tokenfold/util';
 import { ModelTimeoutError, ProviderError } from './errors.ts';
+import { closeIterator, raceAbort } from './stream-iterator.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
 
 /**
@@ -36,14 +37,6 @@ async function* resume(
     }
   } finally {
     if (!next.done) await raceAbort(closeIterator(rest), signal);
-  }
-}
-
-async function closeIterator(iterator: AsyncIterator<ModelEvent>): Promise<void> {
-  try {
-    await iterator.return?.();
-  } catch {
-    // Cleanup must preserve the stream outcome.
   }
 }
 
@@ -204,21 +197,6 @@ export class TimeoutModel implements Model {
       }
     }
   }
-}
-
-/** Resolves with `promise`, or rejects with the signal's reason if it aborts first. */
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    // The inner promise may still reject later; it is abandoned, so mark it handled.
-    promise.catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  const { promise: aborted, reject } = Promise.withResolvers<never>();
-  const onAbort = (): void => reject(signal.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  return Promise.race([promise, aborted]).finally(() =>
-    signal.removeEventListener('abort', onAbort),
-  );
 }
 
 /**
