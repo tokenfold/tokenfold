@@ -367,6 +367,118 @@ describe('StreamableHttpTransport', () => {
     );
   });
 
+  it('stops between batched messages in the same server-sent event', async () => {
+    const message = { jsonrpc: '2.0', method: 'notifications/ping' };
+    const response = new Response(`data: ${JSON.stringify([message, message])}\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const transport = new StreamableHttpTransport({ url: URL_, fetch: async () => response });
+    const controller = new AbortController();
+    const stream = await transport.openStream({ signal: controller.signal });
+    assert.ok(stream);
+    const events = stream[Symbol.asyncIterator]();
+    assert.equal((await events.next()).done, false);
+    controller.abort(new Error('withdrawn'));
+    await assert.rejects(events.next(), /withdrawn/);
+  });
+
+  it('returns a notification acknowledgement while source cleanup is pending', async () => {
+    const cleanup = Promise.withResolvers<void>();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+        return cleanup.promise;
+      },
+    });
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () => new Response(body, { status: 202 }),
+    });
+    const sent = transport.send(
+      { jsonrpc: '2.0', method: 'notifications/ping' },
+      { signal: signal() },
+    );
+    try {
+      assert.deepEqual(
+        await Promise.race([sent, new Promise((resolve) => setTimeout(resolve, 0))]),
+        [],
+      );
+      assert.ok(cancelled);
+    } finally {
+      cleanup.resolve();
+      await sent;
+    }
+  });
+
+  it('unlocks the source after reading a JSON reply', async () => {
+    const response = Response.json({ jsonrpc: '2.0', id: 1, result: {} });
+    const transport = new StreamableHttpTransport({ url: URL_, fetch: async () => response });
+    await transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() });
+    assert.equal(response.body?.locked, false);
+  });
+
+  it('discards the unauthorized body even when token refresh fails', async () => {
+    const cleanup = Promise.withResolvers<void>();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+        return cleanup.promise;
+      },
+    });
+    const failure = new Error('refresh failed');
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () => new Response(body, { status: 401 }),
+      auth: {
+        token: async () => 'old',
+        onUnauthorized: async () => {
+          throw failure;
+        },
+      },
+    });
+    try {
+      await assert.rejects(
+        transport.send({ jsonrpc: '2.0', method: 'ping' }, { signal: signal() }),
+        failure,
+      );
+      assert.ok(cancelled);
+    } finally {
+      cleanup.resolve();
+    }
+  });
+
+  it('preserves cancellation while reading a JSON error reply', async () => {
+    const reading = Promise.withResolvers<void>();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          reading.resolve();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () =>
+        new Response(body, {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    const controller = new AbortController();
+    const reason = new Error('withdrawn');
+    const pending = transport.send(
+      { jsonrpc: '2.0', method: 'ping' },
+      { signal: controller.signal },
+    );
+    await reading.promise;
+    controller.abort(reason);
+    await assert.rejects(pending, reason);
+    assert.equal(body.locked, false);
+  });
+
   it('refreshes once on 401, and never puts the body in errors', async () => {
     let calls = 0;
     let refreshed = 0;

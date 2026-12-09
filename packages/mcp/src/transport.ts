@@ -132,24 +132,27 @@ export class StreamableHttpTransport implements McpTransport {
         type.startsWith('application/json') &&
         response.body !== null
       ) {
-        const replies = await this.#json(abortable(response.body, options.signal)).catch(() => []);
+        const replies = await this.#json(abortable(response.body, options.signal)).catch(() => {
+          options.signal.throwIfAborted();
+          return [];
+        });
         if (replies.length > 0 && replies.every((m) => 'error' in m)) return replies;
       } else {
-        await cancelBody(response.body);
+        cancelBody(response.body);
       }
       throw this.#httpError(response);
     }
     const session = response.headers.get('mcp-session-id');
     if (session !== null && /^[\x21-\x7e]{1,256}$/.test(session)) this.#sessionId = session;
     if (response.status === 202 || response.status === 204 || response.body === null) {
-      await cancelBody(response.body);
+      cancelBody(response.body);
       return [];
     }
     // Piped through the signal, so a stalled stream is cancelled when the request is.
     const stream = abortable(response.body, options.signal);
     if (type.startsWith('text/event-stream')) return this.#events(stream, options.signal);
     if (type.startsWith('application/json')) return this.#json(stream);
-    await cancelBody(stream);
+    cancelBody(stream);
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
@@ -165,7 +168,7 @@ export class StreamableHttpTransport implements McpTransport {
     if (response.ok && response.body !== null && type.startsWith('text/event-stream')) {
       return this.#streamEvents(abortable(response.body, options.signal), options.signal);
     }
-    await cancelBody(response.body);
+    cancelBody(response.body);
     if (response.status === 405) return undefined;
     if (!response.ok) throw this.#httpError(response);
     if (response.body === null) return undefined;
@@ -181,13 +184,8 @@ export class StreamableHttpTransport implements McpTransport {
       const signal = AbortSignal.timeout(5000);
       const headers = await this.#requestHeaders({}, signal);
       headers.set('mcp-session-id', session);
-      const response = await this.#fetch(this.url, {
-        method: 'DELETE',
-        headers,
-        redirect: 'manual',
-        signal,
-      });
-      await cancelBody(response.body);
+      const response = await this.#fetchChecked({ method: 'DELETE', headers, signal });
+      cancelBody(response.body);
     } catch {
       // The server forgets idle sessions on its own.
     }
@@ -195,11 +193,16 @@ export class StreamableHttpTransport implements McpTransport {
 
   /** Sends a request; on 401 the `auth` provider gets one chance to refresh before it is sent again. */
   async #authorized(send: () => Promise<Response>, signal: AbortSignal): Promise<Response> {
+    signal.throwIfAborted();
     const response = await send();
     if (response.status !== 401 || this.#auth?.onUnauthorized === undefined) return response;
-    const refreshed = await this.#auth.onUnauthorized(response, signal);
-    await cancelBody(response.body);
-    return refreshed ? send() : response;
+    try {
+      const refreshed = await this.#auth.onUnauthorized(response, signal);
+      signal.throwIfAborted();
+      return refreshed ? send() : response;
+    } finally {
+      cancelBody(response.body);
+    }
   }
 
   async #post(body: string, options: SendOptions): Promise<Response> {
@@ -220,8 +223,9 @@ export class StreamableHttpTransport implements McpTransport {
       init.signal.throwIfAborted();
       throw new McpHttpError(0, 'network', { cause });
     }
-    if (isRedirect(response)) {
-      await cancelBody(response.body);
+    if (init.signal.aborted || isRedirect(response)) {
+      cancelBody(response.body);
+      init.signal.throwIfAborted();
       throw new McpHttpError(response.status, 'redirect');
     }
     return response;
@@ -234,6 +238,7 @@ export class StreamableHttpTransport implements McpTransport {
     const headers = new Headers({ ...this.#headers, ...extra });
     if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
     const token = await this.#auth?.token(signal);
+    signal.throwIfAborted();
     if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
     return headers;
   }
@@ -269,7 +274,8 @@ export class StreamableHttpTransport implements McpTransport {
           throw new McpProtocolError('the server message is too large.');
       }
     } finally {
-      await reader.cancel().catch(() => undefined);
+      void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
     text += decoder.decode();
     if (text.trim() === '') return [];
@@ -292,8 +298,10 @@ export class StreamableHttpTransport implements McpTransport {
       if (event.data.trim() === '') continue;
       const value = parseJson(event.data);
       const id = event.id !== undefined && event.id.length <= 256 ? { id: event.id } : {};
-      for (const item of Array.isArray(value) ? value : [value])
+      for (const item of Array.isArray(value) ? value : [value]) {
+        signal.throwIfAborted();
         yield { ...id, message: toMessage(item) };
+      }
     }
   }
 }
@@ -317,11 +325,16 @@ function abortable(
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let onAbort: () => void;
+  const cancel = (reason: unknown): void => {
+    signal.removeEventListener('abort', onAbort);
+    void reader.cancel(reason).catch(() => undefined);
+    reader.releaseLock();
+  };
   return new ReadableStream({
     start(controller) {
       onAbort = () => {
         controller.error(signal.reason);
-        void reader.cancel(signal.reason).catch(() => undefined);
+        cancel(signal.reason);
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
@@ -338,16 +351,14 @@ function abortable(
         controller.error(error);
       }
       signal.removeEventListener('abort', onAbort);
+      reader.releaseLock();
     },
-    cancel(reason) {
-      signal.removeEventListener('abort', onAbort);
-      return reader.cancel(reason);
-    },
+    cancel,
   });
 }
 
-function cancelBody(body: ReadableStream<Uint8Array> | null): Promise<void> | undefined {
-  return body?.cancel().catch(() => undefined);
+function cancelBody(body: ReadableStream<Uint8Array> | null): void {
+  void body?.cancel().catch(() => undefined);
 }
 
 function contentType(response: Response): string {
