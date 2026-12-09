@@ -11,6 +11,7 @@ import {
 } from '@tokenfold/ai';
 import { ScriptedModel, type ScriptedReply, textReply, toolCallReply } from '@tokenfold/ai/testing';
 import { s } from '@tokenfold/schema';
+import { ManualClock } from '@tokenfold/util';
 import {
   Agent,
   type AgentOptions,
@@ -373,6 +374,89 @@ describe('parallel execution', () => {
 });
 
 describe('stopping and recovery', () => {
+  it('ends at the run deadline during a stalled model read and checkpoints partial text', async () => {
+    const clock = new ManualClock();
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { run, observer } = setup([], {
+      clock,
+      limits: { maxTurns: 2, deadlineMs: 5 },
+      model: {
+        id: 'slow',
+        provider: 'test',
+        info: {},
+        async *stream() {
+          yield { type: 'text', index: 0, text: 'partial' };
+          reading.resolve();
+          await release.promise;
+        },
+      },
+    });
+    const controller = new AbortController();
+    const result = run([], { signal: controller.signal });
+    await reading.promise;
+    clock.advance(5);
+    try {
+      const ended = await Promise.race([
+        result,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 100)),
+      ]);
+      assert.ok(ended);
+      assert.deepEqual(ended.end, { type: 'end', reason: 'limit', limit: 'deadline' });
+      assert.equal((ended.added[0] as AssistantMessage).interrupted, true);
+      assert.equal(observer.of('end').length, 1);
+      assert.equal(controller.signal.aborted, false);
+    } finally {
+      controller.abort();
+      release.resolve();
+      await result.catch(() => undefined);
+    }
+  });
+
+  it('accounts for each tool call when a deadline expires during a batch', async () => {
+    const clock = new ManualClock();
+    const log: string[] = [];
+    const tool = echoTool(log, {
+      run: async () => {
+        log.push('called');
+        clock.advance(5);
+        return 'finished';
+      },
+    });
+    const { run } = setup(
+      [
+        callsReply([
+          { id: 'one', name: 'echo', args: { text: 'one' } },
+          { id: 'two', name: 'echo', args: { text: 'two' } },
+        ]),
+      ],
+      { tools: [tool], clock, limits: { maxTurns: 3, deadlineMs: 5 } },
+    );
+    const outcome = await run();
+    assert.equal(outcome.end.limit, 'deadline');
+    assert.deepEqual(log, ['called']);
+    assert.equal(messageText(toolResults(outcome.messages)[0]!), 'finished');
+    assert.deepEqual(
+      toolResults(outcome.messages).map((message) => message.callId),
+      ['one', 'two'],
+    );
+  });
+
+  it('releases the deadline timer when a run completes early', async () => {
+    const clock = new ManualClock();
+    let pending = 0;
+    const { run } = setup(
+      () => {
+        pending = clock.pending;
+        return textReply('done');
+      },
+      { clock, limits: { maxTurns: 1, deadlineMs: 100 } },
+    );
+    assert.equal((await run()).end.reason, 'complete');
+    assert.equal(pending, 1);
+    assert.equal(clock.pending, 0);
+  });
+
   it('closes unanswered calls honestly when stopped mid-tool', async () => {
     const controller = new AbortController();
     const stubborn = new FunctionTool({
