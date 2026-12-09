@@ -239,6 +239,41 @@ function sse(messages: readonly unknown[]): string {
 }
 
 describe('McpClient against a legacy server', () => {
+  for (const ending of ['failure', 'close'] as const) {
+    it(`keeps a pending legacy handshake unpublished on ${ending}`, async () => {
+      const server = new FakeLegacyServer();
+      const entered = Promise.withResolvers<void>();
+      const notification = Promise.withResolvers<Response>();
+      let notifications = 0;
+      const transport = new StreamableHttpTransport({
+        url: URL_,
+        fetch: async (input, init) => {
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+          if (body.method === 'notifications/initialized' && ++notifications === 1) {
+            entered.resolve();
+            return notification.promise;
+          }
+          return server.fetch(input, init);
+        },
+      });
+      const client = new McpClient({ transport, era: 'legacy' });
+      const first = client.connect();
+      await entered.promise;
+      const second = client.connect();
+      assert.equal(client.hello, undefined);
+      if (ending === 'close') await client.close();
+      notification.resolve(new Response(null, { status: ending === 'close' ? 202 : 503 }));
+      const expected = ending === 'close' ? McpProtocolError : McpHttpError;
+      await Promise.all([assert.rejects(first, expected), assert.rejects(second, expected)]);
+      assert.equal(client.hello, undefined);
+      if (ending === 'failure') {
+        assert.equal((await client.connect()).era, 'legacy');
+        assert.equal(notifications, 2);
+        await client.close();
+      }
+    });
+  }
+
   it('falls back to initialize, keeps the session, and sends protocol headers', async () => {
     const server = new FakeLegacyServer();
     const client = new McpClient({
