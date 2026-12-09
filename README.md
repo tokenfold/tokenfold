@@ -44,7 +44,7 @@ pnpm add @tokenfold/agent @tokenfold/ai
 
 The [examples guide](examples/README.md) includes four runnable projects. Follow a release-notes
 assistant through policy checks and approvals, score its work with an eval suite, recover a refund
-after a simulated crash, or keep a local cache in sync with an MCP server.
+after a simulated crash, or [keep a local cache in sync with an MCP server](docs/watch-mcp-resources.md).
 
 The design is in [docs/design.md](docs/design.md). Contributor rules are in [AGENTS.md](AGENTS.md).
 

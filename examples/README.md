@@ -64,7 +64,7 @@ Follow the [request and retry](durable/src/main.ts) alongside the [refund tool a
 
 ## Keep a handbook cache current
 
-The [cache](mcp/src/handbook-cache.ts) reads resources from the [handbook server](mcp/src/handbook-server.ts).
+[Keep a local copy of MCP resources current](../docs/watch-mcp-resources.md) explains when to reread one page, reload the list, or renew the subscription.
 
 1. Serves a handbook in process with the official MCP SDK: one resource per page, a URI template
    for any page, and an `ask-handbook` prompt.

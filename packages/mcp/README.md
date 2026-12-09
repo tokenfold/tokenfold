@@ -46,6 +46,8 @@ transparently, since the server didn't run the request it rejected.
 
 ## Listening for changes
 
+For a runnable example, [watch the handbook cache update after a page edit and a page addition](../../docs/watch-mcp-resources.md).
+
 A server tells the client when its lists change, or when a resource it watches changes. Those
 notifications can arrive on any reply, but `listen` keeps a stream open for them:
 
