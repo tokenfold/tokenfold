@@ -75,9 +75,76 @@ describe('MemoryWorkspace', () => {
     assert.equal(normalizePath('./a//b/./c/'), 'a/b/c');
   });
 
+  it('validates seed paths and file maps during construction', () => {
+    const conflictingPaths: Record<string, string>[] = [
+      { '.': 'x' },
+      { a: 'x', 'a/b': 'y' },
+      { 'a/b': 'y', a: 'x' },
+    ];
+    for (const files of conflictingPaths) {
+      assert.throws(() => workspace(files), WorkspaceError);
+    }
+    for (const files of [null, true, 'abc', [], new Map()]) {
+      assert.throws(() => workspace(files as unknown as Record<string, string>), TypeError);
+    }
+  });
+
+  it('copies binary input and isolates every read from the stored bytes', async () => {
+    const { Buffer } = await import('node:buffer');
+    const input = Buffer.from([1, 2]);
+    const ws = new MemoryWorkspace({ maxFiles: 2, maxBytes: 4, files: { seed: input } });
+    await ws.write('copy', input);
+    input.fill(9);
+    (await ws.readBytes('copy')).fill(8);
+    assert.deepEqual([...(await ws.readBytes('seed'))], [1, 2]);
+    assert.deepEqual([...(await ws.readBytes('copy'))], [1, 2]);
+    assert.equal(ws.size, 4);
+  });
+
+  it('requires a nonnegative integer read limit', async () => {
+    const ws = workspace({ a: 'x', empty: '' });
+    for (const limit of [Number.NaN, Infinity, -1, 1.5, '1', null]) {
+      await assert.rejects(ws.readBytes('a', { maxBytes: limit as number }), RangeError);
+    }
+    assert.equal(await ws.read('empty', { maxBytes: 0 }), '');
+    await assert.rejects(
+      ws.read('a', { maxBytes: 0 }),
+      (error: unknown) => error instanceof WorkspaceError && error.code === 'too_large',
+    );
+  });
+
+  it('rejects malformed version preconditions before changing a file', async () => {
+    const ws = workspace({ a: 'old' });
+    const stat = await ws.stat('a');
+    for (const invalid of [0, false, {}]) {
+      const options = { expectedVersion: invalid as unknown as string };
+      await assert.rejects(ws.write('a', 'replacement', options), TypeError);
+      await assert.rejects(ws.write('b', 'new', options), TypeError);
+    }
+    assert.deepEqual(await ws.stat('a'), stat);
+    assert.equal(await ws.read('a'), 'old');
+    assert.equal(await ws.stat('b'), null);
+    assert.equal(ws.size, 3);
+  });
+
+  it('allows only one concurrent rename to claim a destination', async () => {
+    const ws = workspace({ a: 'one', b: 'two' });
+    const moves = await Promise.allSettled([ws.rename('a', 'c'), ws.rename('b', 'c')]);
+    assert.equal(moves.filter((move) => move.status === 'fulfilled').length, 1);
+    assert.equal(ws.size, 6);
+    assert.equal((await ws.list('')).length, 2);
+  });
+
   it('bounds files and bytes, and moves a file even when full', async () => {
     const ws = new MemoryWorkspace({ maxFiles: 2, maxBytes: 10 });
-    await ws.write('a', '12345');
+    const original = await ws.write('a', '12345');
+    await assert.rejects(
+      ws.write('a', '🍊🍊🍊', { expectedVersion: original.version }),
+      (e: unknown) => e instanceof WorkspaceError && e.code === 'full',
+    );
+    assert.equal(await ws.read('a'), '12345');
+    assert.equal((await ws.stat('a'))?.version, original.version);
+    assert.equal(ws.size, 5);
     await assert.rejects(
       ws.write('b', '1234567'),
       (e: unknown) => e instanceof WorkspaceError && e.code === 'full',
@@ -237,6 +304,37 @@ describe('WorkspaceToolkit', () => {
     assert.equal(await ws.read('code.ts'), 'let a := $&;\nlet b := 1;\n');
   });
 
+  it('applies the write limit to new files and to the complete replacement result', async () => {
+    const ws = workspace({ file: 'aaa' });
+    const registry = tools(ws, { maxWriteChars: 4 });
+    const write = registry.get('write_file')!;
+    const edit = registry.get('edit_file')!;
+    await call(write, { path: 'other', content: '🐝🐝ab' });
+    const sameSize = await call(edit, { path: 'other', old_text: 'b', new_text: 'c' });
+    assert.match(text(sameSize), /Replaced 1 occurrence/);
+    assert.equal(await ws.read('other'), '🐝🐝ac');
+    const extra = await call(edit, { path: 'other', old_text: 'a', new_text: 'aa' });
+    assert.match(text(extra), /too large/);
+
+    const original = await ws.stat('file');
+    const input = { path: 'file', old_text: 'a', new_text: '$&', replace_all: true };
+    assert.match(text(await call(edit, input)), /too large/);
+    assert.deepEqual(await ws.stat('file'), original);
+    assert.match(
+      text(await call(edit, { ...input, old_text: 'aa', new_text: '$&!' })),
+      /Replaced 1 occurrence/,
+    );
+    assert.equal(await ws.read('file'), '$&!a');
+  });
+
+  it('counts surrogate pairs across replacement boundaries', async () => {
+    const ws = workspace({ file: '🐝' });
+    const edit = tools(ws, { maxWriteChars: 1 }).get('edit_file')!;
+    const result = await call(edit, { path: 'file', old_text: '\udc1d', new_text: '\udc1b' });
+    assert.match(text(result), /Replaced 1 occurrence/);
+    assert.equal(await ws.read('file'), '🐛');
+  });
+
   it('writes, lists and finds files', async () => {
     const ws = workspace();
     const registry = tools(ws);
@@ -308,6 +406,39 @@ describe('WorkspaceToolkit', () => {
 });
 
 describe('ShellTool', () => {
+  it('limits returned output to whole characters within the byte budget', async () => {
+    const shell: Shell = {
+      exec: async () => ({ exitCode: 0, output: 'é🍊x', truncated: false, timedOut: false }),
+    };
+    for (const [limit, expected] of [
+      [5, 'é\n[Output cut at 5 bytes.]'],
+      [6, 'é🍊\n[Output cut at 6 bytes.]'],
+      [7, 'é🍊x'],
+    ] as const) {
+      const tool = new ShellTool(shell, { maxOutputBytes: limit });
+      assert.equal(text(await call(tool, { command: 'run' })), `exit code 0\n${expected}`);
+    }
+  });
+
+  it('returns the command result when a progress observer throws', async () => {
+    const shell: Shell = {
+      exec: async (_, options) => {
+        options.onOutput?.('hello', 'stderr');
+        return { exitCode: 0, output: 'done', truncated: false, timedOut: false };
+      },
+    };
+    const result = await call(
+      new ShellTool(shell),
+      { command: 'run' },
+      ctx({
+        progress() {
+          throw new Error('observer failed');
+        },
+      }),
+    );
+    assert.equal(text(result), 'exit code 0\ndone');
+  });
+
   it('passes limits to the shell and reports exit codes and truncation', async () => {
     const seen: unknown[] = [];
     const shell: Shell = {
@@ -343,6 +474,59 @@ describe('ShellTool', () => {
   });
 });
 
+describe('FakeScriptEngine', () => {
+  it('rechecks the absolute deadline if a timer wakes early', async () => {
+    const clock = new ManualClock(1000);
+    const sleep = clock.sleep.bind(clock);
+    let first = true;
+    clock.sleep = (ms, signal) => {
+      if (!first) return sleep(ms, signal);
+      first = false;
+      return Promise.resolve();
+    };
+    const engine = new FakeScriptEngine({ ok: async () => 'ok' }, { clock });
+    const result = await engine.run(
+      'ok',
+      { tools: [], call: async () => null, print() {} },
+      {
+        deadline: 1001,
+        signal: new AbortController().signal,
+      },
+    );
+    assert.equal(result, 'ok');
+    assert.equal(clock.pending, 0);
+  });
+
+  it('checks an injected deadline before starting and bounds the recorded runs', async () => {
+    const clock = new ManualClock(1000);
+    const ran: string[] = [];
+    const engine = new FakeScriptEngine(
+      {
+        first: async () => {
+          ran.push('first');
+          return null;
+        },
+        later: async () => {
+          ran.push('later');
+          return null;
+        },
+      },
+      { clock, maxRuns: 1 },
+    );
+    const host = { tools: [], print: () => undefined, call: async () => null };
+    const options = { deadline: 1000, signal: new AbortController().signal };
+    await assert.rejects(engine.run('first', host, options), /deadline/);
+    assert.deepEqual(ran, []);
+    await engine.run('first', host, { ...options, deadline: 1010 });
+    await engine.run('later', host, { ...options, deadline: 1010 });
+    assert.deepEqual(
+      engine.runs.map((run) => run.script),
+      ['later'],
+    );
+    assert.equal(clock.pending, 0);
+  });
+});
+
 describe('CodemodeTool', () => {
   const add = new FunctionTool({
     name: 'add',
@@ -361,30 +545,42 @@ describe('CodemodeTool', () => {
   });
 
   it('runs a script that calls tools, with printed output and a return value', async () => {
-    const engine = new FakeScriptEngine({
-      sum: async (host) => {
-        const x = (await host.call('add', { a: 1, b: 2 }, new AbortController().signal)) as number;
-        const y = (await host.call('add', { a: x, b: 10 }, new AbortController().signal)) as number;
-        host.print(`total ${y}`);
-        try {
-          await host.call('fails', {}, new AbortController().signal);
-        } catch (error) {
-          host.print((error as Error).message);
-        }
-        return { y };
+    const clock = new ManualClock(1000);
+    const engine = new FakeScriptEngine(
+      {
+        sum: async (host) => {
+          const x = (await host.call(
+            'add',
+            { a: 1, b: 2 },
+            new AbortController().signal,
+          )) as number;
+          const y = (await host.call(
+            'add',
+            { a: x, b: 10 },
+            new AbortController().signal,
+          )) as number;
+          host.print(`total ${y}`);
+          try {
+            await host.call('fails', {}, new AbortController().signal);
+          } catch (error) {
+            host.print((error as Error).message);
+          }
+          return { y };
+        },
       },
-    });
+      { clock },
+    );
     const tool = new CodemodeTool({
       engine,
       tools: [add, fails],
       gate: null,
-      clock: new ManualClock(1000),
+      clock,
     });
     const result = await call(tool, { script: 'sum' }, ctx({ operationId: 'thread:c9' }));
     assert.equal(text(result), 'total 13\nnope\nReturned: {"y":13}');
     assert.deepEqual((result as { structured?: Json }).structured, { y: 13 });
     const run = engine.runs[0]!.options;
-    assert.equal(run.startedAt, 1000);
+    assert.equal(run.deadline, 31_000);
     const again = new FakeScriptEngine({ sum: async () => null });
     await call(
       new CodemodeTool({ engine: again, tools: [add], gate: null }),
@@ -392,6 +588,133 @@ describe('CodemodeTool', () => {
       ctx({ operationId: 'thread:c9' }),
     );
     assert.equal(again.runs[0]!.options.seed, run.seed, 'the same call gets the same seed');
+    assert.equal(
+      again.runs[0]!.options.startedAt,
+      run.startedAt,
+      'replay sees the same virtual time',
+    );
+  });
+
+  it('closes host calls after script completion, including calls awaiting a gate', async () => {
+    const gateStarted = Promise.withResolvers<void>();
+    const releaseGate = Promise.withResolvers<void>();
+    let executions = 0;
+    const count = new FunctionTool({
+      name: 'count',
+      description: 'Count calls',
+      input: s.object({}),
+      run: async () => {
+        executions++;
+        return 'ok';
+      },
+    });
+    const signal = new AbortController().signal;
+    let later!: () => Promise<Json>;
+    let pending!: Promise<Json>;
+    const engine = new FakeScriptEngine({
+      done: async (host) => {
+        later = () => host.call('count', {}, signal);
+        pending = later();
+        void pending.catch(() => undefined);
+        await gateStarted.promise;
+        return null;
+      },
+    });
+    const tool = new CodemodeTool({
+      engine,
+      tools: [count],
+      gate: {
+        check: async () => {
+          gateStarted.resolve();
+          await releaseGate.promise;
+          return { allow: true };
+        },
+      },
+    });
+    await call(tool, { script: 'done' });
+    releaseGate.resolve();
+    await assert.rejects(pending);
+    await assert.rejects(later());
+    assert.equal(executions, 0);
+  });
+
+  it('counts separators in printed output and keeps complete characters at the cutoff', async () => {
+    const engine = new FakeScriptEngine({
+      log: async (host) => {
+        host.print('a'.repeat(98));
+        host.print('😀');
+        host.print('');
+        return null;
+      },
+    });
+    const tool = new CodemodeTool({ engine, tools: [], gate: null, maxOutputChars: 100 });
+    assert.equal(
+      text(await call(tool, { script: 'log' })),
+      `${'a'.repeat(98)}\n[Output cut at 100 characters.]`,
+    );
+  });
+
+  it('refuses a tool call at the deadline even before the timer callback runs', async () => {
+    const clock = new ManualClock(0);
+    let ran = false;
+    const tool = new CodemodeTool({
+      clock,
+      gate: null,
+      tools: [
+        new FunctionTool({
+          name: 'mark',
+          description: 'Record a call',
+          input: s.object({}),
+          run: async () => {
+            ran = true;
+            return 'ok';
+          },
+        }),
+      ],
+      engine: {
+        run: async (_, host, options) => {
+          clock.advance(1000);
+          return host.call('mark', {}, options.signal);
+        },
+      },
+    });
+    assert.match(
+      text(await call(tool, { script: 'boundary', timeout_seconds: 1 })),
+      /ran past 1 seconds/,
+    );
+    assert.equal(ran, false);
+  });
+
+  it('enforces the deadline when an engine ignores cancellation', async () => {
+    const clock = new ManualClock(1000);
+    const started = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<Json>();
+    const tool = new CodemodeTool({
+      tools: [],
+      gate: null,
+      clock,
+      engine: {
+        run: async () => {
+          started.resolve();
+          return stalled.promise;
+        },
+      },
+    });
+    const running = call(tool, { script: 'wait', timeout_seconds: 1 });
+    await started.promise;
+    clock.advance(1000);
+    try {
+      const answer = await Promise.race([
+        running,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 0)),
+      ]);
+      assert.ok(answer);
+      assert.match(text(answer), /ran past 1 seconds/);
+    } finally {
+      stalled.resolve(null);
+      await running;
+    }
+    assert.equal(clock.pending, 0);
   });
 
   it('describes tools as TypeScript', () => {
@@ -426,6 +749,59 @@ describe('CodemodeTool', () => {
     );
     assert.match(text(result), /Tool approval failed for add; the run is stopping/);
     assert.deepEqual(stops, ['stop']);
+  });
+
+  it('stops code mode when a gate returns a malformed verdict', async () => {
+    const engine = new FakeScriptEngine({
+      one: (host) => host.call('add', { a: 1, b: 2 }, new AbortController().signal),
+    });
+    for (const verdict of [
+      { allow: 'false' },
+      { allow: true, input: [] },
+      { allow: true, stop: true },
+    ]) {
+      const tool = new CodemodeTool({
+        engine,
+        tools: [add],
+        gate: { check: async () => verdict as never },
+      });
+      let stopped = false;
+      const result = await call(
+        tool,
+        { script: 'one' },
+        ctx({
+          stopRun: () => {
+            stopped = true;
+          },
+        }),
+      );
+      assert.equal(stopped, true);
+      assert.ok(typeof result === 'object' && result.isError);
+    }
+  });
+
+  it('cancels queued calls when a gate stops the script', async () => {
+    let checked = 0;
+    const engine = new FakeScriptEngine({
+      batch: async (host) => {
+        const signal = new AbortController().signal;
+        const calls = [1, 2, 3].map((a) => host.call('add', { a, b: 0 }, signal));
+        return (await Promise.allSettled(calls)).map((result) => result.status);
+      },
+    });
+    const tool = new CodemodeTool({
+      engine,
+      tools: [add],
+      maxParallel: 1,
+      gate: {
+        check: async () =>
+          ++checked === 1 ? { allow: false, reason: 'stop', stop: true } : { allow: true },
+      },
+    });
+    const result = await call(tool, { script: 'batch' });
+    assert.ok(typeof result === 'object');
+    assert.deepEqual(result.structured, ['rejected', 'rejected', 'rejected']);
+    assert.equal(checked, 1);
   });
 
   it('requires a gate, and refuses further calls once a gate stops the run', async () => {
@@ -501,16 +877,19 @@ describe('CodemodeTool', () => {
 
   it('reports a timeout the same way when the engine stops the script first', async () => {
     const clock = new ManualClock(0);
-    const engine = new FakeScriptEngine({
-      // The engine's own deadline fires before the tool's timer does.
-      overdue: async () => {
-        clock.advance(1000);
-        throw new Error('The script ran past its deadline.');
+    const engine = new FakeScriptEngine(
+      {
+        // The engine's own deadline fires before the tool's timer does.
+        overdue: async () => {
+          clock.advance(1000);
+          throw new Error('The script ran past its deadline.');
+        },
+        broken: async () => {
+          throw new Error('ReferenceError: x is not defined');
+        },
       },
-      broken: async () => {
-        throw new Error('ReferenceError: x is not defined');
-      },
-    });
+      { clock },
+    );
     const tool = new CodemodeTool({ engine, tools: [add], gate: null, clock });
     assert.match(
       text(await call(tool, { script: 'overdue', timeout_seconds: 1 })),
@@ -541,6 +920,77 @@ describe('MemoryStep conformance', () => {
 });
 
 describe('MemoryStep', () => {
+  it('reserves capacity and shares pending work by name', async () => {
+    const step = new MemoryStep({ maxSteps: 1 });
+    const pending = Promise.withResolvers<{ value: number }>();
+    const first = step.do('one', () => pending.promise);
+    const second = step.do('one', async () => ({ value: 2 }));
+    await assert.rejects(
+      step.do('two', async () => 2),
+      /at most/,
+    );
+    pending.resolve({ value: 1 });
+    const [a, b] = await Promise.all([first, second]);
+    assert.deepEqual(a, b);
+    assert.notEqual(a, b);
+    assert.equal(step.runs('one'), 1);
+  });
+
+  it('holds a timed-out callback’s reservation and records its late success', async () => {
+    const step = new MemoryStep({ maxSteps: 1 });
+    const work = Promise.withResolvers<number>();
+    const first = step.do('one', () => work.promise, {
+      timeoutMs: 5,
+      retries: { limit: 1, delayMs: 0 },
+    });
+    const waiting = step.do('one', async () => 2);
+    await Promise.all([
+      assert.rejects(first, /longer than/),
+      assert.rejects(waiting, /longer than/),
+    ]);
+    assert.equal(step.runs('one'), 1);
+    await assert.rejects(
+      step.do('one', async () => 2),
+      /longer than/,
+    );
+    await assert.rejects(
+      step.do('two', async () => 2),
+      /at most/,
+    );
+    work.resolve(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(step.snapshot(), { one: 1 });
+    assert.equal(await step.do('one', async () => 2), 1);
+    assert.equal(step.runs('one'), 1);
+  });
+
+  it('releases a timed-out callback’s reservation after late failure', async () => {
+    const step = new MemoryStep({ maxSteps: 1 });
+    const work = Promise.withResolvers<number>();
+    await assert.rejects(
+      step.do('one', () => work.promise, {
+        timeoutMs: 5,
+        retries: { limit: 1, delayMs: 0 },
+      }),
+      /longer than/,
+    );
+    work.reject(new Error('late failure'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(step.snapshot(), {});
+    assert.equal(step.runs('one'), 1);
+    assert.equal(await step.do('one', async () => 2), 2);
+  });
+
+  it('bounds restored steps and undelivered events across types', async () => {
+    assert.throws(() => new MemoryStep({ maxSteps: 1, completed: { a: 0, b: 0 } }), RangeError);
+    const step = new MemoryStep({ maxQueuedEvents: 1 });
+    step.send('one', 1);
+    assert.throws(() => step.send('two', 2), /queued events/);
+    assert.equal(await step.waitForEvent('take', { type: 'one', timeoutMs: 10 }), 1);
+    step.send('two', 2);
+    assert.equal(await step.waitForEvent('another', { type: 'two', timeoutMs: 10 }), 2);
+  });
+
   it('records completed steps so a replay does not run them again', async () => {
     const first = new MemoryStep();
     let ran = 0;
@@ -602,6 +1052,12 @@ describe('MemoryStep', () => {
 describe('DurableAgent', () => {
   class Transcript {
     readonly messages: Message[] = [];
+    readonly keys = new Set<string>();
+    async appendOnce(id: string, message: Message): Promise<void> {
+      if (this.keys.has(id)) return;
+      this.messages.push(structuredClone(message));
+      this.keys.add(id);
+    }
     async read(): Promise<readonly Message[]> {
       return structuredClone(this.messages);
     }
@@ -640,6 +1096,32 @@ describe('DurableAgent', () => {
     assert.equal(transcript.messages.length, 2, 'the message was appended once');
   });
 
+  it('recovers a prompt whose append committed before the step was recorded', async () => {
+    const transcript = new Transcript();
+    const input = { name: 'p', message: userMessage('hi'), signal: new AbortController().signal };
+    const { agent } = make([textReply('hello')], []);
+    const appendOnce = transcript.appendOnce.bind(transcript);
+    transcript.appendOnce = async (id, message) => {
+      await appendOnce(id, message);
+      throw new Error('lost acknowledgement');
+    };
+    const step = new MemoryStep();
+    await assert.rejects(
+      new DurableAgent({ agent, step, transcript }).run(input),
+      /lost acknowledgement/,
+    );
+    transcript.appendOnce = appendOnce;
+    await new DurableAgent({
+      agent,
+      step: new MemoryStep({ completed: step.snapshot() }),
+      transcript,
+    }).run(input);
+    assert.deepEqual(
+      transcript.messages.map((m) => m.role),
+      ['user', 'assistant'],
+    );
+  });
+
   it('after a crash, reruns replay-safe calls and records others as unknown', async () => {
     const log: string[] = [];
     const tool = (name: string, replaySafe: boolean) =>
@@ -673,15 +1155,18 @@ describe('DurableAgent', () => {
     const unsafeTranscript = new Transcript();
     unsafeTranscript.messages.push(userMessage('go'), {
       ...crashed,
-      content: [{ type: 'tool_call', id: 't1', name: 'pay', arguments: {} }],
+      content: [
+        { type: 'tool_call', id: 't1', name: 'pay', arguments: {} },
+        { type: 'tool_call', id: 't2', name: 'read', arguments: {} },
+      ],
     });
-    const unsafe = make([textReply('checked')], [tool('pay', false)]);
+    const unsafe = make([textReply('checked')], [tool('pay', false), tool('read', true)]);
     await new DurableAgent({
       agent: unsafe.agent,
       step: new MemoryStep(),
       transcript: unsafeTranscript,
     }).run({ name: 'p', signal: new AbortController().signal });
-    assert.deepEqual(log, ['read'], 'the unsafe call did not run again');
+    assert.deepEqual(log, ['read', 'read'], 'only replay-safe calls ran again');
     assert.match(messageText(unsafeTranscript.messages[2]!), /outcome is unknown/);
   });
 });

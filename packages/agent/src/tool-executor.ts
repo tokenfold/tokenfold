@@ -1,5 +1,6 @@
 import type { ImagePart, TextPart, ToolCallPart, ToolMessage } from '@tokenfold/ai';
 import { clip, isJsonObject, type JsonObject, Semaphore } from '@tokenfold/util';
+import { parseGateDecision } from './gate-decision.ts';
 import {
   type BudgetTracker,
   type EventDispatcher,
@@ -244,18 +245,12 @@ export class ToolExecutor {
     let decisionId: string | undefined;
     if (gate !== undefined) {
       // Fails closed: a gate that throws stops the run, and the call stays unanswered.
-      const decision = await raceSignal(gate.check(structuredClone(invocation), signal), signal);
+      const decision = parseGateDecision(
+        await raceSignal(gate.check(structuredClone(invocation), signal), signal),
+      );
       signal.throwIfAborted();
-      if (!isJsonObject(decision as unknown) || typeof decision.allow !== 'boolean') {
-        throw new TypeError(
-          'ToolGate.check must return { allow: true } or { allow: false, reason }.',
-        );
-      }
       decisionId = decision.decisionId;
       if (!decision.allow) {
-        if (typeof decision.reason !== 'string' || decision.reason.trim() === '') {
-          throw new TypeError('A denying gate decision needs a reason.');
-        }
         if (decision.stop === true) this.#stopping = true;
         return this.#error(call, decision.reason, true, {
           ...(decisionId === undefined ? {} : { decisionId }),

@@ -104,10 +104,11 @@ Its `openStream` method is optional; without it, `listen` on the 2025 revisions 
 
 `approval` is required: an `ApprovalCatalog` (or your own `McpToolApproval`), or `null` to offer
 every tool the server lists on purpose. It chooses which tools the model may see. `ApprovalCatalog` starts every tool
-unapproved. Approving records a digest of the tool's name, description, schemas and hints. If the
+unapproved. Approving records a digest of the tool's name, title, description, schemas and hints. If the
 server later describes the tool differently, the tool is withheld as `changed` until approved again,
 since a new description could carry new instructions. Approval is checked when tools are listed
-and again on every call. A check that throws withholds the tool. `toolset.withheld` lists what was
+and again on every call. After a refresh removes, changes or withholds a tool, existing handles
+for that tool refuse calls. A check that throws withholds the tool. `toolset.withheld` lists what was
 withheld and why.
 
 ```ts

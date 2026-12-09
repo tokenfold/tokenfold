@@ -66,6 +66,7 @@ export class Crash extends Error {
 export class Storage implements DurableTranscript {
   readonly messages: Message[] = [];
   steps: Record<string, Json> = {};
+  readonly #operationIds = new Set<string>();
   #crashBefore: ((message: Message) => boolean) | undefined;
 
   crashOnceBefore(match: (message: Message) => boolean): void {
@@ -79,6 +80,17 @@ export class Storage implements DurableTranscript {
 
   async append(message: Message, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    this.#append(message);
+  }
+
+  async appendOnce(operationId: string, message: Message, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.#operationIds.has(operationId)) return;
+    this.#append(message);
+    this.#operationIds.add(operationId);
+  }
+
+  #append(message: Message): void {
     if (this.#crashBefore?.(message)) {
       this.#crashBefore = undefined;
       throw new Crash('The process died before this message was saved.');

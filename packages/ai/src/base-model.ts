@@ -5,6 +5,7 @@ import {
   ProviderError,
   RateLimitError,
 } from './errors.ts';
+import { readChunks } from './read-chunks.ts';
 import { SseDecoder } from './sse.ts';
 import type { StrictToolTransform } from './strict-tools.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
@@ -104,7 +105,11 @@ export abstract class BaseModel implements Model {
         cause,
       });
     }
-    if (!response.ok) throw await this.mapError(response);
+    if (!response.ok) {
+      const error = await this.mapError(response, request.signal);
+      request.signal.throwIfAborted();
+      throw error;
+    }
     if (response.body === null) {
       throw new ProviderError(
         this.provider,
@@ -133,9 +138,9 @@ export abstract class BaseModel implements Model {
   ): AsyncIterable<ModelEvent>;
 
   /** The error for a failed HTTP response. Reads at most 16 KiB of the body, only to classify it. */
-  protected async mapError(response: Response): Promise<ProviderError> {
+  protected async mapError(response: Response, signal?: AbortSignal): Promise<ProviderError> {
     const status = response.status;
-    const text = await readBounded(response, MAX_ERROR_BODY);
+    const text = await readBounded(response, MAX_ERROR_BODY, signal);
     const retryAfterMs = parseRetryAfter(response.headers);
     const options = { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
     if (status === 401 || status === 403) return new AuthenticationError(this.provider, options);
@@ -200,21 +205,21 @@ export function parseRetryAfter(headers: Headers, now: number = Date.now()): num
   return Number.isNaN(date) ? undefined : cap(date - now);
 }
 
-async function readBounded(response: Response, max: number): Promise<string> {
+async function readBounded(response: Response, max: number, signal?: AbortSignal): Promise<string> {
   if (response.body === null) return '';
-  const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = '';
+  let remaining = max;
   try {
-    while (text.length < max) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      text += decoder.decode(chunk.value, { stream: true });
+    for await (const chunk of readChunks(response.body, signal)) {
+      const bytes = chunk.subarray(0, remaining);
+      remaining -= bytes.length;
+      text += decoder.decode(bytes, { stream: true });
+      if (remaining === 0) break;
     }
   } catch {
+    signal?.throwIfAborted();
     // An unreadable error body still yields an error from its status.
-  } finally {
-    await reader.cancel().catch(() => undefined);
   }
-  return text.slice(0, max);
+  return text + decoder.decode();
 }

@@ -40,8 +40,19 @@ export class MemoryWorkspace implements Workspace {
   constructor(options: MemoryWorkspaceOptions) {
     this.maxFiles = requireInteger(options.maxFiles, 'maxFiles', { min: 1 });
     this.maxBytes = requireInteger(options.maxBytes, 'maxBytes', { min: 1 });
-    for (const [path, content] of Object.entries(options.files ?? {}))
-      this.#put(normalizePath(path), toBytes(content));
+    const files = options.files;
+    if (files !== undefined) {
+      if (
+        files === null ||
+        typeof files !== 'object' ||
+        Object.prototype.toString.call(files) !== '[object Object]'
+      ) {
+        throw new TypeError('files must be an object mapping paths to file contents.');
+      }
+      for (const path in files) {
+        if (Object.hasOwn(files, path)) this.#write(normalizePath(path), files[path]!);
+      }
+    }
   }
 
   /** Total bytes held. */
@@ -56,17 +67,19 @@ export class MemoryWorkspace implements Workspace {
   async readBytes(path: string, options: ReadOptions = {}): Promise<Uint8Array> {
     options.signal?.throwIfAborted();
     const normal = normalizePath(path);
+    const maxBytes = options.maxBytes;
+    if (maxBytes !== undefined) requireInteger(maxBytes, 'maxBytes');
     const file = this.#files.get(normal);
     if (file === undefined) {
       throw this.#isDir(normal)
         ? new WorkspaceError('not_a_file', normal, `${normal} is a directory.`)
         : new WorkspaceError('not_found', normal, `${normal || 'The path'} does not exist.`);
     }
-    if (options.maxBytes !== undefined && file.bytes.length > options.maxBytes) {
+    if (maxBytes !== undefined && file.bytes.length > maxBytes) {
       throw new WorkspaceError(
         'too_large',
         normal,
-        `${normal} is ${file.bytes.length} bytes, more than ${options.maxBytes}.`,
+        `${normal} is ${file.bytes.length} bytes, more than ${maxBytes}.`,
       );
     }
     return file.bytes.slice();
@@ -78,7 +91,13 @@ export class MemoryWorkspace implements Workspace {
     options: WriteOptions = {},
   ): Promise<{ version: string }> {
     options.signal?.throwIfAborted();
-    const normal = normalizePath(path);
+    const expected = options.expectedVersion;
+    if (expected !== undefined && expected !== null && typeof expected !== 'string')
+      throw new TypeError('expectedVersion must be a string or null.');
+    return { version: this.#write(normalizePath(path), content, expected) };
+  }
+
+  #write(normal: string, content: string | Uint8Array, expected?: string | null): string {
     if (normal === '')
       throw new WorkspaceError('invalid_path', normal, 'Cannot write to the workspace root.');
     if (this.#isDir(normal))
@@ -88,13 +107,40 @@ export class MemoryWorkspace implements Workspace {
         throw new WorkspaceError('not_a_file', dir, `${dir} is a file, not a directory.`);
     }
     const existing = this.#files.get(normal);
-    const expected = options.expectedVersion;
     if (expected === null && existing !== undefined)
       throw new WorkspaceError('conflict', normal, `${normal} already exists.`);
     if (typeof expected === 'string' && existing?.version !== expected) {
       throw new WorkspaceError('conflict', normal, `${normal} changed since version ${expected}.`);
     }
-    return { version: this.#put(normal, toBytes(content)) };
+    if (existing === undefined && this.#files.size >= this.maxFiles) {
+      throw new WorkspaceError(
+        'full',
+        normal,
+        `The workspace holds at most ${this.maxFiles} files.`,
+      );
+    }
+    if (typeof content !== 'string' && !(content instanceof Uint8Array)) {
+      throw new TypeError('content must be a string or a Uint8Array.');
+    }
+    const otherBytes = this.#bytes - (existing?.bytes.length ?? 0);
+    const available = this.maxBytes - otherBytes;
+    if (content.length > available)
+      throw new WorkspaceError(
+        'full',
+        normal,
+        `The workspace holds at most ${this.maxBytes} bytes.`,
+      );
+    const bytes = typeof content === 'string' ? encoder.encode(content) : new Uint8Array(content);
+    if (bytes.length > available)
+      throw new WorkspaceError(
+        'full',
+        normal,
+        `The workspace holds at most ${this.maxBytes} bytes.`,
+      );
+    const version = `v${++this.#counter}`;
+    this.#files.set(normal, { bytes, version });
+    this.#bytes = otherBytes + bytes.length;
+    return version;
   }
 
   async list(path: string, options: ListOptions = {}): Promise<Entry[]> {
@@ -158,7 +204,7 @@ export class MemoryWorkspace implements Workspace {
     if (file === undefined)
       throw new WorkspaceError('not_found', source, `${source} is not a file.`);
     if (source === target) return;
-    if ((await this.stat(target)) !== null)
+    if (this.#files.has(target) || this.#isDir(target))
       throw new WorkspaceError('exists', target, `${target} already exists.`);
     if (target === '')
       throw new WorkspaceError('invalid_path', target, 'Cannot rename to the workspace root.');
@@ -166,9 +212,8 @@ export class MemoryWorkspace implements Workspace {
       if (this.#files.has(dir))
         throw new WorkspaceError('not_a_file', dir, `${dir} is a file, not a directory.`);
     }
-    // Delete first, so a full workspace can still move a file.
-    this.#delete(source);
-    this.#put(target, file.bytes);
+    this.#files.delete(source);
+    this.#files.set(target, { bytes: file.bytes, version: `v${++this.#counter}` });
   }
 
   #isDir(path: string): boolean {
@@ -178,30 +223,10 @@ export class MemoryWorkspace implements Workspace {
     return false;
   }
 
-  #put(path: string, bytes: Uint8Array): string {
-    const existing = this.#files.get(path);
-    const nextBytes = this.#bytes - (existing?.bytes.length ?? 0) + bytes.length;
-    if (existing === undefined && this.#files.size >= this.maxFiles) {
-      throw new WorkspaceError('full', path, `The workspace holds at most ${this.maxFiles} files.`);
-    }
-    if (nextBytes > this.maxBytes)
-      throw new WorkspaceError('full', path, `The workspace holds at most ${this.maxBytes} bytes.`);
-    const version = `v${++this.#counter}`;
-    this.#files.set(path, { bytes: bytes.slice(), version });
-    this.#bytes = nextBytes;
-    return version;
-  }
-
   #delete(path: string): void {
     const file = this.#files.get(path);
     if (file === undefined) return;
     this.#bytes -= file.bytes.length;
     this.#files.delete(path);
   }
-}
-
-function toBytes(content: string | Uint8Array): Uint8Array {
-  if (typeof content === 'string') return encoder.encode(content);
-  if (content instanceof Uint8Array) return content;
-  throw new TypeError('content must be a string or a Uint8Array.');
 }

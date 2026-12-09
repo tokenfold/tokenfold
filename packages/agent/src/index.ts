@@ -1,4 +1,5 @@
 export { Agent } from './agent.ts';
+export { parseGateDecision } from './gate-decision.ts';
 export { MemoryCheckpointer } from './memory-checkpointer.ts';
 export {
   BaseTool,

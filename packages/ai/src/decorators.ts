@@ -1,5 +1,6 @@
 import { type Clock, requireInteger, SystemClock } from '@tokenfold/util';
 import { ModelTimeoutError, ProviderError } from './errors.ts';
+import { closeIterator, raceAbort } from './stream-iterator.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
 
 /**
@@ -10,11 +11,12 @@ async function firstEvent(
   model: Model,
   request: ModelRequest,
 ): Promise<{ first: IteratorResult<ModelEvent>; rest: AsyncIterator<ModelEvent> }> {
+  request.signal.throwIfAborted();
   const rest = model.stream(request)[Symbol.asyncIterator]();
   try {
-    return { first: await rest.next(), rest };
+    return { first: await raceAbort(rest.next(), request.signal), rest };
   } catch (error) {
-    await rest.return?.().catch(() => undefined);
+    await raceAbort(closeIterator(rest), request.signal);
     throw error;
   }
 }
@@ -22,13 +24,19 @@ async function firstEvent(
 async function* resume(
   first: IteratorResult<ModelEvent>,
   rest: AsyncIterator<ModelEvent>,
+  signal: AbortSignal,
 ): AsyncGenerator<ModelEvent> {
-  if (first.done) return;
-  yield first.value;
-  while (true) {
-    const next = await rest.next();
-    if (next.done) return;
-    yield next.value;
+  let next = first;
+  try {
+    signal.throwIfAborted();
+    while (!next.done) {
+      yield next.value;
+      signal.throwIfAborted();
+      next = await raceAbort(rest.next(), signal);
+      signal.throwIfAborted();
+    }
+  } finally {
+    if (!next.done) await raceAbort(closeIterator(rest), signal);
   }
 }
 
@@ -85,7 +93,7 @@ export class RetryingModel implements Model {
         await this.#clock.sleep(this.#delay(attempt, error), request.signal);
         continue;
       }
-      yield* resume(started.first, started.rest);
+      yield* resume(started.first, started.rest, request.signal);
       return;
     }
   }
@@ -98,9 +106,10 @@ export class RetryingModel implements Model {
 }
 
 export interface TimeoutOptions {
+  readonly clock?: Clock;
   /** Longest wait for the first event. */
   firstEventMs?: number;
-  /** Longest gap between events once streaming. */
+  /** Longest wait for the next provider event after the first. Time spent consuming an event is excluded. */
   idleMs?: number;
 }
 
@@ -113,6 +122,7 @@ export class TimeoutModel implements Model {
   readonly id: string;
   readonly provider: string;
   readonly info: ModelInfo;
+  readonly #clock: Clock;
   readonly firstEventMs: number | undefined;
   readonly idleMs: number | undefined;
   readonly #inner: Model;
@@ -122,6 +132,7 @@ export class TimeoutModel implements Model {
     this.id = inner.id;
     this.provider = inner.provider;
     this.info = inner.info;
+    this.#clock = options.clock ?? new SystemClock();
     if (options.firstEventMs === undefined && options.idleMs === undefined) {
       throw new TypeError('Set firstEventMs, idleMs or both.');
     }
@@ -138,48 +149,54 @@ export class TimeoutModel implements Model {
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     const controller = new AbortController();
     const signal = AbortSignal.any([request.signal, controller.signal]);
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    request.signal.throwIfAborted();
+    let timer: AbortController | undefined;
     let timeout: ModelTimeoutError | undefined;
     const arm = (which: 'first_event' | 'idle', ms: number | undefined): void => {
-      if (timer !== undefined) clearTimeout(timer);
       if (ms === undefined) return;
-      timer = setTimeout(() => {
-        timeout = new ModelTimeoutError(this.provider, which, ms);
-        controller.abort(timeout);
-      }, ms);
+      const deadline = new AbortController();
+      timer = deadline;
+      void this.#clock.sleep(ms, deadline.signal).then(
+        () => {
+          if (deadline.signal.aborted) return;
+          timeout = new ModelTimeoutError(this.provider, which, ms);
+          controller.abort(timeout);
+        },
+        (error: unknown) => {
+          if (!deadline.signal.aborted) controller.abort(error);
+        },
+      );
     };
     const iterator = this.#inner.stream({ ...request, signal })[Symbol.asyncIterator]();
-    arm('first_event', this.firstEventMs);
+    let completed = false;
     try {
+      arm('first_event', this.firstEventMs);
       while (true) {
+        signal.throwIfAborted();
         const next = await raceAbort(iterator.next(), signal);
-        if (next.done) return;
-        arm('idle', this.idleMs);
+        timer?.abort();
+        signal.throwIfAborted();
+        if (next.done) {
+          completed = true;
+          return;
+        }
         yield next.value;
+        signal.throwIfAborted();
+        arm('idle', this.idleMs);
       }
     } catch (error) {
       if (timeout !== undefined && !request.signal.aborted) throw timeout;
       throw error;
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      await iterator.return?.().catch(() => undefined);
+      timer?.abort();
+      if (!completed) {
+        const wasAborted = signal.aborted;
+        controller.abort();
+        const cleanup = closeIterator(iterator);
+        if (!wasAborted) await cleanup;
+      }
     }
   }
-}
-
-/** Resolves with `promise`, or rejects with the signal's reason if it aborts first. */
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    // The inner promise may still reject later; it is abandoned, so mark it handled.
-    promise.catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  const { promise: aborted, reject } = Promise.withResolvers<never>();
-  const onAbort = (): void => reject(signal.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  return Promise.race([promise, aborted]).finally(() =>
-    signal.removeEventListener('abort', onAbort),
-  );
 }
 
 /**
@@ -213,7 +230,7 @@ export class FallbackModel implements Model {
         lastError = error;
         continue;
       }
-      yield* resume(started.first, started.rest);
+      yield* resume(started.first, started.rest, request.signal);
       return;
     }
     throw lastError;

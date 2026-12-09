@@ -6,26 +6,32 @@ export interface Clock {
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
+const MAX_TIMER_MS = 2_147_483_647;
+
 /** The real clock: `Date.now()` and `setTimeout`. */
 export class SystemClock implements Clock {
   now(): number {
     return Date.now();
   }
 
-  sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    const refused = refuse(ms, signal);
-    if (refused) return refused;
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    const timer = setTimeout(() => {
+  async sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    checkDelay(ms);
+    const started = performance.now();
+    let remaining = ms;
+    do {
+      signal?.throwIfAborted();
+      const delay = Math.min(MAX_TIMER_MS, Math.ceil(remaining));
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const timer = setTimeout(resolve, delay);
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      await promise;
       signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-    return promise;
+      remaining = ms - (performance.now() - started);
+    } while (remaining > 0);
   }
 }
 
@@ -37,7 +43,7 @@ interface Sleeper {
 /** A clock that only moves when `advance` is called. For tests. */
 export class ManualClock implements Clock {
   #now: number;
-  #sleepers: Sleeper[] = [];
+  readonly #sleepers = new Set<Sleeper>();
 
   constructor(start = 0) {
     if (!Number.isFinite(start)) throw new RangeError('start must be a finite number.');
@@ -52,35 +58,46 @@ export class ManualClock implements Clock {
     const refused = refuse(ms, signal);
     if (refused) return refused;
     if (ms === 0) return Promise.resolve();
+    const at = this.#now + ms;
+    if (!Number.isFinite(at))
+      return Promise.reject(new RangeError('The sleep deadline must be finite.'));
+    if (at === this.#now)
+      return Promise.reject(new RangeError('The delay is below the clock precision.'));
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const sleeper: Sleeper = {
-      at: this.#now + ms,
+      at,
       resolve: () => {
         signal?.removeEventListener('abort', onAbort);
         resolve();
       },
     };
     const onAbort = (): void => {
-      this.#sleepers = this.#sleepers.filter((s) => s !== sleeper);
+      this.#sleepers.delete(sleeper);
       reject(signal?.reason);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    this.#sleepers.push(sleeper);
+    this.#sleepers.add(sleeper);
     return promise;
   }
 
   /** Moves time forward and wakes every sleeper whose time has come, earliest first. */
   advance(ms: number): void {
     checkDelay(ms);
-    this.#now += ms;
-    const due = this.#sleepers.filter((s) => s.at <= this.#now).sort((a, b) => a.at - b.at);
-    this.#sleepers = this.#sleepers.filter((s) => s.at > this.#now);
-    for (const sleeper of due) sleeper.resolve();
+    const next = this.#now + ms;
+    if (!Number.isFinite(next)) throw new RangeError('The advanced clock time must be finite.');
+    if (ms > 0 && next === this.#now)
+      throw new RangeError('The advance is below the clock precision.');
+    this.#now = next;
+    const due = [...this.#sleepers].filter((s) => s.at <= next).sort((a, b) => a.at - b.at);
+    for (const sleeper of due) {
+      this.#sleepers.delete(sleeper);
+      sleeper.resolve();
+    }
   }
 
   /** How many sleeps are waiting. */
   get pending(): number {
-    return this.#sleepers.length;
+    return this.#sleepers.size;
   }
 }
 

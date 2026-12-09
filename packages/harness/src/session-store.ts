@@ -1,5 +1,5 @@
 import type { Message } from '@tokenfold/ai';
-import { isJsonObject, requireInteger, TokenfoldError } from '@tokenfold/util';
+import { isJsonObject, requireInteger, requireString, TokenfoldError } from '@tokenfold/util';
 
 /**
  * A compaction of an append-only transcript. The transcript is never rewritten: a compaction
@@ -34,10 +34,13 @@ export const MAX_SUMMARY_CHARS: number = 64 * 1024;
 export class MemorySessionStore implements SessionStore {
   readonly maxMessages: number;
   readonly #messages: Message[];
+  readonly #operationIds = new Set<string>();
   #compaction: Compaction | undefined;
 
   constructor(options: { messages?: readonly Message[]; maxMessages?: number } = {}) {
     this.maxMessages = requireInteger(options.maxMessages ?? 100_000, 'maxMessages', { min: 1 });
+    if ((options.messages?.length ?? 0) > this.maxMessages)
+      throw new RangeError('messages exceeds maxMessages.');
     this.#messages = structuredClone([...(options.messages ?? [])]);
   }
 
@@ -48,6 +51,18 @@ export class MemorySessionStore implements SessionStore {
 
   async append(message: Message, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    this.#append(message);
+  }
+
+  async appendOnce(operationId: string, message: Message, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    requireString(operationId, 'operationId', { maxLength: 256 });
+    if (this.#operationIds.has(operationId)) return;
+    this.#append(message);
+    this.#operationIds.add(operationId);
+  }
+
+  #append(message: Message): void {
     if (this.#messages.length >= this.maxMessages) {
       throw new TokenfoldError(
         'session_full',

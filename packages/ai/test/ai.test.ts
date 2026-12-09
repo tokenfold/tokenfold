@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { Clock, JsonObject } from '@tokenfold/util';
+import { type Clock, type JsonObject, ManualClock } from '@tokenfold/util';
 import {
   type AssistantMessage,
   AuthenticationError,
@@ -10,6 +10,7 @@ import {
   FallbackModel,
   forModel,
   type Message,
+  type Model,
   type ModelEvent,
   ModelTimeoutError,
   ProviderError,
@@ -122,6 +123,38 @@ describe('SseDecoder', () => {
     assert.equal(keepAlives, 1);
   });
 
+  it('accepts multiple bounded events in one chunk and across split CRLF', async () => {
+    const decoder = new SseDecoder({ maxEventBytes: 8 });
+    const events = [];
+    for await (const event of decoder.decode(
+      bodyOf(['data: 界界\r', '\n\r\ndata: a\n\ndata: b\n\n']),
+    )) {
+      events.push(event.data);
+    }
+    assert.deepEqual(events, ['界界', 'a', 'b']);
+  });
+
+  it('counts separators between empty data lines toward the event limit', async () => {
+    const decoder = new SseDecoder({ maxEventBytes: 8 });
+    const lines = Array<string>(10).fill('data\n');
+    await assert.rejects(decoder.decode(bodyOf([...lines, '\n'])).next(), /exceeded 8/);
+  });
+
+  it('continues after activity callbacks throw', async () => {
+    const seen: boolean[] = [];
+    const decoder = new SseDecoder({
+      onActivity: ({ keepAlive }) => {
+        seen.push(keepAlive);
+        throw new Error('observer failed');
+      },
+    });
+    const events = [];
+    for await (const event of decoder.decode(bodyOf([': ping\ndata: yes\n\n'])))
+      events.push(event.data);
+    assert.deepEqual(events, ['yes']);
+    assert.deepEqual(seen, [false, true]);
+  });
+
   it('drops an unterminated final event and refuses oversized events', async () => {
     const events = [];
     for await (const e of new SseDecoder().decode(bodyOf(['data: a\n\ndata: partial'])))
@@ -156,6 +189,28 @@ describe('SseDecoder', () => {
     await assert.rejects(reading, /give up/);
     assert.deepEqual(seen, ['first']);
     assert.equal(cancelled, true);
+  });
+
+  it('releases the reader on early return even while source cancellation is pending', async () => {
+    const cleanup = Promise.withResolvers<void>();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode('data: a\n\n'));
+      },
+      cancel() {
+        return cleanup.promise;
+      },
+    });
+    const events = new SseDecoder().decode(body);
+    await events.next();
+    const stopped = events.return(undefined);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(body.locked, false);
+    } finally {
+      cleanup.resolve();
+      await stopped;
+    }
   });
 
   it('cancels the body when the consumer stops early', async () => {
@@ -434,12 +489,40 @@ describe('ChatCompletionsModel', () => {
     assert.match(call?.type === 'tool_call' ? (call.argumentsError ?? '') : '', /not valid JSON/);
   });
 
+  it('cancels a stalled HTTP error body when the request aborts', async () => {
+    const reading = Promise.withResolvers<void>();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          reading.resolve();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const { model } = create(() => new Response(body, { status: 429 }));
+    const controller = new AbortController();
+    const pending = collect(model.stream({ messages: [], signal: controller.signal }));
+    const reason = new Error('stop');
+    const rejection = assert.rejects(pending, reason);
+    await reading.promise;
+    controller.abort(reason);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(cancelled);
+    await rejection;
+    assert.equal(body.locked, false);
+  });
+
   it('maps HTTP failures to typed errors without leaking the body', async () => {
     const respond = (status: number, body: string, headers: Record<string, string> = {}) =>
       create(() => new Response(body, { status, headers })).model;
     const run = (m: ChatCompletionsModel) =>
       collect(m.stream({ messages: [userMessage('x')], signal: signal() }));
 
+    await assert.rejects(run(respond(429, `${'é'.repeat(8192)}quota exhausted`)), RateLimitError);
     await assert.rejects(run(respond(401, 'bad key sk-secret')), (e: unknown) => {
       assert.ok(e instanceof AuthenticationError);
       assert.doesNotMatch(e.message, /sk-secret/);
@@ -736,6 +819,138 @@ describe('decorators', () => {
     assert.equal(inner.requests.length, 3);
   });
 
+  it('closes the selected provider when a consumer stops a retry or fallback stream', async () => {
+    let closed = 0;
+    const inner = {
+      id: 'tracked',
+      provider: 'test',
+      info: {},
+      async *stream(): AsyncGenerator<ModelEvent> {
+        try {
+          yield { type: 'text', index: 0, text: 'first' };
+        } finally {
+          closed++;
+        }
+      },
+    };
+    for (const model of [new RetryingModel(inner), new FallbackModel([inner])]) {
+      const stream = model.stream({ messages: [], signal: signal() });
+      await stream.next();
+      await stream.return(undefined);
+    }
+    assert.equal(closed, 2);
+  });
+
+  it('cancels retry and fallback streams while a provider read is pending', async () => {
+    for (const wrap of [(m: Model) => new RetryingModel(m), (m: Model) => new FallbackModel([m])]) {
+      for (const afterFirst of [false, true]) {
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const controller = new AbortController();
+        const model = wrap({
+          id: 'pending',
+          provider: 'test',
+          info: {},
+          async *stream(): AsyncGenerator<ModelEvent> {
+            if (afterFirst) yield { type: 'text', index: 0, text: 'first' };
+            started.resolve();
+            await release.promise;
+          },
+        });
+        const stream = model
+          .stream({ messages: [], signal: controller.signal })
+          [Symbol.asyncIterator]();
+        if (afterFirst) await stream.next();
+        const pending = stream.next();
+        await started.promise;
+        const reason = new Error('user stop');
+        controller.abort(reason);
+        try {
+          const outcome = await Promise.race([
+            pending.then(
+              () => undefined,
+              (error) => error,
+            ),
+            new Promise((resolve) => setTimeout(resolve, 0)),
+          ]);
+          assert.equal(outcome, reason);
+        } finally {
+          release.resolve();
+          await pending.catch(() => undefined);
+        }
+      }
+    }
+  });
+
+  it('reports a timeout while an uncooperative provider is still cleaning up', async () => {
+    const stalled = Promise.withResolvers<void>();
+    const inner = {
+      id: 'tracked',
+      provider: 'test',
+      info: {},
+      async *stream(): AsyncGenerator<ModelEvent> {
+        await stalled.promise;
+        yield* [];
+      },
+    };
+    const clock = new ManualClock();
+    const stream = new TimeoutModel(inner, { firstEventMs: 5, clock }).stream({
+      messages: [],
+      signal: signal(),
+    });
+    const timedOut = assert.rejects(stream.next(), ModelTimeoutError);
+    clock.advance(5);
+    try {
+      const beforeCleanup = await Promise.race([
+        timedOut.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 0)),
+      ]);
+      assert.equal(beforeCleanup, true);
+    } finally {
+      stalled.resolve();
+      await timedOut;
+    }
+  });
+
+  it('cancels the provider when the timed stream consumer stops early', async () => {
+    let providerSignal: AbortSignal | undefined;
+    const inner = {
+      id: 'tracked',
+      provider: 'test',
+      info: {},
+      async *stream(request: { signal: AbortSignal }): AsyncGenerator<ModelEvent> {
+        providerSignal = request.signal;
+        yield { type: 'text', index: 0, text: 'first' };
+      },
+    };
+    const stream = new TimeoutModel(inner, { firstEventMs: 500 }).stream({
+      messages: [],
+      signal: signal(),
+    });
+    await stream.next();
+    await stream.return(undefined);
+    assert.equal(providerSignal?.aborted, true);
+  });
+
+  it('only charges the idle timeout while waiting for the next provider event', async () => {
+    const clock = new ManualClock();
+    const inner = new ScriptedModel([textReply('ready')]);
+    const stream = new TimeoutModel(inner, { clock, idleMs: 10 }).stream({
+      messages: [],
+      signal: signal(),
+    });
+    try {
+      assert.equal((await stream.next()).done, false);
+      assert.equal(clock.pending, 0);
+      clock.advance(100);
+      await Promise.resolve();
+      assert.equal((await stream.next()).done, false);
+    } finally {
+      await stream.return(undefined);
+    }
+    assert.equal(clock.pending, 0);
+  });
+
   it('TimeoutModel gives up on a reply that never starts or goes quiet', async () => {
     const silent = {
       id: 's',
@@ -809,6 +1024,50 @@ describe('decorators', () => {
 });
 
 describe('complete and cost', () => {
+  it('complete preserves separately reported usage and isolates observer changes', async () => {
+    const usage = { inputTokens: 9, outputTokens: 2 };
+    const reply = textReply('original').events!.at(-1)!;
+    const model = new ScriptedModel([{ events: [{ type: 'usage', usage }, reply] }]);
+    const result = await complete(model, { messages: [], signal: signal() }, (event) => {
+      if (event.type === 'usage') Object.assign(event.usage, { inputTokens: 100 });
+      if (event.type === 'done') Object.assign(event.message, { content: [] });
+    });
+    assert.deepEqual(result.usage, { inputTokens: 9, outputTokens: 2 });
+    assert.deepEqual(result.message.content, [{ type: 'text', text: 'original' }]);
+  });
+
+  it('complete abandons a stalled read and its cleanup on caller cancellation', async () => {
+    const started = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const reason = new Error('stopped');
+    const pending = complete(
+      {
+        id: 'm',
+        provider: 'p',
+        info: {},
+        async *stream() {
+          started.resolve();
+          await released.promise;
+          yield { type: 'text', index: 0, text: 'late' };
+        },
+      },
+      { messages: [], signal: controller.signal },
+    );
+    await started.promise;
+    controller.abort(reason);
+    try {
+      const result = await Promise.race([
+        pending.catch((error) => error),
+        new Promise((resolve) => setTimeout(resolve, 0)),
+      ]);
+      assert.equal(result, reason);
+    } finally {
+      released.resolve();
+      await pending.catch(() => undefined);
+    }
+  });
+
   it('complete returns the reply and lets an observer watch safely', async () => {
     const seen: string[] = [];
     const { message } = await complete(

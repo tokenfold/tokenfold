@@ -1,5 +1,18 @@
-import type { GateDecision, ToolCall, ToolGate } from '@tokenfold/agent';
-import { type Clock, Glob, type JsonObject, requireInteger, SystemClock } from '@tokenfold/util';
+import {
+  type GateDecision,
+  parseGateDecision,
+  type ToolCall,
+  type ToolGate,
+} from '@tokenfold/agent';
+import {
+  type Clock,
+  canonicalJson,
+  Glob,
+  isJsonObject,
+  type JsonObject,
+  requireInteger,
+  SystemClock,
+} from '@tokenfold/util';
 
 /** Who a run acts for. Set by the application's authentication, never by the model. */
 export interface Principal {
@@ -43,7 +56,7 @@ export type ApprovalAnswer =
       readonly approved: true;
       /** Edited input to run instead. */
       readonly input?: JsonObject;
-      /** `once` (default) approves this call; `{ ttlMs }` approves the same tool for a while. */
+      /** `once` (default) approves this call; `{ ttlMs }` approves the same tool for this principal for a while. */
       readonly grant?: 'once' | { readonly ttlMs: number };
     }
   | { readonly approved: false; readonly reason?: string; readonly stop?: boolean };
@@ -107,7 +120,15 @@ export class ToolRulesPolicy implements ToolPolicy {
   }
 }
 
-/** Time-limited approvals by tool name. Bounded. */
+function grantKey(tool: string, principal?: Principal): string | undefined {
+  const identity = [principal?.subject, principal?.tenant, principal?.onBehalfOf];
+  for (const value of identity) {
+    if (value !== undefined && (typeof value !== 'string' || value.length > 256)) return undefined;
+  }
+  return JSON.stringify([tool, ...identity]);
+}
+
+/** Time-limited approvals by tool and principal. */
 export class GrantCache {
   readonly maxGrants: number;
   readonly #clock: Clock;
@@ -118,18 +139,22 @@ export class GrantCache {
     this.maxGrants = requireInteger(options.maxGrants ?? 256, 'maxGrants', { min: 1 });
   }
 
-  grant(tool: string, ttlMs: number): void {
+  grant(tool: string, ttlMs: number, principal?: Principal): void {
     requireInteger(ttlMs, 'ttlMs', { min: 1 });
-    this.#grants.delete(tool);
+    const key = grantKey(tool, principal);
+    if (key === undefined) return;
+    this.#grants.delete(key);
     if (this.#grants.size >= this.maxGrants) this.#grants.delete(this.#grants.keys().next().value!);
-    this.#grants.set(tool, this.#clock.now() + ttlMs);
+    this.#grants.set(key, this.#clock.now() + ttlMs);
   }
 
-  has(tool: string): boolean {
-    const until = this.#grants.get(tool);
+  has(tool: string, principal?: Principal): boolean {
+    const key = grantKey(tool, principal);
+    if (key === undefined) return false;
+    const until = this.#grants.get(key);
     if (until === undefined) return false;
     if (until > this.#clock.now()) return true;
-    this.#grants.delete(tool);
+    this.#grants.delete(key);
     return false;
   }
 
@@ -163,26 +188,56 @@ export class PolicyGate implements ToolGate {
   }
 
   async check(call: ToolCall, signal: AbortSignal): Promise<GateDecision> {
-    const decision = await this.#policy.decide(call, this.#principal, signal);
-    if ('ask' in decision) return this.#ask(call, decision.ask, signal);
-    if ('rewrite' in decision) {
-      return {
-        allow: true,
-        input: decision.rewrite,
-        ...(decision.decisionId === undefined ? {} : { decisionId: decision.decisionId }),
-      };
+    const principal = this.#principal;
+    const scope =
+      principal === undefined
+        ? undefined
+        : Object.freeze({
+            ...principal,
+            ...(principal.subject === undefined ? {} : { subject: principal.subject }),
+            ...(principal.tenant === undefined ? {} : { tenant: principal.tenant }),
+            ...(principal.onBehalfOf === undefined ? {} : { onBehalfOf: principal.onBehalfOf }),
+          });
+    const decision = structuredClone(await this.#policy.decide(call, scope, signal));
+    if (!isJsonObject(decision as unknown)) throw new TypeError('Invalid tool policy decision.');
+    if ('ask' in decision) {
+      if (
+        'allow' in decision ||
+        'rewrite' in decision ||
+        'stop' in decision ||
+        'reason' in decision ||
+        'reasonCode' in decision ||
+        'input' in decision ||
+        !isJsonObject(decision.ask as unknown) ||
+        typeof decision.ask.prompt !== 'string' ||
+        (decision.ask.decisionId !== undefined && typeof decision.ask.decisionId !== 'string')
+      )
+        throw new TypeError('Invalid tool policy approval prompt.');
+      if (decision.ask.payload !== undefined) {
+        if (!isJsonObject(decision.ask.payload)) throw new TypeError('Invalid approval payload.');
+        canonicalJson(decision.ask.payload);
+      }
+      return this.#ask(call, decision.ask, scope, signal);
     }
-    if (decision.allow)
-      return {
-        allow: true,
-        ...(decision.decisionId === undefined ? {} : { decisionId: decision.decisionId }),
-      };
-    return decision;
+    if ('rewrite' in decision) {
+      if ('allow' in decision || 'input' in decision || !isJsonObject(decision.rewrite))
+        throw new TypeError('Invalid tool policy rewrite.');
+      const { rewrite, ...rest } = decision;
+      return parseGateDecision({ ...rest, allow: true, input: rewrite });
+    }
+    if ('input' in decision) throw new TypeError('A policy must use rewrite to edit input.');
+    return parseGateDecision(decision);
   }
 
-  async #ask(call: ToolCall, prompt: ApprovalPrompt, signal: AbortSignal): Promise<GateDecision> {
+  async #ask(
+    call: ToolCall,
+    prompt: ApprovalPrompt,
+    scope: Principal | undefined,
+    signal: AbortSignal,
+  ): Promise<GateDecision> {
     const ids = prompt.decisionId === undefined ? {} : { decisionId: prompt.decisionId };
-    if (this.#grants.has(call.name)) return { allow: true, ...ids };
+    const tool = call.name;
+    if (this.#grants.has(tool, scope)) return { allow: true, ...ids };
     if (this.#approver === undefined) {
       return {
         allow: false,
@@ -191,8 +246,17 @@ export class PolicyGate implements ToolGate {
         ...ids,
       };
     }
-    const answer = await this.#approver.approve(call, prompt, signal);
+    const answer = structuredClone(await this.#approver.approve(call, prompt, signal));
+    if (!isJsonObject(answer as unknown) || typeof answer.approved !== 'boolean')
+      throw new TypeError('Invalid tool approval answer.');
     if (!answer.approved) {
+      if (
+        'grant' in answer ||
+        'input' in answer ||
+        (answer.stop !== undefined && typeof answer.stop !== 'boolean') ||
+        (answer.reason !== undefined && typeof answer.reason !== 'string')
+      )
+        throw new TypeError('Invalid declined tool approval.');
       return {
         allow: false,
         reason: answer.reason ?? `Not run: the person declined ${call.name}.`,
@@ -201,8 +265,19 @@ export class PolicyGate implements ToolGate {
         ...ids,
       };
     }
-    if (typeof answer.grant === 'object') this.#grants.grant(call.name, answer.grant.ttlMs);
-    return { allow: true, ...(answer.input === undefined ? {} : { input: answer.input }), ...ids };
+    if (
+      'reason' in answer ||
+      'stop' in answer ||
+      (answer.grant !== undefined && answer.grant !== 'once' && !isJsonObject(answer.grant))
+    )
+      throw new TypeError('Invalid tool approval grant.');
+    const allowed = parseGateDecision({
+      allow: true,
+      ...(answer.input === undefined ? {} : { input: answer.input }),
+      ...ids,
+    });
+    if (typeof answer.grant === 'object') this.#grants.grant(tool, answer.grant.ttlMs, scope);
+    return allowed;
   }
 }
 
@@ -218,7 +293,7 @@ export class GateChain implements ToolGate {
     let current = call;
     let rewritten = false;
     for (const gate of this.#gates) {
-      const decision = await gate.check(current, signal);
+      const decision = parseGateDecision(await gate.check(current, signal));
       if (!decision.allow) return decision;
       if (decision.input !== undefined) {
         current = { ...current, input: decision.input };

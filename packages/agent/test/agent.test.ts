@@ -277,6 +277,22 @@ describe('gates', () => {
     assert.match(messageText(toolResults(result.messages)[1]!), /Not run/);
   });
 
+  it('rejects conflicting gate decisions and malformed replacement inputs', async () => {
+    for (const verdict of [
+      { allow: true, stop: true },
+      { allow: true, input: [] },
+      { allow: true, input: { date: new Date() } },
+    ]) {
+      const log: string[] = [];
+      const { run } = setup([toolCallReply('echo', { text: 'x' }), textReply('done')], {
+        tools: [echoTool(log)],
+        gate: { check: async () => verdict as never },
+      });
+      await assert.rejects(run());
+      assert.deepEqual(log, []);
+    }
+  });
+
   it('fails closed: a gate that throws stops the run and the call is not run', async () => {
     const log: string[] = [];
     const { run, observer } = setup([toolCallReply('echo', { text: 'x' }), textReply('never')], {
@@ -453,6 +469,107 @@ describe('stopping and recovery', () => {
     });
     const failing = setup(() => ({ error: new ContextOverflowError('p') }));
     await assert.rejects(failing.run(), ContextOverflowError);
+  });
+
+  it('does not repeat reasoning already delivered before a context overflow', async () => {
+    let recoveries = 0;
+    const { run } = setup(
+      [
+        {
+          events: [{ type: 'reasoning', index: 0, text: 'checking' }],
+          error: new ContextOverflowError('p'),
+        },
+      ],
+      {
+        overflow: {
+          recover: async () => {
+            recoveries++;
+            return [];
+          },
+        },
+      },
+    );
+    await assert.rejects(run(), ContextOverflowError);
+    assert.equal(recoveries, 0);
+  });
+
+  it('preserves partial text when the underlying response body fails', async () => {
+    const failure = new TypeError('body read failed');
+    const { run, checkpointer } = setup([
+      { events: [{ type: 'text', index: 0, text: 'partial' }], error: failure },
+    ]);
+    await assert.rejects(run(), failure);
+    assert.equal((checkpointer.messages[0] as AssistantMessage)?.interrupted, true);
+    assert.equal(messageText(checkpointer.messages[0]!), 'partial');
+  });
+
+  it('honors cancellation while the model read is pending and saves partial text', async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const { run, checkpointer } = setup([], {
+      model: {
+        id: 'm',
+        provider: 'p',
+        info: {},
+        async *stream() {
+          yield { type: 'text', index: 0, text: 'partial' };
+          started.resolve();
+          await release.promise;
+        },
+      },
+    });
+    const pending = run([], { signal: controller.signal });
+    const reason = new Error('stopped');
+    await started.promise;
+    controller.abort(reason);
+    try {
+      const outcome = await Promise.race([
+        pending.catch((error) => error),
+        new Promise((resolve) => setTimeout(resolve, 50)),
+      ]);
+      assert.equal(outcome, reason);
+      assert.equal(messageText(checkpointer.messages[0]!), 'partial');
+    } finally {
+      release.resolve();
+      await pending.catch(() => undefined);
+    }
+  });
+
+  it('accounts for separately reported usage and cache writes', async () => {
+    const usage = {
+      inputTokens: 20,
+      outputTokens: 5,
+      cacheWriteTokens: 3,
+      cacheWriteLongTokens: 2,
+    };
+    const { run } = setup([
+      {
+        events: [
+          { type: 'usage', usage },
+          { type: 'done', message: { role: 'assistant', content: [] } },
+        ],
+      },
+    ]);
+    assert.deepEqual((await run()).usage, usage);
+  });
+
+  it('isolates observer changes from the saved reply and other observers', async () => {
+    const recording = new RecordingObserver();
+    const { run, checkpointer } = setup([textReply('original')], {
+      observers: [
+        {
+          onEvent(event) {
+            if (event.type === 'message') Object.assign(event.message, { content: [] });
+          },
+        },
+        recording,
+      ],
+    });
+    const result = await run();
+    assert.equal(messageText(result.added[0]!), 'original');
+    assert.equal(messageText(recording.of('message')[0]!.message), 'original');
+    assert.deepEqual(result.added, checkpointer.messages);
   });
 
   it('keeps text that streamed before a provider failure as an interrupted reply', async () => {

@@ -16,8 +16,8 @@ export class EventDispatcher {
   async emit(event: AgentEvent): Promise<void> {
     for (const observer of this.#observers) {
       try {
-        const pending = observer.onEvent(event);
-        if (pending instanceof Promise) await raceSignal(pending, this.#signal);
+        const pending = observer.onEvent(structuredClone(event));
+        if (pending !== undefined) await raceSignal(Promise.resolve(pending), this.#signal);
       } catch {
         // Observers watch; they cannot change the run.
       }
@@ -39,6 +39,8 @@ export class BudgetTracker {
   #output = 0;
   #cachedInput = 0;
   #reasoning = 0;
+  #cacheWrite = 0;
+  #cacheWriteLong = 0;
   #executions = 0;
 
   constructor(limits: RunLimits, clock: Clock) {
@@ -52,6 +54,8 @@ export class BudgetTracker {
     this.#output += usage.outputTokens;
     this.#cachedInput += usage.cachedInputTokens ?? 0;
     this.#reasoning += usage.reasoningTokens ?? 0;
+    this.#cacheWrite += usage.cacheWriteTokens ?? 0;
+    this.#cacheWriteLong += usage.cacheWriteLongTokens ?? 0;
   }
 
   countExecution(): void {
@@ -63,6 +67,8 @@ export class BudgetTracker {
       inputTokens: this.#input,
       outputTokens: this.#output,
       ...(this.#cachedInput > 0 ? { cachedInputTokens: this.#cachedInput } : {}),
+      ...(this.#cacheWrite > 0 ? { cacheWriteTokens: this.#cacheWrite } : {}),
+      ...(this.#cacheWriteLong > 0 ? { cacheWriteLongTokens: this.#cacheWriteLong } : {}),
       ...(this.#reasoning > 0 ? { reasoningTokens: this.#reasoning } : {}),
     };
   }

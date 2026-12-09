@@ -766,6 +766,40 @@ describe('SigV4Signer', () => {
 });
 
 describe('EventStreamDecoder', () => {
+  it('honors cancellation between frames delivered in one read', async () => {
+    const frame = eventFrame('a', { n: 1 });
+    const combined = new Uint8Array(frame.length * 2);
+    combined.set(frame);
+    combined.set(frame, frame.length);
+    const body = new Response(combined).body!;
+    const controller = new AbortController();
+    const frames = new EventStreamDecoder({ maxFrameBytes: frame.length }).decode(
+      body,
+      controller.signal,
+    );
+    assert.equal((await frames.next()).done, false);
+    controller.abort(new Error('stop'));
+    await assert.rejects(frames.next(), /stop/);
+    assert.equal(body.locked, false);
+  });
+
+  it('decodes a batch larger than the per-frame limit and preserves earlier payloads', async () => {
+    const frames = [eventFrame('a', 10), eventFrame('b', 20)];
+    const joined = new Uint8Array(frames[0]!.length + frames[1]!.length);
+    joined.set(frames[0]!);
+    joined.set(frames[1]!, frames[0]!.length);
+    const decoder = new EventStreamDecoder({
+      maxFrameBytes: Math.max(...frames.map((f) => f.length)),
+    });
+    const payloads = [];
+    for await (const event of decoder.decode(new Response(joined).body!))
+      payloads.push(event.payload);
+    assert.deepEqual(
+      payloads.map((bytes) => new TextDecoder().decode(bytes)),
+      ['10', '20'],
+    );
+  });
+
   it('decodes frames split across chunks and verifies checksums', async () => {
     const frames = [eventFrame('a', { n: 1 }), eventFrame('b', { n: 2 })];
     const messages = [];

@@ -8,7 +8,7 @@ import {
   type ToolCallPart,
   type ToolMessage,
 } from '@tokenfold/ai';
-import { requireInteger, safeCall } from '@tokenfold/util';
+import { requireInteger, Semaphore, safeCall } from '@tokenfold/util';
 import { type Compaction, parseCompaction, type SessionStore } from './session-store.ts';
 import { Summarizer } from './summarizer.ts';
 import { CharTokenEstimator, type TokenEstimator } from './token-estimator.ts';
@@ -78,6 +78,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   readonly #onEvent: ((event: CompactionEvent) => void) | undefined;
   #compaction: Compaction | undefined;
   #loaded = false;
+  readonly #writes = new Semaphore({ limit: 1 });
   /** Tool results before this index are cleared. Only moves forward, so earlier turns render the same. */
   #clearedBefore = 0;
 
@@ -109,18 +110,19 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     this.#clearing =
       options.clearToolResults === false
         ? false
-        : { minChars: options.clearToolResults?.minChars ?? 2000 };
+        : { minChars: requireInteger(options.clearToolResults?.minChars ?? 2000, 'minChars') };
     this.#retain = options.retain;
     this.#onEvent = options.onEvent;
   }
 
   /** The current compaction, once loaded. */
   get compaction(): Compaction | undefined {
-    return this.#compaction;
+    return this.#compaction && { ...this.#compaction };
   }
 
   async prepare(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[]> {
     await this.#load(messages, signal);
+    signal.throwIfAborted();
     const limit = this.contextWindow - this.reserveTokens;
     let working = this.render(messages);
     let tokens = this.#estimate(working);
@@ -139,7 +141,9 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
         if (tokens <= limit) return working;
       }
     }
-    return (await this.#compact(messages, tokens, signal)) ? this.render(messages) : working;
+    const previous = this.#compaction;
+    await this.#compact(messages, tokens, signal);
+    return previous === this.#compaction ? working : this.render(messages);
   }
 
   async recover(
@@ -147,14 +151,17 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     signal: AbortSignal,
   ): Promise<readonly Message[] | undefined> {
     await this.#load(messages, signal);
-    const compacted = await this.#compact(messages, this.#estimate(this.render(messages)), signal);
-    return compacted ? this.render(messages) : undefined;
+    signal.throwIfAborted();
+    const previous = this.#compaction;
+    await this.#compact(messages, this.#estimate(this.render(messages)), signal);
+    return previous === this.#compaction ? undefined : this.render(messages);
   }
 
   /** Compacts now, as a person asking for it (`/compact`), optionally focused. */
   async compactNow(signal: AbortSignal, focus?: string): Promise<boolean> {
     const messages = await this.#store.read(signal);
     await this.#load(messages, signal);
+    signal.throwIfAborted();
     return this.#compact(messages, this.#estimate(this.render(messages)), signal, focus);
   }
 
@@ -180,8 +187,11 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   }
 
   async #load(messages: readonly Message[], signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
     if (this.#loaded) return;
     const stored = await this.#store.readCompaction(signal);
+    signal.throwIfAborted();
+    if (this.#loaded) return;
     this.#compaction = stored === undefined ? undefined : parseCompaction(stored, messages);
     this.#loaded = true;
   }
@@ -191,6 +201,18 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   }
 
   async #compact(
+    messages: readonly Message[],
+    tokensBefore: number,
+    signal: AbortSignal,
+    focus?: string,
+  ): Promise<boolean> {
+    return this.#writes.run(
+      () => this.#writeSummary(messages, tokensBefore, signal, focus),
+      signal,
+    );
+  }
+
+  async #writeSummary(
     messages: readonly Message[],
     tokensBefore: number,
     signal: AbortSignal,
@@ -210,14 +232,14 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
         signal,
         focus,
       );
-    } catch (error) {
+    } catch {
       signal.throwIfAborted();
       // Compaction is an optimization: carry on uncompacted and let the provider decide.
       this.#emit({
         type: 'compaction',
         outcome: 'failed',
         tokensBefore,
-        reason: error instanceof Error ? error.message : 'The summary failed.',
+        reason: 'The summary failed.',
       });
       return false;
     }

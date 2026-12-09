@@ -145,11 +145,11 @@ export function annotateArray(
       let n = 0;
       for (let i = 0; i < v.length; i++) {
         if (contains(v[i])) {
-          n++;
+          if (++n > maxContains) return false;
           addIndex(a, i);
         }
       }
-      if (n < minContains || n > maxContains) return false;
+      if (n < minContains) return false;
     }
     return true;
   };

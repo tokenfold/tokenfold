@@ -17,11 +17,43 @@ export interface WorkspaceToolkitOptions {
   readonly maxMatches?: number;
   /** Most files `find_files` and `grep` look through. Defaults to 10,000. */
   readonly maxFilesScanned?: number;
-  /** Most characters a written file may have. Defaults to 1 MiB. */
+  /** Most Unicode code points a written file may have. Defaults to 1,048,576. */
   readonly maxWriteChars?: number;
 }
 
 const READS = { readOnly: true, replaySafe: true } as const;
+
+function editedTextFits(
+  text: string,
+  oldText: string,
+  newText: string,
+  matches: number,
+  limit: number,
+): boolean {
+  const units = text.length + matches * (newText.length - oldText.length);
+  if (units <= limit) return true;
+  if (units > 2 * limit) return false;
+
+  // A surrogate pair can span two pieces of the edited file.
+  let points = 0;
+  let previousHigh = false;
+  const fits = (piece: string): boolean => {
+    for (let i = 0; i < piece.length; i++) {
+      const unit = piece.charCodeAt(i);
+      if (!(previousHigh && unit >= 0xdc00 && unit <= 0xdfff)) points++;
+      if (points > limit) return false;
+      previousHigh = unit >= 0xd800 && unit <= 0xdbff;
+    }
+    return true;
+  };
+  let start = 0;
+  for (let i = 0; i < matches; i++) {
+    const match = text.indexOf(oldText, start);
+    if (!fits(text.slice(start, match)) || !fits(newText)) return false;
+    start = match + oldText.length;
+  }
+  return fits(text.slice(start));
+}
 
 /**
  * File tools over a `Workspace`: `read_file`, `write_file`, `edit_file`, `list_files`,
@@ -147,7 +179,15 @@ export class WorkspaceToolkit {
           maxBytes: this.#maxReadBytes,
           signal: ctx.signal,
         });
-        const count = text.split(oldText).length - 1;
+        if (oldText.length === 0) throw new TypeError('old_text must be nonempty.');
+        let count = 0;
+        for (
+          let index = text.indexOf(oldText);
+          index !== -1;
+          index = text.indexOf(oldText, index + oldText.length)
+        ) {
+          count++;
+        }
         if (count === 0)
           return {
             content: [
@@ -169,16 +209,15 @@ export class WorkspaceToolkit {
             isError: true,
           };
         }
-        const next =
-          all === true ? text.split(oldText).join(newText) : text.replace(oldText, () => newText);
-        if (next.length > this.#maxWriteChars)
+        if (!editedTextFits(text, oldText, newText, count, this.#maxWriteChars))
           return {
             content: [{ type: 'text', text: 'The edited file would be too large.' }],
             isError: true,
           };
+        const next = text.replaceAll(oldText, () => newText);
         // Written only if nothing changed the file since it was read.
         await this.#ws.write(path, next, { expectedVersion: stat.version, signal: ctx.signal });
-        return `Replaced ${all === true ? count : 1} occurrence${count === 1 || all !== true ? '' : 's'} in ${normalizePath(path)}.`;
+        return `Replaced ${count} occurrence${count === 1 ? '' : 's'} in ${normalizePath(path)}.`;
       },
     });
   }

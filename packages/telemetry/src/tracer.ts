@@ -29,7 +29,7 @@ export interface TracerOptions {
   readonly redactor?: Redactor;
   readonly limits?: TelemetryLimits;
   readonly clock?: Clock;
-  /** Hears about sink failures. Sinks are guarded; their failures never reach callers. */
+  /** Receives sink and sampler failures. A sampler that throws leaves the span unsampled. */
   readonly onError?: (error: unknown) => void;
   /** Turn recording off entirely. `NoopTracer` sets this. */
   readonly enabled?: boolean;
@@ -55,7 +55,8 @@ export class Tracer {
   readonly #enabled: boolean;
   #reportedDrops = 0;
   #flushing: Promise<void> = Promise.resolve();
-  #closed = false;
+  #autoFlushQueued = false;
+  readonly #lifetime = new AbortController();
 
   constructor(options: TracerOptions = {}) {
     const limits = options.limits ?? {};
@@ -102,8 +103,10 @@ export class Tracer {
       maxSeries: requireInteger(limits.maxMetricSeries ?? 1000, 'limits.maxMetricSeries', {
         min: 1,
       }),
+      limits,
       maxAttributes,
       enabled: this.#enabled,
+      signal: this.#lifetime.signal,
     });
   }
 
@@ -122,8 +125,14 @@ export class Tracer {
         ? parent
         : undefined;
     const traceId = validParent?.traceId ?? newTraceId();
-    const sampled =
-      this.#enabled && this.sampler.shouldSample(traceId, validParent?.sampled, options.name);
+    let sampled = false;
+    if (this.#enabled && !this.#lifetime.signal.aborted) {
+      try {
+        sampled = this.sampler.shouldSample(traceId, validParent?.sampled, options.name);
+      } catch (error) {
+        safeCall(this.#onError, [error]);
+      }
+    }
     const context: SpanContext = {
       traceId,
       spanId: newSpanId(),
@@ -205,7 +214,7 @@ export class Tracer {
 
   /** Flushes and stops recording. */
   async close(signal?: AbortSignal): Promise<void> {
-    this.#closed = true;
+    this.#lifetime.abort();
     await this.flush(signal);
   }
 
@@ -234,9 +243,15 @@ export class Tracer {
   }
 
   #finish(record: SpanRecord): void {
-    if (this.#closed) return;
+    if (this.#lifetime.signal.aborted) return;
     this.#queue.push(record);
-    if (this.#queue.length >= this.#flushAt && this.#sinks.length > 0) void this.flush();
+    if (this.#queue.length < this.#flushAt || this.#sinks.length === 0 || this.#autoFlushQueued)
+      return;
+    this.#autoFlushQueued = true;
+    this.#flushing = this.#flushing.then(() => {
+      this.#autoFlushQueued = false;
+      return this.#send(undefined);
+    });
   }
 }
 

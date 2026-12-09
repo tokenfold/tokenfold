@@ -23,6 +23,20 @@ describe('SchemaCompiler', () => {
     assert.throws(() => new SchemaCompiler({ formats: { x: 'no' as never } }), /formats.x/);
   });
 
+  it('reports unreadable values through each validation entry point', () => {
+    const validator = compiler.compile(s.object({ count: s.integer() }));
+    const value = {
+      get count(): number {
+        throw new Error('unavailable');
+      },
+    };
+    assert.equal(validator.is(value), false);
+    assert.equal(validator.validate(value).ok, false);
+    assert.ok(validator.issues(value).length);
+    assert.ok('issues' in validator['~standard'].validate(value));
+    assert.throws(() => validator.assert(value), ValidationError);
+  });
+
   it('rejects a schema that is not an object or boolean', () => {
     assert.throws(() => compiler.compile(42 as never), SchemaError);
   });
@@ -146,6 +160,64 @@ describe('Validator', () => {
     assert.deepEqual(user.assert({ name: 'x', tags: [] }), { name: 'x', tags: [] });
   });
 
+  it('checks contains against indexed items even when an array customizes iteration', () => {
+    const values = Object.assign([7], {
+      *[Symbol.iterator]() {
+        yield 'display label';
+      },
+    });
+    for (const extra of [{}, { unevaluatedItems: false }]) {
+      const valid = compiler.compile({ contains: { type: 'integer' }, ...extra });
+      const invalid = compiler.compile({ contains: { type: 'string' }, ...extra });
+      assert.ok(valid.is(values));
+      assert.deepEqual(valid.issues(values), []);
+      assert.equal(invalid.is(values), false);
+      assert.equal(invalid.issues(values)[0]?.keyword, 'contains');
+    }
+  });
+
+  it('stops contains checks once the lower bound decides the result', () => {
+    let calls = 0;
+    const configured = new SchemaCompiler({
+      formats: {
+        label: () => {
+          calls++;
+          return true;
+        },
+      },
+    });
+    const contains = { type: 'string', format: 'label' };
+    assert.ok(configured.compile({ contains, minContains: 2 }).is(['a', 'b', 'c']));
+    assert.equal(calls, 2);
+    calls = 0;
+    assert.ok(configured.compile({ contains, minContains: 0 }).is(['a']));
+    assert.equal(calls, 0);
+    assert.equal(configured.compile({ contains, maxContains: 1 }).is(['a', 'b', 'c']), false);
+    assert.equal(calls, 2);
+  });
+
+  it('checks uniqueness across mixed primitives and structural values', () => {
+    const validator = compiler.compile({ uniqueItems: true });
+    const items = [null, false, 0, '0', [0], { a: 1, b: 2 }];
+    assert.ok(validator.is(items));
+    for (const duplicate of [null, false, -0, '0', [0], { b: 2, a: 1 }]) {
+      assert.equal(validator.issues([...items, duplicate])[0]?.keyword, 'uniqueItems');
+    }
+  });
+
+  it('reuses an unevaluated-items schema while locating failures in each input', () => {
+    const validator = compiler.compile({ contains: { type: 'integer' }, unevaluatedItems: false });
+    for (const [values, path] of [
+      [[1, 'a'], '/1'],
+      [['a', 1], '/0'],
+    ] as const) {
+      assert.deepEqual(validator.issues(values), [
+        { path, keyword: 'unevaluatedItems', message: 'unexpected item' },
+      ]);
+    }
+    assert.ok(validator.is([1, 2]));
+  });
+
   it('caps the number of issues', () => {
     const capped = new SchemaCompiler({ maxIssues: 3 }).compile(s.array(s.string()));
     const issues = capped.issues([1, 2, 3, 4, 5, 6]);
@@ -256,6 +328,29 @@ describe('builders', () => {
 describe('StrictSchemaTransform', () => {
   const strict = new StrictSchemaTransform();
 
+  it('preserves own JSON keys through building and strict conversion', () => {
+    const schema = s.object({ ['__proto__']: s.string() });
+    const sample = { ['__proto__']: 'label' };
+    assert.ok(compiler.compile(schema).is(sample));
+    const converted = strict.toStrict(schema);
+    assert.deepEqual(converted.required, ['__proto__']);
+    assert.ok(compiler.compile(converted).is(sample));
+    assert.deepEqual(strict.fromStrict(sample, schema), sample);
+    assert.deepEqual(strict.fromStrict({ constructor: null }, schema), { constructor: null });
+  });
+
+  it('combines null constraints when round-tripping optional fields', () => {
+    const schema = s.object({
+      choice: s.optional(s.unsafe({ type: ['string', 'null'], enum: ['red'] })),
+      label: s.optional(
+        s.unsafe({ type: 'string', anyOf: [{ type: 'null' }, { type: 'string' }] }),
+      ),
+    });
+    const sampled = { choice: null, label: null };
+    assert.ok(compiler.compile(strict.toStrict(schema)).is(sampled));
+    assert.deepEqual(strict.fromStrict(sampled, schema), {});
+  });
+
   it('makes optional properties nullable and required, and closes objects', () => {
     const schema = s.object({
       path: s.string({ maxLength: 100 }),
@@ -282,6 +377,63 @@ describe('StrictSchemaTransform', () => {
       required: ['path', 'limit', 'filter'],
       additionalProperties: false,
     });
+  });
+
+  it('resolves encoded pointers and array indices consistently with compilation', () => {
+    const schema = {
+      type: 'object',
+      required: ['value'],
+      properties: { value: { $ref: '#%2F$defs%2Fchoices/anyOf/0' } },
+      $defs: { choices: { anyOf: [{ type: 'integer' }, { type: 'null' }] } },
+    };
+    const input = { value: 7 };
+    assert.ok(compiler.compile(schema).is(input));
+    assert.ok(compiler.compile(strict.toStrict(schema)).is(input));
+  });
+
+  it('resolves a fragment against the nearest schema resource', () => {
+    const schema = {
+      type: 'object',
+      $defs: { field: { type: 'integer' } },
+      properties: {
+        detail: {
+          type: 'object',
+          $id: 'detail.json',
+          $defs: { field: { type: 'null' } },
+          properties: { value: { $ref: '#/$defs/field' } },
+        },
+      },
+    };
+    const input = { detail: { value: null } };
+    assert.ok(compiler.compile(schema).is(input));
+    assert.deepEqual(strict.fromStrict(input, schema), input);
+    assert.ok(compiler.compile(strict.toStrict(schema)).is(input));
+  });
+
+  it('preserves nullable fields behind long local reference chains', () => {
+    const defs: Record<string, JsonSchema> = { final: { type: 'null' } };
+    let target = 'final';
+    for (let i = 0; i < 100; i++) {
+      defs[String(i)] = { $ref: `#/$defs/${target}` };
+      target = String(i);
+    }
+    const schema = {
+      type: 'object',
+      $defs: defs,
+      properties: { field: { $ref: `#/$defs/${target}` } },
+    };
+    const input = { field: null };
+    assert.ok(compiler.compile(strict.toStrict(schema)).is(input));
+    assert.deepEqual(strict.fromStrict(input, schema), input);
+  });
+
+  it('checks the final target of a union branch reached through multiple references', () => {
+    const schema = {
+      type: 'object',
+      properties: { item: { anyOf: [{ $ref: '#/$defs/a' }, { type: 'null' }] } },
+      $defs: { a: { $ref: '#/$defs/b' }, b: { type: 'object' } },
+    };
+    assert.throws(() => strict.toStrict(schema), StrictSchemaError);
   });
 
   it('inlines local $refs and refuses what strict mode cannot express', () => {

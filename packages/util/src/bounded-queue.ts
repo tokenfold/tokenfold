@@ -7,6 +7,12 @@ export interface BoundedQueueOptions<T> {
   sizeOf?: (item: T) => number;
 }
 
+interface Entry<T> {
+  readonly item: T;
+  readonly size: number;
+  total: number;
+}
+
 /**
  * A first-in, first-out buffer that never grows past its limits. When a push would exceed them,
  * the oldest items are dropped to make room, and `dropped` counts every item lost. An item that
@@ -16,16 +22,19 @@ export class BoundedQueue<T> {
   readonly maxItems: number;
   readonly maxSize: number;
   readonly #sizeOf: (item: T) => number;
-  #items: { item: T; size: number }[] = [];
-  #size = 0;
+  readonly #back: Entry<T>[] = [];
+  readonly #front: Entry<T>[] = [];
   #dropped = 0;
 
   constructor(options: BoundedQueueOptions<T>) {
     const { maxItems, maxSize = Number.POSITIVE_INFINITY, sizeOf } = options;
-    if (!Number.isInteger(maxItems) || maxItems < 1) {
+    if (!Number.isSafeInteger(maxItems) || maxItems < 1) {
       throw new RangeError('maxItems must be an integer of at least 1.');
     }
-    if (!(maxSize > 0)) throw new RangeError('maxSize must be a positive number.');
+    if (typeof maxSize !== 'number' || !(maxSize > 0))
+      throw new RangeError('maxSize must be a positive number.');
+    if (sizeOf !== undefined && typeof sizeOf !== 'function')
+      throw new TypeError('sizeOf must be a function.');
     if (Number.isFinite(maxSize) && !sizeOf)
       throw new TypeError('sizeOf is required with maxSize.');
     this.maxItems = maxItems;
@@ -42,31 +51,49 @@ export class BoundedQueue<T> {
       this.#dropped++;
       return;
     }
-    this.#items.push({ item, size });
-    this.#size += size;
-    while (this.#items.length > this.maxItems || this.#size > this.maxSize) {
-      const oldest = this.#items.shift()!;
-      this.#size -= oldest.size;
-      this.#dropped++;
+    while (
+      this.length >= this.maxItems ||
+      this.size > this.maxSize - size ||
+      size > this.maxSize - this.size
+    ) {
+      this.#dropOldest();
     }
+    this.#back.push({ item, size, total: (this.#back.at(-1)?.total ?? 0) + size });
+  }
+
+  #dropOldest(): void {
+    // Each stack keeps prefix totals. Popping reveals the retained size without subtracting
+    // nearly equal numbers or subtracting from an overflowing total.
+    if (this.#front.length === 0) {
+      let total = 0;
+      while (this.#back.length > 0) {
+        const entry = this.#back.pop()!;
+        total += entry.size;
+        entry.total = total;
+        this.#front.push(entry);
+      }
+    }
+    this.#front.pop();
+    this.#dropped++;
   }
 
   /** Removes and returns every item, oldest first. */
   drain(): T[] {
-    const items = this.#items.map((entry) => entry.item);
-    this.#items = [];
-    this.#size = 0;
+    const items = this.#front.reverse().map((entry) => entry.item);
+    for (const entry of this.#back) items.push(entry.item);
+    this.#front.length = 0;
+    this.#back.length = 0;
     return items;
   }
 
   /** Items held now. */
   get length(): number {
-    return this.#items.length;
+    return this.#front.length + this.#back.length;
   }
 
   /** Total size held now. */
   get size(): number {
-    return this.#size;
+    return (this.#front.at(-1)?.total ?? 0) + (this.#back.at(-1)?.total ?? 0);
   }
 
   /** Items dropped since the queue was created. */

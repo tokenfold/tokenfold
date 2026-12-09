@@ -49,6 +49,7 @@ export class Semaphore {
     if (this.#running >= this.limit) await this.#wait(signal);
     else this.#running++;
     try {
+      signal?.throwIfAborted();
       return await task();
     } finally {
       this.#release();
@@ -61,15 +62,33 @@ export class Semaphore {
     fn: (item: T, index: number) => Promise<R>,
     signal?: AbortSignal,
   ): Promise<R[]> {
-    return Promise.all(Array.from(items, (item, index) => this.run(() => fn(item, index), signal)));
+    return Promise.all(this.#mapTasks(items, fn, signal));
+  }
+
+  *#mapTasks<T, R>(
+    items: Iterable<T>,
+    fn: (item: T, index: number) => Promise<R>,
+    signal?: AbortSignal,
+  ): Generator<Promise<R>> {
+    signal?.throwIfAborted();
+    let index = 0;
+    for (const item of items) {
+      const position = index++;
+      signal?.throwIfAborted();
+      this.#checkCapacity();
+      yield this.run(() => fn(item, position), signal);
+      signal?.throwIfAborted();
+    }
+  }
+
+  #checkCapacity(): void {
+    if (this.#running >= this.limit && this.#waiting.length >= this.maxWaiting) {
+      throw new TokenfoldError('queue_full', `More than ${this.maxWaiting} tasks are waiting.`);
+    }
   }
 
   #wait(signal: AbortSignal | undefined): Promise<void> {
-    if (this.#waiting.length >= this.maxWaiting) {
-      return Promise.reject(
-        new TokenfoldError('queue_full', `More than ${this.maxWaiting} tasks are waiting.`),
-      );
-    }
+    this.#checkCapacity();
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const waiter: Waiter = {
       start: () => {

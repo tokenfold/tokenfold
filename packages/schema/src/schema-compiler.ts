@@ -4,7 +4,7 @@ import { Compiler } from './compiler.ts';
 import { SchemaError } from './errors.ts';
 import { inspectSchema } from './inspector.ts';
 import { RegexCache } from './regex-cache.ts';
-import { isSchemaObject } from './resolver.ts';
+import { schemaDraft } from './resolver.ts';
 import type { Draft, FormatCheck, JsonSchema } from './types.ts';
 import { Validator } from './validator.ts';
 
@@ -39,9 +39,6 @@ export interface SchemaCompilerOptions {
   /** Most distinct `pattern` regular expressions kept compiled. Defaults to 1,000. */
   maxPatterns?: number;
 }
-
-const DRAFT_7 = /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/;
-const DRAFT_2020 = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/;
 
 /**
  * Compiles JSON Schemas into `Validator`s. Holds the options and the compiled regular expressions
@@ -105,7 +102,7 @@ export class SchemaCompiler {
     let compiler: Compiler;
     try {
       compiler = Compiler.for(schema, {
-        draft: this.#draftOf(schema),
+        draft: schemaDraft(schema, this.draft),
         formats: this.#formats,
         documents: this.#documents,
         rejectUnresolved: this.unresolvedRefs === 'reject',
@@ -121,12 +118,5 @@ export class SchemaCompiler {
       throw new SchemaError('The schema could not be compiled', '', { cause: error });
     }
     return new Validator<Static<S>>(schema, compiler, this.maxIssues);
-  }
-
-  #draftOf(schema: JsonSchema): Draft {
-    if (!isSchemaObject(schema) || typeof schema.$schema !== 'string') return this.draft;
-    if (DRAFT_7.test(schema.$schema)) return '7';
-    if (DRAFT_2020.test(schema.$schema)) return '2020-12';
-    return this.draft;
   }
 }

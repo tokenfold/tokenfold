@@ -40,29 +40,27 @@ function write(value: unknown, depth: number, seen: Set<object>): string {
   if (seen.has(object)) throw invalid('a cycle');
   seen.add(object);
   try {
+    const parts: string[] = [];
     if (Array.isArray(object)) {
-      return `[${object.map((item) => write(item, depth + 1, seen)).join(',')}]`;
+      const length = object.length;
+      for (let i = 0; i < length; i++) {
+        const item: unknown = Object.hasOwn(object, i) ? object[i] : undefined;
+        parts.push(write(item, depth + 1, seen));
+      }
+      return `[${parts.join(',')}]`;
     }
     const prototype = Object.getPrototypeOf(object);
     if (prototype !== Object.prototype && prototype !== null) {
       throw invalid('an object that is not a plain object');
     }
     const record = object as Record<string, unknown>;
-    const parts: string[] = [];
-    for (const key of Object.keys(record).sort(compareCodeUnits)) {
-      const item = record[key];
-      if (item === undefined) throw invalid(`undefined at key ${JSON.stringify(key)}`);
-      parts.push(`${JSON.stringify(key)}:${write(item, depth + 1, seen)}`);
+    for (const key of Object.keys(record).sort()) {
+      parts.push(`${JSON.stringify(key)}:${write(record[key], depth + 1, seen)}`);
     }
     return `{${parts.join(',')}}`;
   } finally {
     seen.delete(object);
   }
-}
-
-/** Orders strings by UTF-16 code units, as RFC 8785 requires (not by locale). */
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function invalid(what: string): TokenfoldError {

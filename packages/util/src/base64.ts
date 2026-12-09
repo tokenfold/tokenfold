@@ -24,14 +24,17 @@ export function base64Encode(bytes: Uint8Array, options: Base64Options = {}): st
  * (`invalid_base64`) for any other input.
  */
 export function base64Decode(text: string): Uint8Array {
-  const standard = text.replaceAll('-', '+').replaceAll('_', '/');
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(standard) || standard.replace(/=+$/, '').length % 4 === 1) {
-    throw new TokenfoldError('invalid_base64', 'The text is not valid base64.');
-  }
-  const padded = standard.padEnd(Math.ceil(standard.length / 4) * 4, '=');
   let binary: string;
   try {
-    binary = atob(padded);
+    if (
+      typeof text !== 'string' ||
+      /[^A-Za-z0-9+/_=-]/.test(text) ||
+      (/[+/]/.test(text) && /[-_]/.test(text)) ||
+      (text.includes('=') && text.length % 4 !== 0)
+    ) {
+      throw new TypeError('Invalid base64 alphabet or padding.');
+    }
+    binary = atob(text.replaceAll('-', '+').replaceAll('_', '/'));
   } catch (cause) {
     throw new TokenfoldError('invalid_base64', 'The text is not valid base64.', { cause });
   }

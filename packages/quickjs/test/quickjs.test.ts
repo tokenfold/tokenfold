@@ -69,6 +69,16 @@ describe('QuickJsEngine', () => {
     assert.deepEqual(result, { x: 5, y: 6, z: 20, caught: 'the tool broke' });
   });
 
+  it('keeps tools named call and print separate from the script helpers', async () => {
+    const h = host({ call: async () => 1, print: async () => 2 });
+    const result = await run(
+      "print('hello'); return [await tools.call(), await tools.print(), await call('print')];",
+      h,
+    );
+    assert.deepEqual(result, [1, 2, 2]);
+    assert.deepEqual(h.printed, ['hello']);
+  });
+
   it('reports syntax and runtime errors with script line numbers', async () => {
     await assert.rejects(
       run('return 1 +;'),
@@ -79,6 +89,68 @@ describe('QuickJsEngine', () => {
       (e: unknown) => e instanceof ScriptError && /TypeError.*\(line 2:\d+\)/.test(e.message),
     );
     await assert.rejects(run('throw new RangeError("bad value");'), /RangeError: bad value/);
+  });
+
+  it('skips loading when the deadline has already passed', async () => {
+    let loads = 0;
+    const cold = new QuickJsEngine({
+      wasm: () => {
+        loads++;
+        return readFile(wasmPath);
+      },
+    });
+    await assert.rejects(
+      cold.run('return 1;', host(), {
+        deadline: Date.now() - 1,
+        signal: new AbortController().signal,
+      }),
+      /deadline/,
+    );
+    assert.equal(loads, 0);
+  });
+
+  for (const stop of ['abort', 'deadline']) {
+    it(`honors ${stop} while a concurrent run waits for the same binary`, async () => {
+      const module = await WebAssembly.compile(await readFile(wasmPath));
+      const loading = Promise.withResolvers<WebAssembly.Module>();
+      let loads = 0;
+      const cold = new QuickJsEngine({
+        wasm: () => {
+          loads++;
+          return loading.promise;
+        },
+      });
+      const controller = new AbortController();
+      const h = host();
+      const run = cold.run('print(1);', h, {
+        deadline: Date.now() + (stop === 'abort' ? 5000 : 20),
+        signal: controller.signal,
+      });
+      const concurrent = cold.run('return 42;', host(), {
+        deadline: Date.now() + 5000,
+        signal: new AbortController().signal,
+      });
+      if (stop === 'abort') controller.abort(new Error('user stop'));
+      const fallback = setTimeout(
+        () => loading.reject(new Error('still waiting for the binary')),
+        500,
+      );
+      try {
+        await assert.rejects(run, stop === 'abort' ? /user stop/ : /deadline/);
+      } finally {
+        clearTimeout(fallback);
+        loading.resolve(module);
+        await concurrent.catch(() => undefined);
+      }
+      assert.equal(await concurrent, 42);
+      assert.deepEqual(h.printed, []);
+      assert.equal(loads, 1);
+    });
+  }
+
+  it('waits for a tool when the deadline exceeds the maximum timer delay', async () => {
+    const h = host({ wait: () => new Promise((resolve) => setTimeout(() => resolve(42), 20)) });
+    assert.equal(await run('return await tools.wait();', h, { ms: 3_000_000_000 }), 42);
   });
 
   it('interrupts a script that runs past its deadline', async () => {
@@ -97,6 +169,85 @@ describe('QuickJsEngine', () => {
     setTimeout(() => controller.abort(new Error('user stop')), 20);
     await assert.rejects(pending, /user stop/);
   });
+
+  it('honors an abort delivered by the final print', async () => {
+    const controller = new AbortController();
+    const h = host();
+    h.print = () => controller.abort(new Error('user stop'));
+    await assert.rejects(
+      run('print(42); return 1;', h, { signal: controller.signal }),
+      /user stop/,
+    );
+  });
+
+  it('stops dispatching host callbacks when a print cancels the run', async () => {
+    let calls = 0;
+    const h = host({ count: async () => ++calls });
+    const controller = new AbortController();
+    h.print = (value) => {
+      h.printed.push(value);
+      controller.abort(new Error('stopped'));
+    };
+    await assert.rejects(
+      run('print(1); tools.count(); print(2);', h, { signal: controller.signal }),
+      /stopped/,
+    );
+    assert.deepEqual(h.printed, [1]);
+    assert.equal(calls, 0);
+  });
+
+  it('refuses non-finite deadlines before loading the binary', async () => {
+    let loads = 0;
+    const cold = new QuickJsEngine({
+      wasm: async () => {
+        loads++;
+        return readFile(wasmPath);
+      },
+    });
+    for (const deadline of [NaN, Infinity]) {
+      await assert.rejects(
+        cold.run('return 1;', host(), { deadline, signal: new AbortController().signal }),
+        RangeError,
+      );
+    }
+    assert.equal(loads, 0);
+  });
+
+  it('reports a host result that fails to serialize', async () => {
+    const h = host({
+      result: async () => ({
+        get value(): Json {
+          throw new Error('value unavailable');
+        },
+      }),
+    });
+    await assert.rejects(run('return await tools.result();', h), /value unavailable/);
+  });
+
+  it('recognizes an idle script after a host call throws synchronously', async () => {
+    const h = host();
+    h.call = () => {
+      throw new Error('tool unavailable');
+    };
+    await assert.rejects(
+      run("try { await call('tool', {}); } catch {} await new Promise(() => {});", h),
+      /can never finish/,
+    );
+  });
+
+  for (const completion of ['return', 'deadline']) {
+    it(`aborts an outstanding host call on script ${completion}`, async () => {
+      let callSignal: AbortSignal | undefined;
+      const h = host();
+      h.call = (_name, _input, signal) => {
+        callSignal = signal;
+        return new Promise(() => undefined);
+      };
+      if (completion === 'return') assert.equal(await run("call('wait'); return 1;", h), 1);
+      else await assert.rejects(run("await call('wait');", h, { ms: 200 }), /deadline/);
+      assert.equal(callSignal?.aborted, true);
+    });
+  }
 
   it('fails at once on a promise nothing can settle', async () => {
     const started = Date.now();

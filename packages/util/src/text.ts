@@ -7,9 +7,11 @@ export function clip(text: string, maxChars: number, marker = '…'): string {
     throw new RangeError('maxChars must be a non-negative integer.');
   }
   if (text.length <= maxChars) return text;
-  if (marker.length >= maxChars) return marker.slice(0, maxChars);
-  let end = maxChars - marker.length;
+  if (marker.length >= maxChars) return prefix(marker, maxChars);
+  return prefix(text, maxChars - marker.length) + marker;
+}
+
+function prefix(text: string, end: number): string {
   const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) end--;
-  return text.slice(0, end) + marker;
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? end - 1 : end);
 }

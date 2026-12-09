@@ -78,7 +78,7 @@ export class SkillPromotion {
     const base = current === undefined ? undefined : readReport(current, 'current', refuse);
     if (next === undefined || (current !== undefined && base === undefined))
       return { promote: false, reasons };
-    if (current !== undefined && current.digest === candidate.digest)
+    if (base !== undefined && base.arm === next.arm)
       refuse('same_version', 'The candidate is the current version.');
     if (next.trials < this.minTrials)
       refuse(
@@ -99,9 +99,7 @@ export class SkillPromotion {
           `The candidate passes ${next.passRate}, below the current ${base.passRate}.`,
         );
     }
-    return reasons.length === 0
-      ? { promote: true, digest: candidate.digest }
-      : { promote: false, reasons };
+    return reasons.length === 0 ? { promote: true, digest: next.arm } : { promote: false, reasons };
   }
 }
 
@@ -114,30 +112,43 @@ function readReport(
   evidence: PromotionEvidence,
   label: string,
   refuse: (code: PromotionReason['code'], message: string) => void,
-): PromotionReport | undefined {
-  const r = evidence?.report;
-  if (
-    !isDigest(evidence?.digest) ||
-    !isJsonObject(r) ||
-    r.schema !== 'tokenfold.evals.report.v1' ||
-    typeof r.suite !== 'string' ||
-    typeof r.arm !== 'string' ||
-    !isDigest(r.casesDigest) ||
-    !Number.isSafeInteger(r.trials) ||
-    (r.trials as number) < 0 ||
-    !isRate(r.passRate) ||
-    !Array.isArray(r.ci95) ||
-    r.ci95.length !== 2 ||
-    !isRate(r.ci95[0]) ||
-    !isRate(r.ci95[1]) ||
-    r.ci95[0] > r.ci95[1]
-  ) {
+): (PromotionReport & { arm: Digest }) | undefined {
+  const invalid = (): undefined => {
     refuse('invalid_report', `The ${label} report is not a valid eval report.`);
     return undefined;
+  };
+  try {
+    const digest = evidence?.digest;
+    const r = evidence?.report;
+    if (!isDigest(digest) || !isJsonObject(r)) return invalid();
+    const { schema, suite, arm, casesDigest, trials, passRate, ci95 } = r;
+    if (!Array.isArray(ci95) || ci95.length !== 2) return invalid();
+    const lower = ci95[0];
+    const upper = ci95[1];
+    if (
+      schema !== 'tokenfold.evals.report.v1' ||
+      typeof suite !== 'string' ||
+      suite.length === 0 ||
+      suite.length > 200 ||
+      typeof arm !== 'string' ||
+      !isDigest(casesDigest) ||
+      typeof trials !== 'number' ||
+      !Number.isSafeInteger(trials) ||
+      trials < 0 ||
+      !isRate(passRate) ||
+      !isRate(lower) ||
+      !isRate(upper) ||
+      lower > upper ||
+      lower > passRate + Number.EPSILON ||
+      upper < passRate - Number.EPSILON
+    )
+      return invalid();
+    if (arm !== digest) {
+      refuse('wrong_version', `The ${label} report is for a different version.`);
+      return undefined;
+    }
+    return { schema, suite, arm: digest, casesDigest, trials, passRate, ci95: [lower, upper] };
+  } catch {
+    return invalid();
   }
-  if (r.arm !== evidence.digest) {
-    refuse('wrong_version', `The ${label} report is for ${r.arm}, not ${evidence.digest}.`);
-    return undefined;
-  }
-  return r as unknown as PromotionReport;
 }

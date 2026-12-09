@@ -1,7 +1,7 @@
 // Test helpers: a script engine that runs functions, and conformance checks for `Workspace` and
 // `DurableStep`.
 
-import type { Json } from '@tokenfold/util';
+import { type Clock, type Json, requireInteger, SystemClock } from '@tokenfold/util';
 import type { DurableStep } from './durable.ts';
 import { WorkspaceError } from './errors.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
@@ -18,30 +18,52 @@ export class FakeScriptEngine implements ScriptEngine {
   readonly runs: { script: string; options: ScriptRunOptions }[] = [];
   readonly #scripts: ReadonlyMap<string, FakeScript>;
 
-  constructor(scripts: Readonly<Record<string, FakeScript>>) {
+  readonly #clock: Clock;
+  readonly #maxRuns: number;
+
+  constructor(
+    scripts: Readonly<Record<string, FakeScript>>,
+    options: { clock?: Clock; maxRuns?: number } = {},
+  ) {
+    this.#clock = options.clock ?? new SystemClock();
+    this.#maxRuns = requireInteger(options.maxRuns ?? 1000, 'maxRuns', { min: 1 });
     this.#scripts = new Map(Object.entries(scripts));
   }
 
   async run(script: string, host: ScriptHost, options: ScriptRunOptions): Promise<Json> {
     options.signal.throwIfAborted();
+    const remaining = options.deadline - this.#clock.now();
+    const overdue = new Error('The script ran past its deadline.');
+    if (!Number.isFinite(remaining) || remaining <= 0) throw overdue;
+    if (this.runs.length >= this.#maxRuns) this.runs.shift();
     this.runs.push({ script, options });
     const fn = this.#scripts.get(script);
     if (fn === undefined)
       throw new Error(
         `SyntaxError: FakeScriptEngine has no script ${JSON.stringify(script.slice(0, 40))}.`,
       );
-    const { promise: stopped, reject } = Promise.withResolvers<never>();
-    const onAbort = (): void => reject(options.signal.reason);
-    options.signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(
-      () => reject(new Error('The script ran past its deadline.')),
-      Math.max(0, options.deadline - Date.now()),
-    );
+    const lifetime = new AbortController();
+    const signal = AbortSignal.any([options.signal, lifetime.signal]);
+    const timer = (async () => {
+      let delay = remaining;
+      while (delay > 0) {
+        await this.#clock.sleep(delay, signal);
+        delay = options.deadline - this.#clock.now();
+      }
+      throw overdue;
+    })();
+    const work = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      if (this.#clock.now() >= options.deadline) throw overdue;
+      return fn(host, { ...options, signal });
+    });
     try {
-      return await Promise.race([fn(host, options), stopped]);
+      const result = await Promise.race([work, timer]);
+      signal.throwIfAborted();
+      if (this.#clock.now() >= options.deadline) throw overdue;
+      return result;
     } finally {
-      clearTimeout(timer);
-      options.signal.removeEventListener('abort', onAbort);
+      lifetime.abort();
     }
   }
 }
@@ -325,6 +347,19 @@ export function durableStepConformance(
         });
         if ((replayed as { by: string }).by !== 'ada')
           fail('a received event must be returned after a restart without waiting');
+      },
+    },
+    {
+      name: 'delivers the next event to a live waiter after a timeout',
+      async run() {
+        const subject = await create();
+        await rejects(
+          subject.step.waitForEvent('expired', { type: 'ready', timeoutMs: 10 }),
+          'an expired wait',
+        );
+        const live = subject.step.waitForEvent('live', { type: 'ready', timeoutMs: 2_000 });
+        await subject.send('ready', 42);
+        if ((await live) !== 42) fail('the expired waiter must not consume the event');
       },
     },
     {

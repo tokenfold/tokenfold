@@ -42,12 +42,7 @@ export interface WithheldTool {
   readonly reason: ApprovalDenial | 'approval_failed';
 }
 
-const IMAGE_TYPES: ReadonlySet<string> = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-]);
+const IMAGE_TYPE = /^image\/(?:png|jpeg|gif|webp)$/;
 const MAX_IMAGES = 8;
 
 /**
@@ -61,6 +56,9 @@ export class McpToolset {
   readonly #client: McpClient;
   readonly #o: McpToolsetOptions;
   readonly #naming: ToolNamer;
+  #refresh = 0;
+  #published = 0;
+  #active = new Map<string, { digest: Digest; handle: Tool }>();
   #withheld: WithheldTool[] = [];
 
   constructor(client: McpClient, options: McpToolsetOptions) {
@@ -70,13 +68,8 @@ export class McpToolset {
       min: 200,
     });
     if (options.timeoutMs !== undefined) requireInteger(options.timeoutMs, 'timeoutMs', { min: 1 });
-    if (options.approval === undefined) {
-      throw new TypeError(
-        'approval is required: pass an ApprovalCatalog, or null to offer every listed tool on purpose.',
-      );
-    }
-    if (options.approval !== null && typeof options.approval.check !== 'function') {
-      throw new TypeError('approval must be a McpToolApproval or null.');
+    if (options.approval !== null && typeof options.approval?.check !== 'function') {
+      throw new TypeError('approval is required: pass a McpToolApproval or null.');
     }
     this.#o = options;
     this.#naming = options.naming ?? new ToolNamer();
@@ -89,20 +82,37 @@ export class McpToolset {
 
   /** Lists the server's tools and returns the approved ones as agent tools. */
   async tools(signal?: AbortSignal): Promise<Tool[]> {
+    const refresh = ++this.#refresh;
     const listed = await this.#client.listTools(signal);
-    const tools: Tool[] = [];
+    const digests = await Promise.all(listed.map(toolDigest));
+    if (refresh < this.#published) return this.#handles();
+    const active = new Map<string, { digest: Digest; handle: Tool }>();
     const withheld: WithheldTool[] = [];
-    for (const tool of listed) {
-      const digest = await toolDigest(tool);
-      const verdict = this.#check(tool, digest);
+    const counts = new Map<string, number>();
+    for (const { name } of listed) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    for (const [index, tool] of listed.entries()) {
+      const digest = digests[index]!;
+      const verdict = counts.get(tool.name) === 1 ? this.#check(tool, digest) : 'approval_failed';
       if (verdict !== true) {
         withheld.push({ name: tool.name, reason: verdict });
         continue;
       }
-      tools.push(this.#adapt(tool, digest));
+      const prior = this.#active.get(tool.name);
+      active.set(
+        tool.name,
+        prior?.digest === digest ? prior : { digest, handle: this.#adapt(tool, digest) },
+      );
     }
+    this.#published = refresh;
+    this.#active = active;
     this.#withheld = withheld;
-    return tools;
+    return this.#handles();
+  }
+
+  #handles(): Tool[] {
+    return Array.from(this.#active.values(), (entry) => entry.handle);
   }
 
   #check(tool: McpTool, digest: Digest): true | ApprovalDenial | 'approval_failed' {
@@ -110,7 +120,9 @@ export class McpToolset {
     if (approval === null) return true;
     try {
       const verdict = approval.check(this.server, tool, digest);
-      return verdict === true ? true : verdict.denied;
+      if (verdict === true) return true;
+      const reason = verdict.denied;
+      return ['disabled', 'unapproved', 'changed'].includes(reason) ? reason : 'approval_failed';
     } catch {
       return 'approval_failed';
     }
@@ -119,7 +131,7 @@ export class McpToolset {
   #adapt(tool: McpTool, digest: Digest): Tool {
     const trusted = this.#o.trustReadOnlyHint === true && tool.annotations?.readOnlyHint === true;
     const description = `${(tool.description ?? '').trim() || `MCP tool ${tool.name}`} (from MCP server "${this.server}")`;
-    return {
+    const handle: Tool = {
       name: this.#naming.name(this.server, tool.name),
       description: description.slice(0, 4096),
       parameters: tool.inputSchema,
@@ -129,8 +141,8 @@ export class McpToolset {
         return input;
       },
       execute: async (input: JsonObject, context: ToolContext): Promise<ToolResult> => {
-        // Re-checked at call time: a tool disabled since listing is refused.
-        const verdict = this.#check(tool, digest);
+        const verdict =
+          this.#active.get(tool.name)?.handle === handle ? this.#check(tool, digest) : 'changed';
         if (verdict !== true) {
           return {
             content: [
@@ -153,6 +165,7 @@ export class McpToolset {
         return this.#result(tool.name, result);
       },
     };
+    return handle;
   }
 
   #result(tool: string, result: CallToolResult): ToolResult {
@@ -187,7 +200,7 @@ function imageOf(block: McpContent): ImagePart | undefined {
     block.type === 'image' &&
     typeof block.data === 'string' &&
     typeof block.mimeType === 'string' &&
-    IMAGE_TYPES.has(block.mimeType)
+    IMAGE_TYPE.test(block.mimeType)
   ) {
     return { type: 'image', mimeType: block.mimeType, data: block.data };
   }
@@ -198,7 +211,7 @@ function describe(block: McpContent): string {
   const row = block as { readonly [key: string]: unknown };
   if (row.type === 'text' && typeof row.text === 'string') return row.text;
   if (row.type === 'image' || row.type === 'audio')
-    return `[${String(row.type)}: ${typeof row.mimeType === 'string' ? row.mimeType : 'unknown type'}]`;
+    return `[${row.type}: ${typeof row.mimeType === 'string' ? row.mimeType : 'unknown type'}]`;
   if (row.type === 'resource' && isJsonObject(row.resource)) {
     if (typeof row.resource.text === 'string') return row.resource.text;
     return `[resource: ${String(row.resource.uri ?? 'unknown')}]`;

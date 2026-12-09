@@ -18,13 +18,15 @@ import {
   parseResourceTemplate,
   parseTool,
 } from './parse.ts';
-import type { McpTransport } from './transport.ts';
+import type { McpTransport, SendOptions } from './transport.ts';
 import {
   type CallToolResult,
   type ClientInfo,
   type GetPromptResult,
+  type JsonRpcError,
   type JsonRpcMessage,
   type JsonRpcRequest,
+  type JsonRpcResult,
   LEGACY_VERSIONS,
   type McpContent,
   type McpPrompt,
@@ -105,7 +107,8 @@ export interface ListenOptions {
  */
 export type ListenEnd = 'closed' | 'aborted' | 'unsupported' | 'ended';
 
-interface RequestOptions extends CallOptions {
+interface RequestOptions extends Omit<CallOptions, 'signal'> {
+  readonly signal?: AbortSignal | undefined;
   /** `Mcp-Name` for the modern revision (a tool name or a resource URI). */
   readonly name?: string;
 }
@@ -168,18 +171,22 @@ export class McpClient {
       throw new TypeError('transport must be an McpTransport.');
     this.#transport = options.transport;
     this.#clientInfo = options.clientInfo ?? { name: 'tokenfold', version: '0.1.0' };
-    this.requestTimeoutMs = requireInteger(options.requestTimeoutMs ?? 60_000, 'requestTimeoutMs', {
-      min: 1,
-    });
-    this.maxTools = requireInteger(options.maxTools ?? 1000, 'maxTools', { min: 1 });
-    this.maxResources = requireInteger(options.maxResources ?? 1000, 'maxResources', { min: 1 });
-    this.maxPrompts = requireInteger(options.maxPrompts ?? 1000, 'maxPrompts', { min: 1 });
-    this.maxResourceBytes = requireInteger(
-      options.maxResourceBytes ?? 8 * 1024 * 1024,
-      'maxResourceBytes',
-      { min: 1 },
-    );
-    this.maxPages = requireInteger(options.maxPages ?? 100, 'maxPages', { min: 1 });
+    const limit = (
+      name:
+        | 'requestTimeoutMs'
+        | 'maxTools'
+        | 'maxResources'
+        | 'maxPrompts'
+        | 'maxResourceBytes'
+        | 'maxPages',
+      fallback: number,
+    ): number => requireInteger(options[name] ?? fallback, name, { min: 1 });
+    this.requestTimeoutMs = limit('requestTimeoutMs', 60_000);
+    this.maxTools = limit('maxTools', 1000);
+    this.maxResources = limit('maxResources', 1000);
+    this.maxPrompts = limit('maxPrompts', 1000);
+    this.maxResourceBytes = limit('maxResourceBytes', 8 * 1024 * 1024);
+    this.maxPages = limit('maxPages', 100);
     this.#era = requireOneOf(options.era ?? 'auto', 'era', ['auto', 'modern', 'legacy']);
     this.#clock = options.clock ?? new SystemClock();
   }
@@ -272,11 +279,7 @@ export class McpClient {
   /** Checks the server is answering: `ping`, or `server/discover` in the modern revision, which has no ping. */
   async ping(signal?: AbortSignal): Promise<void> {
     const hello = await this.connect(signal);
-    await this.#request(
-      hello.era === 'modern' ? 'server/discover' : 'ping',
-      {},
-      signal === undefined ? {} : { signal },
-    );
+    await this.#request(hello.era === 'modern' ? 'server/discover' : 'ping', {}, { signal });
   }
 
   /**
@@ -355,7 +358,7 @@ export class McpClient {
         const healthy = opened && (delivered || this.#clock.now() - started >= maxDelay);
         failures = healthy ? 0 : failures + 1;
         if (failures >= maxAttempts)
-          throw failure ?? new McpProtocolError('the notification stream kept closing.');
+          throw failure ?? new McpProtocolError('notification stream closed repeatedly.');
         try {
           await this.#clock.sleep(
             Math.min(initialDelay * 2 ** Math.max(0, failures - 1), maxDelay),
@@ -420,16 +423,13 @@ export class McpClient {
     const seen = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < this.maxPages; page++) {
-      const result = await this.#request(
-        method,
-        cursor === undefined ? {} : { cursor },
-        signal === undefined ? {} : { signal },
-      );
+      const result = await this.#request(method, cursor === undefined ? {} : { cursor }, {
+        signal,
+      });
       const listed = result[key];
       for (const raw of Array.isArray(listed) ? listed : []) {
         items.push(parse(raw));
-        if (items.length > max)
-          throw new McpProtocolError(`the server lists more than ${max} ${key}.`);
+        if (items.length > max) throw new McpProtocolError(`more than ${max} ${key}.`);
       }
       const next = result.nextCursor;
       if (typeof next !== 'string' || next === '') return items;
@@ -454,15 +454,15 @@ export class McpClient {
     try {
       const replies = await this.#transport.send(
         this.#envelope(id, 'subscriptions/listen', { notifications }, hello),
-        { signal, headers: this.#headers(hello, 'subscriptions/listen', undefined) },
+        { signal, headers: this.#headers(hello, 'subscriptions/listen') },
       );
       let open = false;
       try {
         for await (const message of replies) {
-          if ('id' in message && message.id === id && !('method' in message)) {
+          if (isReply(message, id)) {
             if (!('error' in message)) return 'ended';
             if (message.error.code === -32601) return 'unsupported';
-            throw new McpError(message.error.code, message.error.message, message.error.data);
+            throw rpcError(message.error);
           }
           if (!open) {
             open = true;
@@ -492,7 +492,7 @@ export class McpClient {
     try {
       const stream = await this.#transport.openStream({
         signal,
-        headers: this.#headers(hello, 'GET', undefined),
+        headers: this.#headers(hello, 'GET'),
         ...(attempt.lastEventId === undefined ? {} : { lastEventId: attempt.lastEventId }),
       });
       if (stream === undefined) return 'unsupported';
@@ -538,23 +538,16 @@ export class McpClient {
     const result = await this.#exchange(
       'server/discover',
       {},
-      { ...(signal ? { signal } : {}) },
+      { signal },
       { era: 'modern', protocolVersion: version },
     );
-    const supported = Array.isArray(result.supportedVersions)
-      ? result.supportedVersions.filter((v) => typeof v === 'string')
-      : [];
-    const chosen = MODERN_VERSIONS.find((v) => supported.includes(v));
-    if (chosen === undefined)
-      throw new McpError(-32602, 'the server supports no modern revision this client knows');
+    const { supportedVersions } = result;
+    const chosen = Array.isArray(supportedVersions)
+      ? MODERN_VERSIONS.find((v) => supportedVersions.includes(v))
+      : undefined;
+    if (chosen === undefined) throw new McpError(-32602, 'no supported modern protocol revision.');
     const meta = isJsonObject(result._meta) ? result._meta : {};
-    this.#hello = {
-      protocolVersion: chosen,
-      era: 'modern',
-      serverInfo: implementation(meta[META_KEYS.serverInfo]),
-      capabilities: isJsonObject(result.capabilities) ? result.capabilities : {},
-      ...(typeof result.instructions === 'string' ? { instructions: result.instructions } : {}),
-    };
+    this.#hello = serverHello(result, 'modern', chosen, meta[META_KEYS.serverInfo]);
     return this.#hello;
   }
 
@@ -567,28 +560,27 @@ export class McpClient {
         capabilities: {},
         clientInfo: { ...this.#clientInfo },
       },
-      { ...(signal ? { signal } : {}) },
+      { signal },
       { era: 'legacy', protocolVersion: undefined },
     );
     const version = result.protocolVersion;
     if (typeof version !== 'string' || !LEGACY_VERSIONS.includes(version)) {
-      throw new McpProtocolError(
-        `the server chose a protocol revision this client does not speak.`,
-      );
+      throw new McpProtocolError(`unsupported legacy protocol revision.`);
     }
-    this.#hello = {
-      protocolVersion: version,
-      era: 'legacy',
-      serverInfo: implementation(result.serverInfo),
-      capabilities: isJsonObject(result.capabilities) ? result.capabilities : {},
-      ...(typeof result.instructions === 'string' ? { instructions: result.instructions } : {}),
-    };
-    await this.#notify('notifications/initialized', signal);
+    this.#hello = serverHello(result, 'legacy', version, result.serverInfo);
+    const method = 'notifications/initialized';
+    await this.#sendWithoutReply(
+      { jsonrpc: '2.0', method },
+      {
+        signal: signal ?? AbortSignal.timeout(this.requestTimeoutMs),
+        headers: this.#headers(this.#hello, method),
+      },
+    );
     return this.#hello;
   }
 
   async #request(method: string, params: JsonObject, options: RequestOptions): Promise<JsonObject> {
-    let hello = await this.connect(options.signal);
+    const hello = await this.connect(options.signal);
     try {
       return await this.#exchange(method, params, options, hello);
     } catch (error) {
@@ -600,18 +592,12 @@ export class McpClient {
       )
         throw error;
       this.#hello = undefined;
-      hello = await this.connect(options.signal);
-      return this.#exchange(method, params, options, hello);
+      return this.#exchange(method, params, options, await this.connect(options.signal));
     }
   }
 
-  async #notify(method: string, signal?: AbortSignal): Promise<void> {
-    const hello = this.#hello;
-    const headers = hello === undefined ? {} : this.#headers(hello, method, undefined);
-    const replies = await this.#transport.send(
-      { jsonrpc: '2.0', method },
-      { signal: signal ?? AbortSignal.timeout(this.requestTimeoutMs), headers },
-    );
+  async #sendWithoutReply(message: JsonRpcMessage, options: SendOptions): Promise<void> {
+    const replies = await this.#transport.send(message, options);
     for await (const _ of replies) {
       // A notification has no reply; anything sent is ignored.
     }
@@ -658,9 +644,8 @@ export class McpClient {
         headers: this.#headers(era, method, options.name),
       });
       for await (const message of replies) {
-        if ('id' in message && message.id === id && !('method' in message)) {
-          if ('error' in message)
-            throw new McpError(message.error.code, message.error.message, message.error.data);
+        if (isReply(message, id)) {
+          if ('error' in message) throw rpcError(message.error);
           return message.result;
         }
         this.#handle(message, id, options, signal);
@@ -671,7 +656,7 @@ export class McpClient {
       throw error;
     }
     signal.throwIfAborted();
-    throw new McpProtocolError(`the server ended the reply to ${method} without answering it.`);
+    throw new McpProtocolError(`${method} ended without a reply.`);
   }
 
   /** Handles a message that is not the awaited reply: progress, list changes, server requests. */
@@ -706,20 +691,11 @@ export class McpClient {
       for (const listener of this.#updated) safeCall(listener, [uri]);
     } else if ('id' in message) {
       // A request from the server (sampling, elicitation): this client offers none, except ping.
-      const reply =
+      const answer =
         message.method === 'ping'
-          ? { jsonrpc: '2.0' as const, id: message.id, result: {} }
-          : {
-              jsonrpc: '2.0' as const,
-              id: message.id,
-              error: { code: -32601, message: 'Method not found' },
-            };
-      void this.#transport.send(reply, { signal }).then(
-        async (replies) => {
-          for await (const _ of replies) {
-            // Nothing is expected back.
-          }
-        },
+          ? { result: {} }
+          : { error: { code: -32601, message: 'Method not found' } };
+      void this.#sendWithoutReply({ jsonrpc: '2.0', id: message.id, ...answer }, { signal }).catch(
         () => undefined,
       );
     }
@@ -728,7 +704,7 @@ export class McpClient {
   #headers(
     era: Pick<ServerHello, 'era'> & { protocolVersion: string | undefined },
     method: string,
-    name: string | undefined,
+    name?: string,
   ): Record<string, string> {
     const version = era.protocolVersion;
     if (version === undefined) return {};
@@ -739,6 +715,14 @@ export class McpClient {
       ...(name === undefined ? {} : { 'mcp-name': headerValue(name) }),
     };
   }
+}
+
+function isReply(message: JsonRpcMessage, id: RequestId): message is JsonRpcResult | JsonRpcError {
+  return 'id' in message && message.id === id && !('method' in message);
+}
+
+function rpcError(error: JsonRpcError['error']): McpError {
+  return new McpError(error.code, error.message, error.data);
 }
 
 /** Whether an error while reading a stream is a drop to reconnect from, not a failure to report. */
@@ -768,15 +752,25 @@ function headerValue(value: string): string {
 /** Whether a failed `server/discover` means the server only speaks the `initialize` handshake. */
 function fallsBack(error: unknown): boolean {
   if (error instanceof McpError) return true;
-  if (error instanceof McpHttpError)
-    return error.status === 400 || error.status === 404 || error.status === 405;
+  if (error instanceof McpHttpError) return [400, 404, 405].includes(error.status);
   return false;
 }
 
-function implementation(value: unknown): { name: string; version: string } {
-  const row = isJsonObject(value) ? value : {};
+function serverHello(
+  result: JsonObject,
+  era: ServerHello['era'],
+  protocolVersion: string,
+  info: unknown,
+): ServerHello {
+  const row = isJsonObject(info) ? info : {};
   return {
-    name: typeof row.name === 'string' ? row.name.slice(0, 200) : 'unknown',
-    version: typeof row.version === 'string' ? row.version.slice(0, 100) : 'unknown',
+    era,
+    protocolVersion,
+    serverInfo: {
+      name: typeof row.name === 'string' ? row.name.slice(0, 200) : 'unknown',
+      version: typeof row.version === 'string' ? row.version.slice(0, 100) : 'unknown',
+    },
+    capabilities: isJsonObject(result.capabilities) ? result.capabilities : {},
+    ...(typeof result.instructions === 'string' ? { instructions: result.instructions } : {}),
   };
 }

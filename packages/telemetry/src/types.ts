@@ -135,6 +135,12 @@ export interface TelemetryLimits {
   readonly maxArrayItems?: number;
   /** Distinct metric series held between flushes. Default 1,000. */
   readonly maxMetricSeries?: number;
+  /** Distinct registered instruments over the lifetime of the meter. Default 1,000. */
+  readonly maxMetricInstruments?: number;
+  /** Bucket boundaries per registered histogram. Default 128. */
+  readonly maxHistogramBoundaries?: number;
+  /** Characters per instrument unit or description. Default 4,096. */
+  readonly maxMetricMetadataChars?: number;
   /** Queued spans that trigger a background flush. Default 512. */
   readonly flushAt?: number;
 }

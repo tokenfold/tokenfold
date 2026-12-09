@@ -263,6 +263,16 @@ describe('SkillPromotion', () => {
       null,
       'report',
       { ...report(v1), schema: 'other' },
+      report(v1, { suite: '' }),
+      report(v1, { suite: 's'.repeat(201) }),
+      report(v1, { passRate: 0.4 }),
+      report(v1, { passRate: 1, ci95: [0.85, 0.9] }),
+      {
+        ...report(v1),
+        get suite() {
+          throw new Error('unreadable');
+        },
+      },
       { ...report(v1), ci95: [0.9, 0.8] },
       { ...report(v1), passRate: Number.NaN },
       { ...report(v1), trials: 1.5 },
@@ -271,6 +281,30 @@ describe('SkillPromotion', () => {
       assert.deepEqual(refused({ digest: v1, report: bad }), ['invalid_report']);
     }
     assert.deepEqual(refused({ digest: 'v1' as Digest, report: report('v1') }), ['invalid_report']);
+  });
+
+  it('accepts a perfect pass rate with a rounded Wilson upper bound', () => {
+    const candidate = report(v1, {
+      trials: 25,
+      passRate: 1,
+      ci95: [0.8668077490609515, 0.9999999999999999],
+    });
+    assert.deepEqual(new SkillPromotion().decide({ digest: v1, report: candidate }), {
+      promote: true,
+      digest: v1,
+    });
+  });
+
+  it('returns the version digest that matched the report', () => {
+    let reads = 0;
+    const evidence = {
+      get digest() {
+        return ++reads <= 2 ? v1 : v2;
+      },
+      report: report(v1),
+    };
+    const decision = new SkillPromotion().decide(evidence);
+    assert.ok(!decision.promote || decision.digest === v1);
   });
 
   it('compares with the current version on the same cases', () => {

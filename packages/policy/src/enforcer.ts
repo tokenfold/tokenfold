@@ -1,6 +1,7 @@
 import { type Clock, Glob, type Json, requireInteger, SystemClock } from '@tokenfold/util';
 import type { DecisionLog } from './decision-log.ts';
 import type { Policy } from './policy.ts';
+import type { PolicyPrincipal } from './tool-policy.ts';
 import type {
   ApprovalOutcome,
   Decision,
@@ -80,7 +81,7 @@ export class Enforcer {
 
   async enforce(
     request: DecisionRequest,
-    options: { args?: Json; signal?: AbortSignal } = {},
+    options: { args?: Json; principal?: PolicyPrincipal; signal?: AbortSignal } = {},
   ): Promise<Enforcement> {
     const { policy } = this.#o;
     const signal = options.signal ?? new AbortController().signal;
@@ -91,6 +92,7 @@ export class Enforcer {
     let code = decision.code;
     let approval: ApprovalOutcome | undefined;
 
+    let key: string | undefined;
     const revokedNow = this.#revoked(recorded);
     if (revokedNow !== undefined && decision.outcome !== 'deny') {
       allowed = false;
@@ -100,9 +102,11 @@ export class Enforcer {
       allowed = false;
       code = 'approval_required';
     } else if (decision.outcome === 'escalate') {
+      key = grantKey(recorded, options.principal);
       ({ allowed, code, approval } = await this.#escalate(
         decision,
         recorded,
+        key,
         options.args,
         signal,
       ));
@@ -121,7 +125,21 @@ export class Enforcer {
       ...(shadow === undefined ? {} : { shadow }),
       ...(approval === undefined ? {} : { approval: withoutArgs(approval) }),
     };
+    const ttl = approval?.grant?.ttlMs;
+    const expiresAt =
+      allowed &&
+      approval?.grant?.once !== true &&
+      typeof ttl === 'number' &&
+      Number.isSafeInteger(ttl) &&
+      ttl > 0
+        ? body.ts + ttl
+        : undefined;
     const record = await this.#o.log.append(body, signal.aborted ? undefined : signal);
+    if (key !== undefined && expiresAt !== undefined && expiresAt > this.#clock.now()) {
+      if (!this.#grants.has(key) && this.#grants.size >= this.#maxGrants)
+        this.#grants.delete(this.#grants.keys().next().value!);
+      this.#grants.set(key, expiresAt);
+    }
     return {
       allowed: final === 'allow',
       code: finalCode,
@@ -134,14 +152,16 @@ export class Enforcer {
   async #escalate(
     decision: Decision,
     request: DecisionRequest,
+    key: string | undefined,
     args: Json | undefined,
     signal: AbortSignal,
   ): Promise<{ allowed: boolean; code: string; approval?: ApprovalOutcome }> {
-    const key = grantKey(request);
-    const until = this.#grants.get(key);
-    if (until !== undefined) {
-      if (until > this.#clock.now()) return { allowed: true, code: 'approval_granted_earlier' };
-      this.#grants.delete(key);
+    if (key !== undefined) {
+      const until = this.#grants.get(key);
+      if (until !== undefined) {
+        if (until > this.#clock.now()) return { allowed: true, code: 'approval_granted_earlier' };
+        this.#grants.delete(key);
+      }
     }
     const approver = this.#o.approver;
     if (approver === undefined) return { allowed: false, code: 'approval_unavailable' };
@@ -165,17 +185,6 @@ export class Enforcer {
     const revoked = this.#revoked(request);
     if (revoked !== undefined)
       return { allowed: false, code: `${revoked}_during_approval`, approval };
-    const ttl = approval.grant?.ttlMs;
-    if (
-      approval.grant?.once !== true &&
-      typeof ttl === 'number' &&
-      Number.isSafeInteger(ttl) &&
-      ttl > 0
-    ) {
-      if (this.#grants.size >= this.#maxGrants)
-        this.#grants.delete(this.#grants.keys().next().value!);
-      this.#grants.set(key, this.#clock.now() + ttl);
-    }
     return { allowed: true, code: 'approved', approval };
   }
 
@@ -195,8 +204,15 @@ export class Enforcer {
   }
 }
 
-function grantKey(request: DecisionRequest): string {
-  return JSON.stringify([request.agent, request.tool, request.onBehalfOf ?? null]);
+function grantKey(
+  request: DecisionRequest,
+  principal: PolicyPrincipal | undefined,
+): string | undefined {
+  const identity = [principal?.subject, principal?.tenant, principal?.onBehalfOf];
+  for (const value of identity) {
+    if (value !== undefined && (typeof value !== 'string' || value.length > 256)) return undefined;
+  }
+  return JSON.stringify([request.agent, request.tool, request.onBehalfOf, ...identity]);
 }
 
 function withoutArgs(approval: ApprovalOutcome): Omit<ApprovalOutcome, 'args'> {
