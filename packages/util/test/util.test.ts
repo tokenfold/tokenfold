@@ -39,6 +39,15 @@ describe('TokenfoldError', () => {
 });
 
 describe('canonicalJson', () => {
+  it('refuses missing array elements', () => {
+    for (const length of [1, 2]) {
+      assert.throws(
+        () => canonicalJson(new Array<Json>(length)),
+        (error: unknown) => error instanceof TokenfoldError && error.code === 'invalid_json',
+      );
+    }
+  });
+
   it('sorts keys and removes whitespace', () => {
     assert.equal(
       canonicalJson({ b: 2, a: [1, 'x', null, true], c: {} }),
@@ -132,6 +141,21 @@ describe('Glob', () => {
     assert.equal(globMatch('a.b', 'axb'), false);
   });
 
+  it('matches line breaks and slashes with a globstar', () => {
+    assert.equal(globMatch('a***b', 'a\r\n/\u2028b'), true);
+    assert.equal(globMatch('a*b', 'a\nb'), true);
+    assert.equal(globMatch('a*b', 'a\n/b'), false);
+    assert.equal(globMatch('**/a*b?c', 'a/b/abb🐈c'), true);
+    assert.equal(globMatch('**/a*b?c', 'a/b/ab/c'), false);
+  });
+
+  it('matches one Unicode code point at a time and preserves Unicode case folding', () => {
+    assert.equal(globMatch('?', '🐈'), true);
+    assert.equal(globMatch('??', '🐈'), false);
+    assert.equal(globMatch('*kΣ𐐀', 'Kς𐐨', { ignoreCase: true }), true);
+    assert.equal(globMatch('*ss', 'ß', { ignoreCase: true }), false);
+  });
+
   it('can ignore case and reports literal patterns', () => {
     assert.equal(new Glob('*@Example.com', { ignoreCase: true }).matches('a@example.COM'), true);
     assert.equal(new Glob('read_file').literal, true);
@@ -155,6 +179,9 @@ describe('clip', () => {
     const clipped = clip('ab\u{1F600}cd', 4);
     assert.equal(clipped, 'ab…');
     assert.doesNotThrow(() => encodeURIComponent(clipped));
+    assert.equal(clip('abcdef', 2, 'a😀'), 'a');
+    assert.equal(clip('abcdef', 2, '😀'), '😀');
+    assert.equal(clip('abcdef', 0, '😀'), '');
   });
 
   it('rejects a bad limit', () => {
@@ -176,13 +203,20 @@ describe('base64', () => {
     assert.deepEqual(base64Decode('aGk'), new TextEncoder().encode('hi'));
   });
 
+  it('accepts complete padding or omitted padding in either alphabet', () => {
+    for (const text of ['/w==', '_w==', '/w', '_w']) {
+      assert.deepEqual(base64Decode(text), Uint8Array.of(255));
+    }
+    assert.deepEqual(base64Decode(''), new Uint8Array());
+  });
+
   it('handles large inputs', () => {
     const bytes = Uint8Array.from({ length: 100_000 }, (_, i) => (i * 31) % 256);
     assert.deepEqual(base64Decode(base64Encode(bytes)), bytes);
   });
 
   it('rejects invalid input', () => {
-    for (const text of ['a', 'ab!c', '====']) {
+    for (const text of ['a', 'ab!c', '====', 'Zg=', '+_8=', 'Z g==', 'Zg==\n', 'Zm=8']) {
       assert.throws(
         () => base64Decode(text),
         (e: unknown) => e instanceof TokenfoldError && e.code === 'invalid_base64',
@@ -226,6 +260,39 @@ describe('clocks', () => {
     const sleeping = clock.sleep(10_000, controller.signal);
     controller.abort(new Error('later'));
     await assert.rejects(sleeping, /later/);
+  });
+
+  it('keeps a sleep longer than a native timer pending until aborted', async () => {
+    const clock = new SystemClock();
+    const controller = new AbortController();
+    const reason = new Error('stop waiting');
+    const sleeping = clock.sleep(2 ** 31, controller.signal);
+    const timer = setTimeout(() => controller.abort(reason), 15);
+    try {
+      await assert.rejects(sleeping, reason);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  });
+
+  it('keeps manual time finite when a deadline or advance overflows', async () => {
+    const clock = new ManualClock(Number.MAX_VALUE);
+    await assert.rejects(clock.sleep(Number.MAX_VALUE), RangeError);
+    assert.throws(() => clock.advance(Number.MAX_VALUE), RangeError);
+    assert.equal(clock.now(), Number.MAX_VALUE);
+    assert.equal(clock.pending, 0);
+  });
+
+  it('rejects a positive delay too small to move manual time', async () => {
+    const clock = new ManualClock(2 ** 53);
+    const sleeping = clock.sleep(1);
+    assert.throws(() => clock.advance(1), RangeError);
+    await assert.rejects(sleeping, RangeError);
+    assert.equal(clock.pending, 0);
+    await clock.sleep(0);
+    clock.advance(2);
+    assert.equal(clock.now(), 2 ** 53 + 2);
   });
 
   it('rejects negative delays', async () => {
@@ -293,6 +360,71 @@ describe('Semaphore', () => {
     assert.equal(await second, 'queued');
   });
 
+  it('passes the slot on when a waiter aborts during handoff', async () => {
+    const semaphore = new Semaphore({ limit: 1 });
+    const gate = Promise.withResolvers<void>();
+    const first = semaphore.run(() => gate.promise);
+    const controller = new AbortController();
+    const started: string[] = [];
+    const second = semaphore.run(async () => started.push('second'), controller.signal);
+    const third = semaphore.run(async () => started.push('third'));
+    gate.resolve();
+    queueMicrotask(() => controller.abort(new Error('cancelled')));
+    await assert.rejects(second, /cancelled/);
+    await Promise.all([first, third]);
+    assert.deepEqual(started, ['third']);
+    assert.equal(semaphore.running, 0);
+  });
+
+  it('stops reading map input when the waiting queue fills', async () => {
+    const semaphore = new Semaphore({ limit: 1, maxWaiting: 1 });
+    const read: number[] = [];
+    let closed = false;
+    function* items() {
+      try {
+        for (const i of [0, 1, 2, 3]) {
+          read.push(i);
+          yield i;
+        }
+      } finally {
+        closed = true;
+      }
+    }
+    await assert.rejects(
+      semaphore.map(items(), async (i) => i),
+      (e: unknown) => e instanceof TokenfoldError && e.code === 'queue_full',
+    );
+    assert.deepEqual(read, [0, 1, 2]);
+    assert.equal(closed, true);
+  });
+
+  it('rejects the map promise when the input iterator throws', async () => {
+    const semaphore = new Semaphore({ limit: 1 });
+    function* items() {
+      yield 1;
+      throw new Error('iterator failed');
+    }
+    await assert.rejects(
+      semaphore.map(items(), async (i) => i),
+      /iterator failed/,
+    );
+  });
+
+  it('rejects an aborted map before reading the input', async () => {
+    const semaphore = new Semaphore({ limit: 1 });
+    const signal = AbortSignal.abort(new Error('cancelled'));
+    let read = false;
+    function* items() {
+      read = true;
+      yield 1;
+    }
+    await assert.rejects(
+      semaphore.map(items(), async (i) => i, signal),
+      /cancelled/,
+    );
+    assert.equal(read, false);
+  });
+
   it('validates its options', () => {
     assert.throws(() => new Semaphore({ limit: 0 }), RangeError);
     assert.throws(() => new Semaphore({ limit: 1, maxWaiting: -1 }), RangeError);
@@ -300,6 +432,28 @@ describe('Semaphore', () => {
 });
 
 describe('BoundedQueue', () => {
+  it('evicts before a finite size sum overflows', () => {
+    const queue = new BoundedQueue<number>({
+      maxItems: 4,
+      maxSize: Number.MAX_VALUE,
+      sizeOf: (n) => n,
+    });
+    queue.push(Number.MAX_VALUE);
+    queue.push(Number.MAX_VALUE);
+    assert.equal(queue.dropped, 1);
+    assert.equal(queue.size, Number.MAX_VALUE);
+    assert.deepEqual(queue.drain(), [Number.MAX_VALUE]);
+  });
+
+  it('recovers the size of small retained items when evicting a much larger item', () => {
+    const queue = new BoundedQueue<number>({ maxItems: 2, sizeOf: (n) => n });
+    queue.push(Number.MAX_VALUE);
+    queue.push(1);
+    queue.push(2);
+    assert.equal(queue.size, 3);
+    assert.deepEqual(queue.drain(), [1, 2]);
+  });
+
   it('drops the oldest items past maxItems', () => {
     const queue = new BoundedQueue<number>({ maxItems: 3 });
     for (let i = 0; i < 5; i++) queue.push(i);
@@ -327,6 +481,37 @@ describe('BoundedQueue', () => {
 });
 
 describe('safeCall', () => {
+  it('reports rejections from thenables and promises created in another realm', async () => {
+    const { runInNewContext } = await import('node:vm');
+    const errors: unknown[] = [];
+    const report = (error: unknown) => errors.push(error);
+    safeCall(
+      // biome-ignore lint/suspicious/noThenProperty: exercise a non-Promise thenable.
+      () => ({ then: (_: unknown, reject: (reason: unknown) => void) => reject('thenable') }),
+      [],
+      report,
+    );
+    safeCall(() => runInNewContext('Promise.reject("other realm")'), [], report);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(errors.sort(), ['other realm', 'thenable']);
+  });
+
+  it('notifies the error observer synchronously and absorbs its later rejection', async () => {
+    let reported = false;
+    safeCall(
+      () => {
+        throw new Error('observer');
+      },
+      [],
+      async () => {
+        reported = true;
+        throw new Error('error observer');
+      },
+    );
+    assert.equal(reported, true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
   it('reports throws and rejections without propagating them', async () => {
     const errors: unknown[] = [];
     safeCall(

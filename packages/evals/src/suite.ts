@@ -5,16 +5,14 @@ import {
   type Json,
   requireInteger,
   requireString,
-  Semaphore,
   SystemClock,
   sha256,
 } from '@tokenfold/util';
-import { CheckScorer, validateCheck } from './checks.ts';
+import { CheckScorer } from './checks.ts';
 import { Comparator } from './comparator.ts';
 import { EvalsError } from './errors.ts';
 import { wilsonInterval } from './stats.ts';
 import type {
-  Check,
   Comparison,
   EvalCase,
   Judge,
@@ -22,7 +20,6 @@ import type {
   Scorer,
   Subject,
   SuiteReport,
-  Trial,
   TrialResult,
 } from './types.ts';
 
@@ -82,22 +79,19 @@ export class EvalSuite<I extends Json = string> {
       throw new EvalsError('invalid_suite', `A suite holds at most ${MAX_CASES} cases.`);
     const ids = new Set<string>();
     const checks = new Map<string, CheckScorer[]>();
-    for (const c of options.cases) {
+    this.#cases = structuredClone([...options.cases]);
+    for (const c of this.#cases) {
       requireString(c?.id, 'case.id', { maxLength: 200 });
       if (ids.has(c.id)) throw new EvalsError('invalid_suite', `Duplicate case id: ${c.id}.`);
       ids.add(c.id);
       checks.set(
         c.id,
         (c.checks ?? []).map(
-          (check: Check) =>
-            new CheckScorer(
-              validateCheck(check),
-              options.judge === undefined ? {} : { judge: options.judge },
-            ),
+          (check) =>
+            new CheckScorer(check, options.judge === undefined ? {} : { judge: options.judge }),
         ),
       );
     }
-    this.#cases = structuredClone([...options.cases]);
     this.#checkScorers = checks;
     this.#scorers = [...(options.scorers ?? [])];
     this.repeat = requireInteger(options.repeat ?? 1, 'repeat', { min: 1, max: 1000 });
@@ -110,7 +104,7 @@ export class EvalSuite<I extends Json = string> {
   }
 
   get cases(): readonly EvalCase<I>[] {
-    return this.#cases;
+    return structuredClone(this.#cases);
   }
 
   /** sha256 of the cases as canonical JSON. */
@@ -164,23 +158,27 @@ export class EvalSuite<I extends Json = string> {
     if (typeof subject?.run !== 'function') throw new TypeError('subject must have a run method.');
     const signal = options.signal ?? new AbortController().signal;
     signal.throwIfAborted();
-    const pool = new Semaphore({ limit: this.concurrency, maxWaiting: MAX_CASES * 1000 });
-    const jobs = rounds.flatMap((round) => this.#cases.map((evalCase) => ({ evalCase, round })));
-    const results = await pool.map(
-      jobs,
-      async ({ evalCase, round }) => {
+    const results: TrialResult[] = [];
+    const count = rounds.length * this.#cases.length;
+    let next = 0;
+    const work = async (): Promise<void> => {
+      while (next < count) {
+        signal.throwIfAborted();
+        const index = next++;
+        const evalCase = this.#cases[index % this.#cases.length]!;
+        const round = rounds[Math.floor(index / this.#cases.length)]!;
         const result = await this.#trial(subject, arm, evalCase, round, signal);
         if (options.onResult !== undefined) {
           try {
-            await options.onResult(result);
+            await raceAbort(Promise.resolve(options.onResult(structuredClone(result))), signal);
           } catch {
-            // Watching cannot change the run.
+            signal.throwIfAborted();
           }
         }
-        return result;
-      },
-      signal,
-    );
+        results.push(result);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(count, this.concurrency) }, work));
     signal.throwIfAborted();
     return results;
   }
@@ -196,12 +194,50 @@ export class EvalSuite<I extends Json = string> {
     const signal = AbortSignal.any([outer, timeout]);
     const started = this.#clock.now();
     const base = { suite: this.name, arm, caseId: evalCase.id, trial: round };
-    let trial: Trial;
     try {
-      trial = await raceAbort(subject.run(structuredClone(evalCase), signal), signal);
+      const trial = structuredClone(
+        await raceAbort(subject.run(structuredClone(evalCase), signal), signal),
+      );
       if (typeof trial?.output !== 'string' || !Array.isArray(trial.toolCalls)) {
         throw new EvalsError('invalid_trial', 'A subject must return { output, toolCalls }.');
       }
+
+      const scorers: readonly Scorer<I>[] = [
+        ...(this.#checkScorers.get(evalCase.id) ?? []),
+        ...this.#scorers,
+      ];
+      const scores: Score[] = [];
+      for (const scorer of scorers) {
+        try {
+          const score = await raceAbort(
+            scorer.score(structuredClone(evalCase), structuredClone(trial), signal),
+            signal,
+          );
+          scores.push(structuredClone(score));
+        } catch (error) {
+          signal.throwIfAborted();
+          scores.push({
+            name: scorer.name,
+            score: 0,
+            passed: false,
+            graded: 'rule',
+            detail: `The scorer failed: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+      }
+      signal.throwIfAborted();
+      const score =
+        scores.length === 0 ? 1 : scores.reduce((n, s) => n + s.score, 0) / scores.length;
+      return {
+        ...base,
+        passed: scores.every((s) => s.passed),
+        score,
+        scores,
+        ...(trial.usage === undefined ? {} : { usage: trial.usage }),
+        ...(trial.costUsd === undefined ? {} : { costUsd: trial.costUsd }),
+        ms: trial.ms ?? this.#clock.now() - started,
+        toolCalls: trial.toolCalls.length,
+      };
     } catch (error) {
       outer.throwIfAborted();
       const message = timeout.aborted
@@ -219,36 +255,6 @@ export class EvalSuite<I extends Json = string> {
         toolCalls: 0,
       };
     }
-    const scorers: readonly Scorer<I>[] = [
-      ...(this.#checkScorers.get(evalCase.id) ?? []),
-      ...this.#scorers,
-    ];
-    const scores: Score[] = [];
-    for (const scorer of scorers) {
-      try {
-        scores.push(await scorer.score(evalCase, trial, signal));
-      } catch (error) {
-        outer.throwIfAborted();
-        scores.push({
-          name: scorer.name,
-          score: 0,
-          passed: false,
-          graded: 'rule',
-          detail: `The scorer failed: ${error instanceof Error ? error.message : String(error)}`,
-        });
-      }
-    }
-    const score = scores.length === 0 ? 1 : scores.reduce((n, s) => n + s.score, 0) / scores.length;
-    return {
-      ...base,
-      passed: scores.every((s) => s.passed),
-      score,
-      scores,
-      ...(trial.usage === undefined ? {} : { usage: trial.usage }),
-      ...(trial.costUsd === undefined ? {} : { costUsd: trial.costUsd }),
-      ms: trial.ms ?? this.#clock.now() - started,
-      toolCalls: trial.toolCalls.length,
-    };
   }
 
   async #report(arm: string, results: TrialResult[]): Promise<SuiteReport> {

@@ -3,10 +3,6 @@ import { ValidationError } from './errors.ts';
 import { Explainer } from './explainer.ts';
 import type { Check, JsonSchema, Result, StandardSchemaV1, ValidationIssue } from './types.ts';
 
-const TOO_DEEP: readonly ValidationIssue[] = [
-  { path: '', keyword: 'depth', message: 'the value is nested too deeply to check' },
-];
-
 /**
  * A compiled schema whose valid values have type `T` (`unknown` unless the schema was built with the
  * builders). Create one with `SchemaCompiler.compile`. Validating never throws for any value: a value
@@ -48,16 +44,24 @@ export class Validator<T = unknown> implements StandardSchemaV1<unknown, T> {
   is(value: unknown): value is T {
     try {
       return this.#check(value);
-    } catch (error) {
-      if (error instanceof RangeError) return false;
-      throw error;
+    } catch {
+      return false;
     }
   }
 
   /** `value` itself when valid, else why it is not (at most `maxIssues` issues). */
   validate(value: unknown): Result<T> {
-    if (this.is(value)) return { ok: true, value };
-    return { ok: false, issues: this.issues(value) };
+    try {
+      if (this.#check(value)) return { ok: true, value: value as T };
+      this.#explainer ??= new Explainer(this.#compiler, this.schema, this.#maxIssues);
+      return { ok: false, issues: this.#explainer.issues(value) };
+    } catch (error) {
+      const issue =
+        error instanceof RangeError
+          ? { path: '', keyword: 'depth', message: 'the value is nested too deeply to check' }
+          : { path: '', keyword: 'schema', message: 'the value could not be checked' };
+      return { ok: false, issues: [issue] };
+    }
   }
 
   /** `value` typed as `T`, or a thrown `ValidationError` carrying the issues. */
@@ -69,14 +73,8 @@ export class Validator<T = unknown> implements StandardSchemaV1<unknown, T> {
 
   /** Why `value` is invalid; `[]` when it is valid. The explainer is built on the first failure. */
   issues(value: unknown): readonly ValidationIssue[] {
-    if (this.is(value)) return [];
-    this.#explainer ??= new Explainer(this.#compiler, this.schema, this.#maxIssues);
-    try {
-      return this.#explainer.issues(value);
-    } catch (error) {
-      if (error instanceof RangeError) return TOO_DEEP;
-      throw error;
-    }
+    const result = this.validate(value);
+    return result.ok ? [] : result.issues;
   }
 }
 

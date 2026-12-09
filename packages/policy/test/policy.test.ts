@@ -489,6 +489,29 @@ describe('Enforcer', () => {
     assert.equal(calls, 4);
   });
 
+  it('asks again when the decision log rejects the original grant', async () => {
+    let writes = 0;
+    let approvals = 0;
+    const { enforcer } = await setup({
+      log: new DecisionLog({
+        append: async () => {
+          if (++writes === 1) throw new Error('write failed');
+        },
+      }),
+      approver: {
+        approve: async () => ({
+          approved: ++approvals === 1,
+          approver: 'ada',
+          reason: 'reviewed',
+          at: 1,
+          grant: { ttlMs: 60_000 },
+        }),
+      },
+    });
+    await assert.rejects(enforcer.enforce(payment), /write failed/);
+    assert.equal((await enforcer.enforce(payment)).code, 'approval_declined');
+  });
+
   it('allows everything in shadow mode but records what would have happened, and compares a candidate', async () => {
     const candidate = await Policy.create(doc([{ id: 'none', effect: 'forbid', tools: ['*'] }]));
     const { enforcer, sink } = await setup({ mode: 'shadow', shadow: candidate });
@@ -597,6 +620,46 @@ describe('EnforcerToolPolicy', () => {
     );
     assert.deepEqual((rewritten as { rewrite: object }).rewrite, { amount: 1, currency: 'USD' });
   });
+
+  for (const mapper of ['default', 'custom'] as const) {
+    it(`scopes grants to the full principal with the ${mapper} request mapper`, async () => {
+      const sink = new MemoryDecisionSink();
+      const enforcer = new Enforcer({
+        policy: await Policy.create(doc([{ id: 'review', effect: 'escalate', tools: ['pay'] }])),
+        log: new DecisionLog(sink),
+        approver: {
+          approve: async () => ({
+            approved: true,
+            approver: 'ada',
+            reason: 'reviewed',
+            at: 1,
+            grant: { ttlMs: 60_000 },
+          }),
+        },
+      });
+      const tools = new EnforcerToolPolicy(enforcer, {
+        agent: 'support-bot',
+        ...(mapper === 'custom' ? { map: () => req('pay', {}, { onBehalfOf: 'mapped' }) } : {}),
+      });
+      const principal = { subject: 'ada', tenant: 'west', onBehalfOf: 'client' };
+      const call = { callId: 'c', name: 'pay', input: {} };
+      for (const who of [
+        principal,
+        { ...principal, subject: 'tom' },
+        { ...principal, tenant: 'east' },
+        { ...principal, onBehalfOf: 'other' },
+        undefined,
+        principal,
+      ]) {
+        await tools.decide(call, who, signal());
+      }
+      assert.deepEqual(
+        sink.records.map((r) => r.finalCode),
+        ['approved', 'approved', 'approved', 'approved', 'approved', 'approval_granted_earlier'],
+      );
+      if (mapper === 'custom') assert.equal(sink.records[0]?.request.onBehalfOf, 'mapped');
+    });
+  }
 
   it('fails closed when the log cannot be written', async () => {
     const enforcer = new Enforcer({

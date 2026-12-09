@@ -211,6 +211,67 @@ describe('Tracer and Span', () => {
     assert.match(String(errors[0]), /backend down/);
   });
 
+  it('coalesces background flushes while a sink is busy', async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const memory = new MemorySink();
+    const tracer = new Tracer({
+      sinks: [
+        memory,
+        {
+          export: () => {
+            started.resolve();
+            return release.promise;
+          },
+        },
+      ],
+      limits: { flushAt: 1, maxQueuedSpans: 3 },
+    });
+    let drains = 0;
+    const take = tracer.take.bind(tracer);
+    tracer.take = () => {
+      drains++;
+      return take();
+    };
+    tracer.startSpan({ name: 'first' }).end();
+    await started.promise;
+    for (let i = 0; i < 100; i++) tracer.startSpan({ name: String(i) }).end();
+    release.resolve();
+    await tracer.close();
+    assert.deepEqual(
+      memory.spans.map((s) => s.name),
+      ['first', '97', '98', '99'],
+    );
+    assert.equal(memory.batches[1]?.droppedSpans, 97);
+    assert.ok(drains <= 3, `drained ${drains} times for two batches and close`);
+  });
+
+  it('runs application work when the sampler and its error observer throw', async () => {
+    const failure = new Error('sampler');
+    const errors: unknown[] = [];
+    const { tracer, sink } = setup({
+      sampler: {
+        shouldSample() {
+          throw failure;
+        },
+      },
+      onError(error) {
+        errors.push(error);
+        throw new Error('observer');
+      },
+    });
+    assert.equal(
+      await tracer.startActiveSpan({ name: 'work' }, (span) => {
+        assert.equal(span.isRecording, false);
+        return 42;
+      }),
+      42,
+    );
+    await tracer.flush();
+    assert.deepEqual(errors, [failure]);
+    assert.equal(sink.batches.length, 0);
+  });
+
   it('records nothing for unsampled spans but keeps their context', async () => {
     const { tracer, sink } = setup({ sampler: new NeverSampler() });
     const span = tracer.startSpan({ name: 'x', attributes: { a: 1 } });
@@ -221,18 +282,33 @@ describe('Tracer and Span', () => {
     assert.equal(sink.batches.length, 0);
     const noop = new NoopTracer();
     noop.meter.counter('c').add(1);
+    noop.meter.counter('c').add(-1);
     assert.deepEqual(noop.take(), { spans: [], metrics: [], droppedSpans: 0, droppedMetrics: 0 });
   });
 
   it('stops recording after close', async () => {
     const { tracer, sink } = setup();
     tracer.startSpan({ name: 'before' }).end();
-    await tracer[Symbol.asyncDispose]();
-    tracer.startSpan({ name: 'after' }).end();
+    const requests = tracer.meter.counter('requests');
+    requests.add(2);
+    const closing = tracer[Symbol.asyncDispose]();
+    requests.add(3);
+    await closing;
+    const span = tracer.startSpan({ name: 'after' });
+    assert.equal(span.isRecording, false);
+    span.end();
+    requests.add(5);
+    requests.add(-1);
+    tracer.meter.histogram('latency').record(10);
     await tracer.flush();
     assert.deepEqual(
       sink.spans.map((s) => s.name),
       ['before'],
+    );
+    assert.equal(sink.batches.length, 1);
+    assert.deepEqual(
+      sink.batches[0]?.metrics.map((m) => m.sum),
+      [2],
     );
   });
 });
@@ -314,6 +390,39 @@ describe('Meter', () => {
     assert.deepEqual([h.min, h.max, h.sum], [5, 500, 565]);
     assert.equal(batch.droppedMetrics, 1, 'the negative counter value');
     assert.equal(tracer.take().metrics.length, 0, 'take resets');
+  });
+
+  it('bounds instrument registrations across flushes and counts overflow measurements', () => {
+    const { tracer } = setup({ limits: { maxMetricInstruments: 1 } });
+    tracer.meter.counter('first').add(1);
+    tracer.take();
+    tracer.meter.histogram('overflow').record(2);
+    tracer.meter.upDownCounter('another').add(-1);
+    tracer.meter.counter('first').add(3);
+    const batch = tracer.take();
+    assert.deepEqual(
+      batch.metrics.map((metric) => [metric.name, metric.sum]),
+      [['first', 3]],
+    );
+    assert.equal(batch.droppedMetrics, 2);
+  });
+
+  it('validates and snapshots bounded instrument options at registration', () => {
+    const { tracer } = setup({ limits: { maxHistogramBoundaries: 2, maxMetricMetadataChars: 4 } });
+    assert.throws(() => tracer.meter.histogram('time', { boundaries: [1, 2, 3] }), RangeError);
+    assert.throws(() => tracer.meter.counter('large', { unit: '12345' }), RangeError);
+    assert.throws(() => tracer.meter.upDownCounter('large', { description: '12345' }), RangeError);
+    const options = { unit: 'ms', description: 'time', boundaries: [1, 2] };
+    const histogram = tracer.meter.histogram('time', options);
+    options.unit = 'changed';
+    options.description = 'changed';
+    options.boundaries.push(3);
+    histogram.record(2);
+    const record = tracer.take().metrics[0]!;
+    assert.deepEqual(
+      [record.unit, record.description, record.buckets?.bounds],
+      ['ms', 'time', [1, 2]],
+    );
   });
 
   it('bounds series and validates instruments', () => {

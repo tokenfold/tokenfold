@@ -108,7 +108,7 @@ export class Summarizer {
     const chunks: string[] = [];
     let current = '';
     for (const message of messages) {
-      const text = neutralize(clipMiddle(render(message), this.maxTranscriptChars));
+      const text = clipMiddle(neutralize(render(message)), this.maxTranscriptChars);
       if (current !== '' && current.length + 2 + text.length > this.maxTranscriptChars) {
         chunks.push(current);
         current = '';

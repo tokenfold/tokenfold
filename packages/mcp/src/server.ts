@@ -88,24 +88,31 @@ export class McpServerHandler {
   readonly fetch = async (request: Request): Promise<Response> => {
     let authInfo: { token: string; clientId: string; scopes: string[] } | undefined;
     if (this.#o.authorizer !== null) {
-      let verdict: boolean | RequestPrincipal;
+      let allowed = false;
       try {
-        verdict = await this.#o.authorizer(request);
+        const verdict = await this.#o.authorizer(request);
+        if (verdict === true) {
+          allowed = true;
+        } else if (typeof verdict === 'object' && verdict !== null) {
+          const { subject, scopes, token } = verdict;
+          if (
+            typeof subject === 'string' &&
+            (token === undefined || typeof token === 'string') &&
+            (scopes === undefined ||
+              (Array.isArray(scopes) && scopes.every((scope) => typeof scope === 'string')))
+          ) {
+            authInfo = { token: token ?? '', clientId: subject, scopes: [...(scopes ?? [])] };
+            allowed = true;
+          }
+        }
       } catch {
-        verdict = false;
+        allowed = false;
       }
-      if (verdict === false) {
+      if (!allowed) {
         return Response.json(
           { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized' } },
           { status: 401, headers: { 'www-authenticate': 'Bearer' } },
         );
-      }
-      if (verdict !== true) {
-        authInfo = {
-          token: verdict.token ?? '',
-          clientId: verdict.subject,
-          scopes: [...(verdict.scopes ?? [])],
-        };
       }
     }
     return this.#handler.fetch(request, authInfo === undefined ? {} : { authInfo });

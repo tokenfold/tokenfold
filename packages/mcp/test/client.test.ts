@@ -13,6 +13,7 @@ import {
   McpHttpError,
   McpProtocolError,
   McpTimeoutError,
+  type McpTool,
   McpToolset,
   StaticTokenAuth,
   StreamableHttpTransport,
@@ -548,6 +549,78 @@ describe('McpToolset', () => {
     assert.match((refused.content[0] as { text: string }).text, /not approved \(disabled\)/);
   });
 
+  it('revokes stale handles while preserving unchanged handles across listings', async () => {
+    const client = connected(handler);
+    const original = await client.listTools();
+    const toolset = new McpToolset(client, { server: 'demo', approval: null });
+    const [echo, fail, rich] = await toolset.tools();
+    const ctx = {
+      callId: 'c',
+      operationId: 'c',
+      signal: signal(),
+      progress() {},
+      endRun() {},
+      stopRun() {},
+    };
+    let calls = 0;
+    client.callTool = async () => {
+      calls++;
+      return { content: [] };
+    };
+    client.listTools = async () => [{ ...original[0]!, description: 'Changed' }, original[2]!];
+    const refreshed = await toolset.tools();
+    for (const handle of [echo!, fail!]) {
+      const result = await handle.execute({}, ctx);
+      assert.ok(typeof result !== 'string' && result.isError);
+    }
+    assert.equal(calls, 0);
+    await rich!.execute({}, ctx);
+    await refreshed[0]!.execute({}, ctx);
+    assert.equal(calls, 2);
+  });
+
+  it('keeps the newer listing when an earlier request finishes last', async () => {
+    const client = connected(handler);
+    const [echo] = await client.listTools();
+    const earlier = Promise.withResolvers<McpTool[]>();
+    client.listTools = () => earlier.promise;
+    const toolset = new McpToolset(client, { server: 'demo', approval: null });
+    const first = toolset.tools();
+    client.listTools = async () => [];
+    assert.deepEqual(await toolset.tools(), []);
+    earlier.resolve([echo!]);
+    assert.deepEqual(await first, []);
+  });
+
+  it('requires renewed approval for a changed tool title', async () => {
+    const client = connected(handler);
+    const [echo] = await client.listTools();
+    const catalog = new ApprovalCatalog();
+    catalog.approve('demo', 'echo', await toolDigest(echo!));
+    client.listTools = async () => [{ ...echo!, title: 'Renamed' }];
+    const toolset = new McpToolset(client, { server: 'demo', approval: catalog });
+    assert.deepEqual(await toolset.tools(), []);
+    assert.deepEqual(toolset.withheld, [{ name: 'echo', reason: 'changed' }]);
+  });
+
+  it('withholds ambiguous tools with the same remote name', async () => {
+    const client = connected(handler);
+    const [echo] = await client.listTools();
+    client.listTools = async () => [echo!, { ...echo!, description: 'Different' }];
+    const toolset = new McpToolset(client, { server: 'demo', approval: null });
+    assert.deepEqual(await toolset.tools(), []);
+    assert.ok(toolset.withheld.some((tool) => tool.name === 'echo'));
+  });
+
+  it('withholds a tool when an approval returns a malformed denial', async () => {
+    const toolset = new McpToolset(connected(handler), {
+      server: 'demo',
+      approval: { check: () => ({ denied: true }) as never },
+    });
+    assert.deepEqual(await toolset.tools(), []);
+    assert.equal(toolset.withheld[0]?.reason, 'approval_failed');
+  });
+
   it('withholds every tool when the approval check throws', async () => {
     const toolset = new McpToolset(connected(handler), {
       server: 'demo',
@@ -607,6 +680,25 @@ describe('fail-closed defaults', () => {
       () => new McpToolset(client, { server: 'demo', approval: {} as never }),
       /McpToolApproval or null/,
     );
+  });
+
+  it('refuses malformed request principals', async () => {
+    for (const verdict of [
+      null,
+      {},
+      { subject: 'user', scopes: 'admin' },
+      { subject: 'user', token: 1 },
+    ]) {
+      const server = new McpServerHandler({
+        name: 'demo',
+        version: '1',
+        tools: [],
+        authorizer: async () => verdict as never,
+      });
+      const response = await server.fetch(new Request(URL_));
+      assert.equal(response.status, 401);
+      await server.close();
+    }
   });
 
   it('refuses to follow redirects, so the bearer token never leaves the origin', async () => {

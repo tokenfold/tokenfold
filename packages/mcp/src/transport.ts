@@ -122,9 +122,9 @@ export class StreamableHttpTransport implements McpTransport {
     if (body.length > this.maxMessageBytes)
       throw new McpProtocolError('the outgoing message is too large.');
     const response = await this.#authorized(() => this.#post(body, options), options.signal);
+    const type = contentType(response);
     if (!response.ok) {
       // The modern revision sends JSON-RPC errors with a matching HTTP status: read those as replies.
-      const type = response.headers.get('content-type')?.toLowerCase() ?? '';
       const sessionLost = response.status === 404 && this.#sessionId !== undefined;
       if (
         !sessionLost &&
@@ -135,29 +135,21 @@ export class StreamableHttpTransport implements McpTransport {
         const replies = await this.#json(abortable(response.body, options.signal)).catch(() => []);
         if (replies.length > 0 && replies.every((m) => 'error' in m)) return replies;
       } else {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelBody(response.body);
       }
       throw this.#httpError(response);
     }
     const session = response.headers.get('mcp-session-id');
-    if (
-      session !== null &&
-      session !== '' &&
-      session.length <= 256 &&
-      /^[\x21-\x7e]+$/.test(session)
-    ) {
-      this.#sessionId = session;
-    }
+    if (session !== null && /^[\x21-\x7e]{1,256}$/.test(session)) this.#sessionId = session;
     if (response.status === 202 || response.status === 204 || response.body === null) {
-      await response.body?.cancel().catch(() => undefined);
+      await cancelBody(response.body);
       return [];
     }
-    const type = response.headers.get('content-type')?.toLowerCase() ?? '';
     // Piped through the signal, so a stalled stream is cancelled when the request is.
     const stream = abortable(response.body, options.signal);
     if (type.startsWith('text/event-stream')) return this.#events(stream, options.signal);
     if (type.startsWith('application/json')) return this.#json(stream);
-    await stream.cancel().catch(() => undefined);
+    await cancelBody(stream);
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
@@ -166,24 +158,18 @@ export class StreamableHttpTransport implements McpTransport {
     const response = await this.#authorized(async () => {
       const headers = await this.#requestHeaders(options.headers ?? {}, options.signal);
       headers.set('accept', 'text/event-stream');
-      if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
       if (options.lastEventId !== undefined) headers.set('last-event-id', options.lastEventId);
       return this.#fetchChecked({ method: 'GET', headers, signal: options.signal });
     }, options.signal);
-    const type = response.headers.get('content-type')?.toLowerCase() ?? '';
-    if (response.status === 405 || (response.ok && response.body === null)) {
-      await response.body?.cancel().catch(() => undefined);
-      return undefined;
+    const type = contentType(response);
+    if (response.ok && response.body !== null && type.startsWith('text/event-stream')) {
+      return this.#streamEvents(abortable(response.body, options.signal), options.signal);
     }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw this.#httpError(response);
-    }
-    if (!type.startsWith('text/event-stream') || response.body === null) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new McpProtocolError('the server answered the stream with an unexpected content type.');
-    }
-    return this.#streamEvents(abortable(response.body, options.signal), options.signal);
+    await cancelBody(response.body);
+    if (response.status === 405) return undefined;
+    if (!response.ok) throw this.#httpError(response);
+    if (response.body === null) return undefined;
+    throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
   /** Ends the session on the server, best effort. */
@@ -192,15 +178,16 @@ export class StreamableHttpTransport implements McpTransport {
     this.#sessionId = undefined;
     if (session === undefined) return;
     try {
-      const headers = await this.#requestHeaders({}, AbortSignal.timeout(5000));
+      const signal = AbortSignal.timeout(5000);
+      const headers = await this.#requestHeaders({}, signal);
       headers.set('mcp-session-id', session);
       const response = await this.#fetch(this.url, {
         method: 'DELETE',
         headers,
         redirect: 'manual',
-        signal: AbortSignal.timeout(5000),
+        signal,
       });
-      await response.body?.cancel().catch(() => undefined);
+      await cancelBody(response.body);
     } catch {
       // The server forgets idle sessions on its own.
     }
@@ -211,7 +198,7 @@ export class StreamableHttpTransport implements McpTransport {
     const response = await send();
     if (response.status !== 401 || this.#auth?.onUnauthorized === undefined) return response;
     const refreshed = await this.#auth.onUnauthorized(response, signal);
-    await response.body?.cancel().catch(() => undefined);
+    await cancelBody(response.body);
     return refreshed ? send() : response;
   }
 
@@ -219,7 +206,6 @@ export class StreamableHttpTransport implements McpTransport {
     const headers = await this.#requestHeaders(options.headers ?? {}, options.signal);
     headers.set('content-type', 'application/json');
     headers.set('accept', 'application/json, text/event-stream');
-    if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
     return this.#fetchChecked({ method: 'POST', headers, body, signal: options.signal });
   }
 
@@ -235,7 +221,7 @@ export class StreamableHttpTransport implements McpTransport {
       throw new McpHttpError(0, 'network', { cause });
     }
     if (isRedirect(response)) {
-      await response.body?.cancel().catch(() => undefined);
+      await cancelBody(response.body);
       throw new McpHttpError(response.status, 'redirect');
     }
     return response;
@@ -246,6 +232,7 @@ export class StreamableHttpTransport implements McpTransport {
     signal: AbortSignal,
   ): Promise<Headers> {
     const headers = new Headers({ ...this.#headers, ...extra });
+    if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
     const token = await this.#auth?.token(signal);
     if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
     return headers;
@@ -329,16 +316,12 @@ function abortable(
   signal: AbortSignal,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
-  let onAbort: (() => void) | undefined;
-  return new ReadableStream<Uint8Array>({
+  let onAbort: () => void;
+  return new ReadableStream({
     start(controller) {
-      onAbort = (): void => {
-        try {
-          controller.error(signal.reason);
-        } catch {
-          // Already closed.
-        }
-        reader.cancel(signal.reason).catch(() => undefined);
+      onAbort = () => {
+        controller.error(signal.reason);
+        void reader.cancel(signal.reason).catch(() => undefined);
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
@@ -346,23 +329,29 @@ function abortable(
     async pull(controller) {
       try {
         const chunk = await reader.read();
-        if (chunk.done) {
-          if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
-          controller.close();
-        } else controller.enqueue(chunk.value);
-      } catch (error) {
-        try {
-          controller.error(error);
-        } catch {
-          // Already errored by the abort.
+        if (!chunk.done) {
+          controller.enqueue(chunk.value);
+          return;
         }
+        controller.close();
+      } catch (error) {
+        controller.error(error);
       }
+      signal.removeEventListener('abort', onAbort);
     },
     cancel(reason) {
-      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+      signal.removeEventListener('abort', onAbort);
       return reader.cancel(reason);
     },
   });
+}
+
+function cancelBody(body: ReadableStream<Uint8Array> | null): Promise<void> | undefined {
+  return body?.cancel().catch(() => undefined);
+}
+
+function contentType(response: Response): string {
+  return response.headers.get('content-type')?.toLowerCase() ?? '';
 }
 
 function parseJson(text: string): unknown {
@@ -391,5 +380,5 @@ export function toMessage(value: unknown): JsonRpcMessage {
   ) {
     return value as unknown as JsonRpcMessage;
   }
-  throw new McpProtocolError('a message is neither a request, a notification nor a response.');
+  throw new McpProtocolError('invalid JSON-RPC message shape.');
 }

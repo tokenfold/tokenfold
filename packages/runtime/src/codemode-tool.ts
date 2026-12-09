@@ -1,5 +1,6 @@
 import {
   BaseTool,
+  parseGateDecision,
   type Tool,
   type ToolContext,
   type ToolGate,
@@ -15,6 +16,7 @@ import {
   requireInteger,
   Semaphore,
   SystemClock,
+  safeCall,
 } from '@tokenfold/util';
 import type { ScriptEngine, ScriptHost } from './script-engine.ts';
 import { renderToolDeclarations } from './tool-declarations.ts';
@@ -123,65 +125,84 @@ export class CodemodeTool extends BaseTool<Input> {
       input.timeout_seconds ?? this.#timeoutSeconds,
       this.#maxTimeoutSeconds,
     );
-    const startedAt = this.#clock.now();
-    const deadline = startedAt + seconds * 1000;
-    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(seconds * 1000)]);
+    ctx.signal.throwIfAborted();
+    const duration = seconds * 1000;
+    const deadline = this.#clock.now() + duration;
+    const seed = seedOf(ctx.operationId);
+    const lifetime = new AbortController();
+    const signal = AbortSignal.any([ctx.signal, lifetime.signal]);
+    const timeout = new Error(`The script ran past ${seconds} seconds.`);
+    const checkActive = (active: AbortSignal): void => {
+      if (this.#clock.now() >= deadline) lifetime.abort(timeout);
+      active.throwIfAborted();
+    };
     const pool = new Semaphore({ limit: this.#maxParallel, maxWaiting: this.#maxCalls });
     const printed: string[] = [];
     let printedChars = 0;
     let cut = false;
     let calls = 0;
     // Once a gate stops the run, the script may catch the error, but it calls nothing further.
-    let stopped = false;
+    const stopped = new AbortController();
     const stop = (): void => {
-      stopped = true;
+      if (stopped.signal.aborted || signal.aborted) return;
+      stopped.abort(new Error('The run is stopping; no further tools run.'));
       ctx.stopRun();
     };
     const host: ScriptHost = {
       tools: this.#registry.names,
       print: (value) => {
-        if (cut) return;
+        if (cut || signal.aborted) return;
         const text = typeof value === 'string' ? value : safeJson(value);
-        if (printedChars + text.length > this.#maxOutputChars) {
-          printed.push(text.slice(0, Math.max(0, this.#maxOutputChars - printedChars)));
-          cut = true;
-          return;
+        if (text.length === 0) return;
+        const separator = printed.length === 0 ? 0 : 1;
+        const remaining = Math.max(0, this.#maxOutputChars - printedChars - separator);
+        const line = clip(text, remaining, '');
+        if (line.length > 0) {
+          printed.push(line);
+          printedChars += separator + line.length;
         }
-        printed.push(text);
-        printedChars += text.length;
+        cut = line.length < text.length;
       },
       call: (name, args, callSignal) => {
-        if (stopped) return Promise.reject(new Error('The run is stopping; no further tools run.'));
+        if (signal.aborted) return Promise.reject(signal.reason);
+        if (stopped.signal.aborted) return Promise.reject(stopped.signal.reason);
         if (++calls > this.#maxCalls)
           return Promise.reject(new Error(`This script may call at most ${this.#maxCalls} tools.`));
         const index = calls;
+        const active = AbortSignal.any([signal, callSignal, stopped.signal]);
         return pool.run(
-          () => this.#call(name, args, index, ctx, AbortSignal.any([signal, callSignal]), stop),
-          signal,
+          () => this.#call(name, args, index, ctx, active, stop, checkActive),
+          active,
         );
       },
     };
     let returned: Json;
     try {
-      returned = await this.#engine.run(input.script, host, {
-        deadline,
-        signal,
-        seed: seedOf(ctx.operationId),
-        startedAt,
+      const timer = this.#clock.sleep(duration, signal).then(() => {
+        lifetime.abort(timeout);
+        throw timeout;
       });
+      const work = Promise.resolve().then(() => {
+        checkActive(signal);
+        return this.#engine.run(input.script, host, { deadline, signal, seed, startedAt: seed });
+      });
+      returned = await Promise.race([work, timer]);
+      checkActive(signal);
     } catch (error) {
       ctx.signal.throwIfAborted();
-      // The engine enforces the deadline too, and its timer may fire before ours does.
-      const timedOut = signal.aborted || this.#clock.now() >= deadline;
-      const reason = timedOut
-        ? `The script ran past ${seconds} seconds.`
-        : error instanceof Error
-          ? error.message
-          : String(error);
+      // The engine may enforce its own deadline before the host timer fires.
+      const reason =
+        error === timeout || this.#clock.now() >= deadline
+          ? timeout.message
+          : error instanceof Error
+            ? error.message
+            : String(error);
       return {
         content: [{ type: 'text', text: this.#report(printed, cut, `Error: ${reason}`) }],
         isError: true,
       };
+    } finally {
+      lifetime.abort();
     }
     const result =
       returned === undefined || returned === null ? '' : `Returned: ${safeJson(returned)}`;
@@ -198,8 +219,9 @@ export class CodemodeTool extends BaseTool<Input> {
     ctx: ToolContext,
     signal: AbortSignal,
     stop: () => void,
+    checkActive: (signal: AbortSignal) => void,
   ): Promise<Json> {
-    signal.throwIfAborted();
+    checkActive(signal);
     const tool = this.#registry.get(name);
     if (tool === undefined)
       throw new Error(
@@ -211,12 +233,16 @@ export class CodemodeTool extends BaseTool<Input> {
     if (this.#gate !== null) {
       let decision: Awaited<ReturnType<ToolGate['check']>>;
       try {
-        decision = await this.#gate.check({ callId, name, input: structuredClone(input) }, signal);
+        decision = parseGateDecision(
+          await this.#gate.check({ callId, name, input: structuredClone(input) }, signal),
+        );
       } catch (error) {
+        checkActive(signal);
         // Fails closed: a gate that cannot decide stops the whole run, not only this script.
         stop();
         throw new Error(`Tool approval failed for ${name}; the run is stopping.`, { cause: error });
       }
+      checkActive(signal);
       if (!decision.allow) {
         if (decision.stop === true) stop();
         throw new Error(decision.reason);
@@ -226,13 +252,18 @@ export class CodemodeTool extends BaseTool<Input> {
           ? tool.parse(structuredClone(decision.input))
           : structuredClone(decision.input);
     }
+    checkActive(signal);
     const output = await tool.execute(input, {
       callId,
       operationId: `${ctx.operationId}.${index}`,
       signal,
-      progress: (text) => ctx.progress(`${name}: ${text}`),
+      progress: (text) => {
+        if (!signal.aborted) safeCall(() => ctx.progress(`${name}: ${text}`), []);
+      },
       endRun: () => undefined,
-      stopRun: stop,
+      stopRun: () => {
+        if (!signal.aborted) stop();
+      },
     });
     const result: ToolResult =
       typeof output === 'string' ? { content: [{ type: 'text', text: output }] } : output;

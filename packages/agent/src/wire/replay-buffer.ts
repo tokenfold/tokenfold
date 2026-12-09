@@ -9,7 +9,7 @@ export interface ReplayBufferOptions {
 }
 
 interface Stored {
-  readonly frame: Frame;
+  readonly json: string;
   readonly seq: number;
   readonly size: number;
 }
@@ -26,7 +26,8 @@ export class ReplayBuffer {
   #bytes = 0;
   #next = 1;
   #closed = false;
-  #waiters: (() => void)[] = [];
+  readonly #encoder = new TextEncoder();
+  readonly #waiters = new Set<() => void>();
 
   constructor(options: ReplayBufferOptions) {
     this.maxEvents = requireInteger(options.maxEvents, 'maxEvents', { min: 1 });
@@ -36,15 +37,14 @@ export class ReplayBuffer {
   /** Adds an event and returns its frame. Throws after `close`. */
   push(event: RunEvent): Frame {
     if (this.#closed) throw new TypeError('The replay buffer is closed.');
-    const seq = this.#next++;
+    const seq = this.#next;
     const frame: Frame = { v: WIRE_VERSION, pos: String(seq), event };
-    const size = JSON.stringify(frame).length;
-    this.#frames.push({ frame, seq, size });
+    const json = JSON.stringify(frame);
+    const size = this.#encoder.encode(json).byteLength;
+    this.#next++;
+    this.#frames.push({ json, seq, size });
     this.#bytes += size;
-    while (
-      this.#frames.length > this.maxEvents ||
-      (this.#bytes > this.maxBytes && this.#frames.length > 1)
-    ) {
+    while (this.#frames.length > this.maxEvents || this.#bytes > this.maxBytes) {
       this.#bytes -= this.#frames.shift()!.size;
     }
     this.#wake();
@@ -60,7 +60,9 @@ export class ReplayBuffer {
     if (!Number.isSafeInteger(after) || after < 0)
       throw new TypeError('pos must be a position from this buffer.');
     const oldest = this.#frames[0]?.seq ?? this.#next;
-    const frames = this.#frames.filter((s) => s.seq > after).map((s) => s.frame);
+    const frames = this.#frames
+      .filter((s) => s.seq > after)
+      .map((s) => JSON.parse(s.json) as Frame);
     if (after + 1 < oldest && this.#next > 1) {
       return [{ v: WIRE_VERSION, pos: String(oldest - 1), event: { type: 'gap' } }, ...frames];
     }
@@ -78,34 +80,65 @@ export class ReplayBuffer {
   }
 
   /** Frames after `pos`, then live frames as they arrive, until `close` or the signal aborts. */
-  async *subscribe(pos?: string, signal?: AbortSignal): AsyncGenerator<Frame> {
+  subscribe(pos?: string, signal?: AbortSignal): AsyncGenerator<Frame> {
+    const stop = new AbortController();
+    const wake = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+    const frames = this.#stream(pos, wake, signal);
+    return {
+      next: (...args) => frames.next(...args),
+      return: (value) => {
+        stop.abort();
+        return frames.return(value);
+      },
+      throw: (error) => {
+        stop.abort();
+        return frames.throw(error);
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async [Symbol.asyncDispose]() {
+        await this.return(undefined);
+      },
+    };
+  }
+
+  async *#stream(
+    pos: string | undefined,
+    wake: AbortSignal,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Frame> {
     let last = pos;
     while (true) {
       signal?.throwIfAborted();
+      if (wake.aborted) return;
       const frames = this.since(last);
       for (const frame of frames) {
-        yield frame;
+        signal?.throwIfAborted();
+        if (wake.aborted) return;
         last = frame.pos;
+        yield frame;
       }
-      if (this.#closed) return;
-      if (frames.length === 0) await this.#wait(signal);
+      if (frames.length === 0) {
+        if (this.#closed) return;
+        await this.#wait(wake);
+      }
     }
   }
 
-  #wait(signal?: AbortSignal): Promise<void> {
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const onAbort = (): void => reject(signal?.reason);
-    signal?.addEventListener('abort', onAbort, { once: true });
-    this.#waiters.push(() => {
-      signal?.removeEventListener('abort', onAbort);
+  #wait(signal: AbortSignal): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const wake = (): void => {
+      this.#waiters.delete(wake);
+      signal.removeEventListener('abort', wake);
       resolve();
-    });
+    };
+    signal.addEventListener('abort', wake, { once: true });
+    this.#waiters.add(wake);
     return promise;
   }
 
   #wake(): void {
-    const waiters = this.#waiters;
-    this.#waiters = [];
-    for (const wake of waiters) wake();
+    for (const wake of this.#waiters) wake();
   }
 }

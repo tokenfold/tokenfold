@@ -2,7 +2,7 @@
 // each failing keyword at the value it failed on. It runs only for values that failed the check,
 // using the compiler's checks for subschemas.
 
-import { newAnnotations } from './annotations.ts';
+import { type AnnotatingCheck, newAnnotations } from './annotations.ts';
 import {
   codePoints,
   constCheck,
@@ -28,6 +28,7 @@ export class Explainer {
   readonly #c: Compiler;
   readonly #schema: unknown;
   readonly #maxIssues: number;
+  readonly #evaluated = new WeakMap<SchemaObject, AnnotatingCheck>();
   #memo: Map<object, Map<object, { path: string; issues: ValidationIssue[] }>> | undefined;
 
   constructor(compiler: Compiler, schema: unknown, maxIssues: number) {
@@ -259,7 +260,9 @@ export class Explainer {
       if (this.#c.draft !== '7' && Array.isArray(node.prefixItems)) prefix = node.prefixItems;
       rest = node.items;
     }
-    for (let i = 0; i < v.length; i++) {
+    const checked =
+      rest === undefined || rest === true ? Math.min(prefix.length, v.length) : v.length;
+    for (let i = 0; i < checked; i++) {
       const s = i < prefix.length ? prefix[i] : rest;
       if (s !== undefined) this.#walk(s, b, v[i], `${path}/${i}`, out);
     }
@@ -373,10 +376,16 @@ export class Explainer {
     path: string,
     out: ValidationIssue[],
   ): void {
-    // `b` already applies the node's `$id`; the copy must not apply it again.
-    const { unevaluatedProperties, unevaluatedItems, $id: _id, ...rest } = node;
+    const { unevaluatedProperties, unevaluatedItems } = node;
+    let evaluated = this.#evaluated.get(node);
+    if (evaluated === undefined) {
+      // `b` already applies the node's `$id`; the copy must not apply it again.
+      const { unevaluatedProperties: _props, unevaluatedItems: _items, $id: _id, ...rest } = node;
+      evaluated = this.#c.annotating(rest, b);
+      this.#evaluated.set(node, evaluated);
+    }
     const a = newAnnotations();
-    this.#c.annotating(rest, b)(v, a);
+    evaluated(v, a);
     if (isObject(v) && unevaluatedProperties !== undefined && !a.allProps) {
       for (const k of Object.keys(v)) {
         if (a.props?.has(k)) continue;

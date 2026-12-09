@@ -13,24 +13,18 @@ export interface McpToolApproval {
   check(server: string, tool: McpTool, digest: Digest): true | { readonly denied: ApprovalDenial };
 }
 
-/** A stable digest of what a tool claims to be: its name, description, schemas and hints. */
+/** A stable digest of what a tool claims to be: its name, title, description, schemas and hints. */
 export async function toolDigest(tool: McpTool): Promise<Digest> {
-  return sha256(
-    canonicalJson({
-      name: tool.name,
-      description: tool.description ?? '',
-      inputSchema: tool.inputSchema,
-      ...(tool.outputSchema === undefined ? {} : { outputSchema: tool.outputSchema }),
-      ...(tool.annotations === undefined
-        ? {}
-        : { annotations: tool.annotations as unknown as Json }),
-    }),
-  );
-}
-
-interface Entry {
-  readonly digest: Digest | undefined;
-  readonly enabled: boolean;
+  const fields: Record<string, Json> = {
+    name: tool.name,
+    description: tool.description ?? '',
+    inputSchema: tool.inputSchema,
+  };
+  for (const key of ['title', 'outputSchema', 'annotations'] as const) {
+    const value = tool[key];
+    if (value !== undefined) fields[key] = value as Json;
+  }
+  return sha256(canonicalJson(fields));
 }
 
 /**
@@ -40,7 +34,7 @@ interface Entry {
  */
 export class ApprovalCatalog implements McpToolApproval {
   readonly maxEntries: number;
-  readonly #entries = new Map<string, Entry>();
+  readonly #entries = new Map<string, Digest | null>();
 
   constructor(options: { maxEntries?: number } = {}) {
     this.maxEntries = requireInteger(options.maxEntries ?? 10_000, 'maxEntries', { min: 1 });
@@ -48,12 +42,12 @@ export class ApprovalCatalog implements McpToolApproval {
 
   /** Approves a tool as it is described now. */
   approve(server: string, tool: string, digest: Digest): void {
-    this.#set(server, tool, { digest, enabled: true });
+    this.#set(server, tool, digest);
   }
 
   /** Withholds a tool whatever its description. */
   disable(server: string, tool: string): void {
-    this.#set(server, tool, { digest: undefined, enabled: false });
+    this.#set(server, tool, null);
   }
 
   /** Forgets a tool, so it is unapproved again. */
@@ -64,17 +58,16 @@ export class ApprovalCatalog implements McpToolApproval {
   check(server: string, tool: McpTool, digest: Digest): true | { readonly denied: ApprovalDenial } {
     const entry = this.#entries.get(key(server, tool.name));
     if (entry === undefined) return { denied: 'unapproved' };
-    if (!entry.enabled) return { denied: 'disabled' };
-    if (entry.digest !== digest) return { denied: 'changed' };
+    if (entry === null) return { denied: 'disabled' };
+    if (entry !== digest) return { denied: 'changed' };
     return true;
   }
 
-  #set(server: string, tool: string, entry: Entry): void {
+  #set(server: string, tool: string, digest: Digest | null): void {
     const k = key(server, tool);
-    this.#entries.delete(k);
-    if (this.#entries.size >= this.maxEntries)
+    if (!this.#entries.has(k) && this.#entries.size >= this.maxEntries)
       throw new RangeError(`The catalog holds at most ${this.maxEntries} tools.`);
-    this.#entries.set(k, entry);
+    this.#entries.set(k, digest);
   }
 }
 

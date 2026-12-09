@@ -147,15 +147,14 @@ export const s: SchemaBuilders = {
   record: (value, options = {}) => ({ type: 'object', additionalProperties: value, ...options }),
   object: (properties, options = {}) => {
     const { open, ...annotations } = options;
-    const props: Record<string, Schema> = {};
     const required: string[] = [];
-    for (const [name, property] of Object.entries(properties)) {
-      if (property instanceof Optional) props[name] = property.schema;
-      else {
-        props[name] = property;
+    const props = Object.fromEntries(
+      Object.entries(properties).map(([name, property]) => {
+        if (property instanceof Optional) return [name, property.schema] as const;
         required.push(name);
-      }
-    }
+        return [name, property] as const;
+      }),
+    );
     return {
       type: 'object',
       properties: props,

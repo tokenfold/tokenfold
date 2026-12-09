@@ -220,6 +220,76 @@ describe('EvalSuite', () => {
     assert.equal(seen.length, 6);
   });
 
+  it('grades with the cases captured by the digest', async () => {
+    const check = { type: 'equals' as const, text: 'answer' };
+    const suite = new EvalSuite({
+      name: 'snapshot',
+      cases: [{ id: 'one', input: { answer: 'answer' }, checks: [check] }],
+    });
+    const digest = await suite.digest();
+    check.text = 'changed';
+    suite.cases[0]!.input.answer = 'changed';
+    const report = await suite.run({ run: async (c) => trial(c.input.answer) });
+    assert.equal(report.casesDigest, digest);
+    assert.equal(report.passRate, 1);
+  });
+
+  it('isolates custom scorer inputs across scorers and repeats', async () => {
+    const seen: string[] = [];
+    const suite = new EvalSuite<{ answer: string }>({
+      name: 'scorers',
+      cases: [{ id: 'one', input: { answer: 'original' } }],
+      repeat: 2,
+      concurrency: 1,
+      scorers: ['first', 'second'].map((name) => ({
+        name,
+        score: async (c, t) => {
+          seen.push(c.input.answer, t.output);
+          c.input.answer = 'changed';
+          Object.assign(t, { output: 'changed' });
+          return { name, passed: true, score: 1, graded: 'rule' };
+        },
+      })),
+    });
+    const digest = await suite.digest();
+    const report = await suite.run({ run: async (c) => trial(c.input.answer) });
+    assert.deepEqual(seen, Array(8).fill('original'));
+    assert.equal(report.casesDigest, digest);
+  });
+
+  it('isolates report data from the result observer', async () => {
+    const suite = new EvalSuite({ name: 'observer', cases });
+    const report = await suite.run(correct, {
+      onResult(r) {
+        Object.assign(r, { passed: false });
+        Object.assign(r.scores[0]!, { score: 0 });
+      },
+    });
+    assert.equal(report.passRate, 1);
+    assert.equal(report.results[0]!.scores[0]!.score, 1);
+  });
+
+  it('times out a scorer that ignores cancellation and skips the remaining scorers', async () => {
+    const called: string[] = [];
+    const suite = new EvalSuite({
+      name: 'timeout',
+      cases: [cases[0]!],
+      timeoutMs: 10,
+      scorers: ['slow', 'next'].map((name) => ({
+        name,
+        score: async () => {
+          called.push(name);
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          return { name, passed: true, score: 1, graded: 'rule' };
+        },
+      })),
+    });
+    const report = await suite.run(correct);
+    assert.deepEqual(called, ['slow']);
+    assert.match(report.results[0]!.error ?? '', /Timed out after 10 ms/);
+    assert.equal(report.passRate, 0);
+  });
+
   it('bounds concurrency, captures errors and times out slow trials', async () => {
     let active = 0;
     let peak = 0;
@@ -257,6 +327,51 @@ describe('EvalSuite', () => {
     assert.match(byId.get('slow')!.error ?? '', /Timed out after 50 ms/);
     assert.equal(byId.get('c0')!.passed, true);
     assert.equal(report.passRate, 6 / 8);
+  });
+
+  it('stops waiting for a result observer when the run aborts', async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const observer = Promise.withResolvers<void>();
+    const running = new EvalSuite({ name: 'abort observer', cases: [cases[0]!] }).run(correct, {
+      signal: controller.signal,
+      onResult: () => {
+        started.resolve();
+        return observer.promise;
+      },
+    });
+    await started.promise;
+    controller.abort(new Error('observer cancelled'));
+    let stillWaiting = false;
+    const timer = setTimeout(() => {
+      stillWaiting = true;
+      observer.resolve();
+    }, 100);
+    try {
+      await assert.rejects(running, /observer cancelled/);
+      assert.equal(stillWaiting, false);
+    } finally {
+      clearTimeout(timer);
+      observer.resolve();
+    }
+  });
+
+  it('bounds outstanding cancellation listeners when many trials are pending', async () => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const add = signal.addEventListener.bind(signal);
+    let subscriptions = 0;
+    signal.addEventListener = (...args: Parameters<typeof add>) => {
+      if (args[0] === 'abort') subscriptions++;
+      add(...args);
+    };
+    const blocked = Promise.withResolvers<Trial>();
+    const suite = new EvalSuite({ name: 'queued', cases, repeat: 20, concurrency: 1 });
+    const running = suite.run({ run: () => blocked.promise }, { signal });
+    controller.abort(new Error('stopped'));
+    await assert.rejects(running, /stopped/);
+    blocked.resolve(trial('done'));
+    assert.ok(subscriptions <= 2, `registered ${subscriptions} listeners for 1 worker`);
   });
 
   it('stops the whole run when its signal aborts', async () => {

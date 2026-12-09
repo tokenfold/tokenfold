@@ -122,7 +122,9 @@ const model = new RetryingModel(
 
 Retry and fallback act only before the first event arrives. Once a reply has started streaming, an
 error passes through, so output the caller has already shown is never repeated. Retries honor a
-provider's `Retry-After`.
+provider's `Retry-After`. `TimeoutModel` accepts an optional `clock` for testing deadlines.
+A timeout aborts the provider request and rejects the pending read even if the provider is still
+cleaning up.
 
 ## Errors
 

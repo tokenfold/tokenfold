@@ -233,8 +233,9 @@ earlier sketch:
 
 ```ts
 export interface Model { readonly id: string; readonly provider: string; readonly info: ModelInfo; stream(r: ModelRequest): AsyncIterable<ModelEvent> }
-export abstract class BaseModel implements Model { protected abstract request(r): ProviderRequest; protected abstract parse(body, r): AsyncIterable<ModelEvent>; protected mapError(res): Promise<ProviderError> }
-export class RetryingModel, TimeoutModel, FallbackModel implements Model;   // decorators; retry and fallback only before the first event
+export abstract class BaseModel implements Model { protected abstract request(r): ProviderRequest; protected abstract parse(body, r): AsyncIterable<ModelEvent>; protected mapError(res, signal?): Promise<ProviderError> }
+export class RetryingModel, TimeoutModel, FallbackModel implements Model;   // retry and fallback only before the first event
+// TimeoutModel accepts firstEventMs, idleMs and an optional Clock for deadlines.
 export function complete(model, request, observer?): Promise<{ message: AssistantMessage; usage?: Usage }>;
 export function cost(usage: Usage, pricing: Pricing): number;
 export class ProviderError, AuthenticationError, RateLimitError, ContextOverflowError, InvalidResponseError, ModelTimeoutError;
@@ -272,6 +273,7 @@ export class Agent {
 export abstract class BaseTool<I> implements Tool;   // validates input against its schema; normalizes string results
 export class FunctionTool<S extends Schema> extends BaseTool<Static<S>>;
 export class ToolRegistry;
+export function parseGateDecision(value: unknown): GateDecision; // throws on malformed verdicts
 export class MemoryCheckpointer implements Checkpointer;
 // ports: Checkpointer, ToolGate, ToolResultFilter, SteeringSource, ContextPreparer, OverflowRecovery, ToolSelector, AgentObserver
 // internal collaborators: ToolExecutor, TurnRunner, BudgetTracker, EventDispatcher, Transcript
@@ -287,11 +289,14 @@ Built. Changes from the earlier sketch, made while building:
   `compactNow(signal, focus)`.
 - `SessionStore` methods take an optional signal.
 - `GateChain` runs the policy before the agent's own gate.
+- `GrantCache.grant(tool, ttlMs, principal?)` and `has(tool, principal?)` scope timed approvals
+  by tool, subject, tenant and delegated principal. Omitting the principal selects anonymous grants.
+  Identity fields longer than 256 characters require fresh approval.
 
 ```ts
 export class Harness { constructor(o: HarnessOptions); prompt(input, signal?); followUp(input, signal?); resume(signal?); steer(input): Promise<void>; stop(reason?); close(reason?); readonly running; readonly pending; [Symbol.asyncDispose]() }
 export interface SessionStore { read(signal?); append(message, signal?); readCompaction(signal?); writeCompaction(c, signal?) }
-export class MemorySessionStore implements SessionStore;
+export class MemorySessionStore implements SessionStore; // also supports appendOnce(operationId, message, signal?)
 export class Compactor implements ContextPreparer, OverflowRecovery { prepare; recover; compactNow(signal, focus?); render(transcript) }
 export class Summarizer { summarize(messages, previous, signal, focus?) }
 export class SystemPromptBuilder { with(section); build(ctx) }  ; export class StaticSection ; export function untrusted`...`
@@ -314,9 +319,10 @@ export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, 
 export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onOutput?, cwd?, env? }) } ; export class ShellTool
 export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, seed?, startedAt? }): Promise<Json> }
 export class CodemodeTool;                            // gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript
-export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send) ; TransientStepError ; durableStepConformance (from /testing)
+export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send, maxSteps?, maxQueuedEvents?) ; TransientStepError ; durableStepConformance (from /testing)
+export interface DurableTranscript { read; append; appendOnce(operationId, message, signal?) }
 export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one prompt = message step + run step
-// '/testing': workspaceConformance, FakeScriptEngine
+// '/testing': workspaceConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?)
 ```
 
 `CodemodeTool` sends every call a script makes through a `ToolGate`, and the gate is a required
@@ -324,9 +330,15 @@ option. A missing gate would let a model call every tool through a script, past 
 governs its own calls. Once a gate stops the run, the script gets no further tool calls, even if it
 catches the error.
 
+`MemoryStep.do` reserves a step name and one capacity slot for the lifetime of its callback.
+On timeout it rejects waiting callers. A callback that succeeds later records its result for replay.
+A callback that fails after timeout frees the slot for an explicit retry.
+
 `DurableAgent` guarantees:
 - A completed prompt never reruns.
-- The message is appended once.
+- The transcript atomically records the prompt message and its operation ID with `appendOnce`.
+  Retrying the same prompt after a crash leaves one message in storage. `MemorySessionStore`
+  implements this port. Persistent stores must retain the IDs across restarts.
 - After a crash, only replay-safe calls run again; any other unanswered call is recorded with an
   unknown outcome.
 - A model turn that was in flight at the crash is asked again.
@@ -431,7 +443,7 @@ outcome, a reason code, the rule ids behind it and the policy digest.
 ```ts
 export class Policy { static create(doc, { engine? }): Promise<Policy>; readonly document; readonly digest; decide(req): Decision /* never throws */; recordable(req): { request, problem? } }
 export class RuleEngine implements PolicyEngine;     // rules: { id, effect, tools, agents?, onBehalfOf?, constraints? }; constraints: prefix | deny_glob | one_of | min | max
-export class Enforcer { constructor({ policy, log, approver?, approvalTimeoutMs?, mode?, shadow?, revoked?, clock?, maxGrants? }); enforce(req, { args?, signal? }): Promise<{ allowed, code, decision, approval?, record }> }
+export class Enforcer { constructor({ policy, log, approver?, approvalTimeoutMs?, mode?, shadow?, revoked?, clock?, maxGrants? }); enforce(req, { args?, principal?, signal? }): Promise<{ allowed, code, decision, approval?, record }> }
 export class DecisionLog { constructor(sink, { last? }); append(body): Promise<DecisionRecord>; static verify(records): Promise<{ ok, count, brokenAt? }> }
 export class MemoryDecisionSink implements DecisionSink; export class DenyAllApprover implements PolicyApprover;
 export class PolicyReplayer { replay(records): { total, changed } }
@@ -442,8 +454,11 @@ How it behaves:
 - **Logged inputs:** only declared inputs (`string`, `path`, `int` per tool glob) are evaluated and
   logged. Paths are made canonical, and `..` (including an encoded `%2e%2e`) is denied.
 - **Approvals:** an escalation goes to the approver with a timeout. A timeout and an approver
-  failure are logged separately. Revocations are rechecked after the wait. A `ttlMs` grant approves
-  the same agent, tool and principal for a while.
+  failure are logged separately. Revocations are rechecked after the wait. A `ttlMs` grant becomes reusable after
+  the log accepts the approval. Reuse requires the same agent, tool, request `onBehalfOf` and
+  principal identity (`subject`, `tenant`, `onBehalfOf`). The tool adapter supplies the caller's
+  identity even when a custom mapper changes the decision request. Principal fields longer than
+  256 characters require approval on every escalation.
 - **Shadow mode:** allows every call but records what would have happened, and can evaluate a
   candidate policy beside the real one. It never asks the approver: an escalation is recorded as
   `shadow:approval_required`.
@@ -467,6 +482,11 @@ Built. Changes from the earlier sketch:
 - `recordError` records the error's type, never its message.
 - `TracedModel` is generic over the model it wraps.
 - `AgentTracer` exposes the run span for parenting model calls.
+- `limits.maxMetricInstruments` bounds distinct instrument names across flushes (default 1,000).
+  Measurements for additional names count toward `droppedMetrics`.
+- A histogram accepts up to `limits.maxHistogramBoundaries` boundaries (default 128). Units and
+  descriptions accept up to `limits.maxMetricMetadataChars` characters each (default 4,096).
+  Oversized options throw `RangeError` at registration.
 
 ```ts
 export class Tracer { constructor(o?: { sinks?, sampler?, redactor?, limits?, clock?, onError?, enabled? });

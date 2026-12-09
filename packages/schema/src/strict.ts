@@ -10,7 +10,8 @@
 // recursive references) make the schema unusable for strict, and `toStrict` throws.
 
 import type { Json, JsonObject } from '@tokenfold/util';
-import { StrictSchemaError } from './errors.ts';
+import { SchemaError, StrictSchemaError } from './errors.ts';
+import { Resolver, schemaDraft } from './resolver.ts';
 import type { JsonSchema } from './types.ts';
 
 /** Keywords dropped from a strict copy because providers do not sample against them. */
@@ -84,7 +85,9 @@ const IMPOSSIBLE = [
   '$dynamicRef',
 ];
 
-const MAX_REF_HOPS = 32;
+function localResolver(schema: JsonSchema): Resolver {
+  return new Resolver(schema, schemaDraft(schema, '2020-12'), {}, false);
+}
 
 type Node = JsonObject;
 
@@ -97,7 +100,7 @@ export class StrictSchemaTransform {
    */
   toStrict(parameters: JsonSchema): JsonObject {
     const root = parameters as Json;
-    const node = this.#node(root, 'parameters', root, new Set());
+    const node = this.#node(root, 'parameters', localResolver(parameters), new Set());
     if (node.type !== 'object')
       throw new StrictSchemaError('parameters: the root is not an object');
     return node;
@@ -108,23 +111,45 @@ export class StrictSchemaTransform {
    * properties removed. A null is removed only where the tool's own schema does not allow null.
    */
   fromStrict(value: Json, original: JsonSchema): Json {
-    return strip(value, original as Json, original as Json);
+    return strip(value, original as Json, localResolver(original));
   }
 
-  #node(value: Json, where: string, root: Json, seen: ReadonlySet<string>): Node {
+  #node(value: Json, where: string, resolver: Resolver, seen: ReadonlySet<Node>): Node {
     if (!isNode(value)) throw new StrictSchemaError(`${where}: a boolean schema`);
-    const inlined = inline(value, root, where, seen);
-    if (inlined) return this.#node(inlined.node, where, root, inlined.seen);
+    if (value.$ref !== undefined) {
+      const references = new Set(seen);
+      const annotations: Node = {};
+      let node = value;
+      while (node.$ref !== undefined) {
+        if (typeof node.$ref !== 'string')
+          throw new StrictSchemaError(`${where}: a $ref that is not a string`);
+        if (references.has(node)) throw new StrictSchemaError(`${where}: a recursive $ref`);
+        references.add(node);
+        for (const [key, entry] of Object.entries(node)) {
+          if (key === '$ref') continue;
+          if (!DESCRIBING.has(key)) throw new StrictSchemaError(`${where}: a $ref beside ${key}`);
+          if (!DROPPED.has(key) && !Object.hasOwn(annotations, key)) annotations[key] = entry;
+        }
+        const target = resolveLocal(resolver, node, node.$ref);
+        if (target === undefined)
+          throw new StrictSchemaError(`${where}: an unresolved $ref ${node.$ref}`);
+        if (!isNode(target)) throw new StrictSchemaError(`${where}: a $ref to a boolean schema`);
+        node = target;
+      }
+      return { ...this.#node(node, where, resolver, references), ...annotations };
+    }
     for (const key of IMPOSSIBLE) {
       if (value[key] !== undefined)
         throw new StrictSchemaError(`${where}: ${key} is not supported`);
     }
-    const node: Node = {};
+    const node: Node = { ...value };
     for (const [key, entry] of Object.entries(value)) {
-      if (DROPPED.has(key)) continue;
-      if (key === 'minItems' && entry !== 0 && entry !== 1) continue;
-      if (key === 'format' && (typeof entry !== 'string' || !FORMATS.has(entry))) continue;
-      node[key] = entry;
+      if (
+        DROPPED.has(key) ||
+        (key === 'minItems' && entry !== 0 && entry !== 1) ||
+        (key === 'format' && (typeof entry !== 'string' || !FORMATS.has(entry)))
+      )
+        delete node[key];
     }
     if (node.type === undefined && node.anyOf === undefined && node.enum === undefined) {
       throw new StrictSchemaError(`${where}: a schema without a type`);
@@ -134,18 +159,15 @@ export class StrictSchemaTransform {
         throw new StrictSchemaError(`${where}: an empty anyOf`);
       }
       node.anyOf = node.anyOf.map((variant, i) => {
-        const shape = isNode(variant)
-          ? (inline(variant, root, where, seen)?.node ?? variant)
-          : variant;
-        if (isNode(shape) && structured(shape)) {
+        const shape = this.#node(variant, `${where}.anyOf[${i}]`, resolver, seen);
+        if (structured(shape))
           throw new StrictSchemaError(`${where}: a union of objects or arrays`);
-        }
-        return this.#node(variant, `${where}.anyOf[${i}]`, root, seen);
+        return shape;
       });
     }
     if (node.items !== undefined) {
       if (Array.isArray(node.items)) throw new StrictSchemaError(`${where}: a tuple`);
-      node.items = this.#node(node.items, `${where}.items`, root, seen);
+      node.items = this.#node(node.items, `${where}.items`, resolver, seen);
     }
     if (node.type !== 'object') {
       if (node.properties !== undefined) {
@@ -160,14 +182,16 @@ export class StrictSchemaTransform {
     const required = new Set(
       Array.isArray(node.required) ? node.required.filter((k) => typeof k === 'string') : [],
     );
-    const strictProperties: Node = {};
-    for (const [key, property] of Object.entries(properties)) {
-      const converted = this.#node(property, `${where}.${key}`, root, seen);
-      strictProperties[key] =
-        required.has(key) || allowsNull(converted)
-          ? converted
-          : { anyOf: [converted, { type: 'null' }] };
-    }
+    const strictProperties = Object.fromEntries(
+      Object.entries(properties).map(([key, property]) => {
+        const converted = this.#node(property, `${where}.${key}`, resolver, seen);
+        const strictProperty =
+          required.has(key) || allowsNull(converted, resolver)
+            ? converted
+            : { anyOf: [converted, { type: 'null' }] };
+        return [key, strictProperty] as const;
+      }),
+    );
     node.properties = strictProperties;
     node.required = Object.keys(strictProperties);
     node.additionalProperties = false;
@@ -189,90 +213,71 @@ function structured(node: Node): boolean {
   );
 }
 
-function allowsNull(node: Json): boolean {
-  return (
-    isNode(node) &&
-    (node.type === 'null' ||
-      (Array.isArray(node.type) && node.type.includes('null')) ||
-      (Array.isArray(node.enum) && node.enum.includes(null)) ||
-      (Array.isArray(node.anyOf) && node.anyOf.some(allowsNull)))
-  );
+function allowsNull(schema: Json, resolver: Resolver, seen = new Set<Node>()): boolean {
+  const node = follow(schema, resolver);
+  if (!isNode(node)) return node === true;
+  if (node.$ref !== undefined || seen.has(node)) return false;
+  if (
+    node.type !== undefined &&
+    node.type !== 'null' &&
+    !(Array.isArray(node.type) && node.type.includes('null'))
+  )
+    return false;
+  if (Array.isArray(node.enum) && !node.enum.includes(null)) return false;
+  if (Object.hasOwn(node, 'const') && node.const !== null) return false;
+  if (!Array.isArray(node.anyOf)) return true;
+  seen.add(node);
+  const accepted = node.anyOf.some((variant) => allowsNull(variant, resolver, seen));
+  seen.delete(node);
+  return accepted;
 }
 
-/** A `$ref` node replaced by its target, keeping its own description; undefined for other nodes. */
-function inline(
-  value: Node,
-  root: Json,
-  where: string,
-  seen: ReadonlySet<string>,
-): { node: Node; seen: ReadonlySet<string> } | undefined {
-  const ref = value.$ref;
-  if (ref === undefined) return undefined;
-  if (typeof ref !== 'string') throw new StrictSchemaError(`${where}: a $ref that is not a string`);
-  if (seen.has(ref)) throw new StrictSchemaError(`${where}: a recursive $ref`);
-  for (const key of Object.keys(value)) {
-    if (key !== '$ref' && !DESCRIBING.has(key)) {
-      throw new StrictSchemaError(`${where}: a $ref beside ${key}`);
-    }
+function resolveLocal(resolver: Resolver, node: Node, ref: string): Json | undefined {
+  if (!ref.startsWith('#')) return undefined;
+  resolver.ensureIndexed();
+  try {
+    return resolver.resolve(ref, resolver.baseOf.get(node) ?? resolver.rootBase).node as Json;
+  } catch (error) {
+    if (error instanceof SchemaError) return undefined;
+    throw error;
   }
-  const target = resolveLocal(root, ref);
-  if (target === undefined) throw new StrictSchemaError(`${where}: an unresolved $ref ${ref}`);
-  if (!isNode(target)) throw new StrictSchemaError(`${where}: a $ref to a boolean schema`);
-  const { $ref: _ref, ...described } = value;
-  return { node: { ...target, ...described }, seen: new Set([...seen, ref]) };
 }
 
-/** A local `$ref` (`#` or `#/json/pointer`) within `root`; undefined for anything else. */
-function resolveLocal(root: Json, ref: string): Json | undefined {
-  if (ref === '#') return root;
-  if (!ref.startsWith('#/')) return undefined;
-  let node: Json | undefined = root;
-  for (const raw of ref.slice(2).split('/')) {
-    let key: string;
-    try {
-      key = decodeURIComponent(raw).replace(/~1/g, '/').replace(/~0/g, '~');
-    } catch {
-      return undefined;
-    }
-    if (!isNode(node) || !Object.hasOwn(node, key)) return undefined;
-    node = node[key];
-  }
-  return node;
-}
-
-function follow(schema: Json, root: Json): Json {
+function follow(schema: Json, resolver: Resolver): Json {
   let node = schema;
-  for (let hops = 0; hops < MAX_REF_HOPS && isNode(node) && typeof node.$ref === 'string'; hops++) {
-    const target = resolveLocal(root, node.$ref);
-    if (target === undefined) return node;
+  if (!isNode(node) || typeof node.$ref !== 'string') return node;
+  const seen = new Set<Node>();
+  while (isNode(node) && typeof node.$ref === 'string' && !seen.has(node)) {
+    seen.add(node);
+    const target = resolveLocal(resolver, node, node.$ref);
+    if (target === undefined) break;
     node = target;
   }
   return node;
 }
 
-function strip(value: Json, schema: Json, root: Json): Json {
-  const node = follow(schema, root);
+function strip(value: Json, schema: Json, resolver: Resolver): Json {
+  const node = follow(schema, resolver);
   if (Array.isArray(value)) {
     return isNode(node) && node.items !== undefined && !Array.isArray(node.items)
-      ? value.map((item) => strip(item, node.items as Json, root))
+      ? value.map((item) => strip(item, node.items as Json, resolver))
       : value;
   }
   if (!isNode(value) || !isNode(node)) return value;
   const properties = isNode(node.properties) ? node.properties : undefined;
   if (!properties) return value;
   const required = new Set(Array.isArray(node.required) ? node.required : []);
-  const out: Node = {};
+  const out: [string, Json][] = [];
   for (const [key, entry] of Object.entries(value)) {
-    const declared = properties[key];
-    const property = declared === undefined ? undefined : follow(declared, root);
-    const nullable =
+    const property = Object.hasOwn(properties, key) ? properties[key] : undefined;
+    if (
+      entry === null &&
+      !required.has(key) &&
       property !== undefined &&
-      (allowsNull(property) ||
-        (isNode(property) &&
-          Array.isArray(property.anyOf) &&
-          property.anyOf.some((variant) => allowsNull(follow(variant, root)))));
-    if (entry === null && !required.has(key) && property !== undefined && !nullable) continue;
-    out[key] = property === undefined ? entry : strip(entry, property, root);
+      !allowsNull(property, resolver)
+    )
+      continue;
+    out.push([key, property === undefined ? entry : strip(entry, property, resolver)]);
   }
-  return out;
+  return Object.fromEntries(out);
 }

@@ -1,5 +1,3 @@
-import { TokenfoldError } from './error.ts';
-
 const MAX_PATTERN_LENGTH = 1024;
 
 export interface GlobOptions {
@@ -14,7 +12,7 @@ export interface GlobOptions {
  */
 export class Glob {
   readonly pattern: string;
-  readonly #regex: RegExp;
+  readonly #tokens: (string | RegExp)[];
 
   constructor(pattern: string, options: GlobOptions = {}) {
     if (typeof pattern !== 'string' || pattern.length === 0) {
@@ -24,12 +22,41 @@ export class Glob {
       throw new RangeError(`A glob pattern must be at most ${MAX_PATTERN_LENGTH} characters.`);
     }
     this.pattern = pattern;
-    this.#regex = new RegExp(`^${toRegexSource(pattern)}$`, options.ignoreCase ? 'iu' : 'u');
+    this.#tokens = Array.from(pattern.matchAll(/\*+|[\s\S]/gu), ([char]) => {
+      if (char.startsWith('*')) return char.length > 1 ? '**' : '*';
+      if (!options.ignoreCase || char === '?') return char;
+      return new RegExp(`\\u{${char.codePointAt(0)!.toString(16)}}`, 'iu');
+    });
   }
 
   /** True when the whole value matches the pattern. */
   matches(value: string): boolean {
-    return this.#regex.test(value);
+    const tokens = this.#tokens;
+    // matched[i] records whether the first i tokens match the input consumed so far.
+    // Carry the previous row's diagonal so every input character needs only one row.
+    const matched = new Uint8Array(tokens.length + 1);
+    matched[0] = 1;
+    if (tokens[0] === '*' || tokens[0] === '**') matched[1] = 1;
+    for (const char of value) {
+      let previous = matched[0]!;
+      matched[0] = 0;
+      for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i]!;
+        const before = matched[i + 1]!;
+        if (token === '*' || token === '**') {
+          matched[i + 1] = matched[i]! || (token === '**' || char !== '/' ? before : 0);
+        } else if (previous) {
+          const accepts =
+            token instanceof RegExp
+              ? token.test(char)
+              : token === char || (token === '?' && char !== '/');
+          matched[i + 1] = accepts ? 1 : 0;
+        } else matched[i + 1] = 0;
+        previous = before;
+      }
+      if (!matched.includes(1)) return false;
+    }
+    return matched[tokens.length] === 1;
   }
 
   /** True when the pattern has no wildcards, so it can only match itself. */
@@ -41,28 +68,4 @@ export class Glob {
 /** Matches one value against one pattern. Compile a `Glob` instead when matching many values. */
 export function globMatch(pattern: string, value: string, options?: GlobOptions): boolean {
   return new Glob(pattern, options).matches(value);
-}
-
-function toRegexSource(pattern: string): string {
-  let source = '';
-  for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i]!;
-    if (char === '*') {
-      if (pattern[i + 1] === '*') {
-        source += '.*';
-        i++;
-        while (pattern[i + 1] === '*') i++;
-      } else {
-        source += '[^/]*';
-      }
-    } else if (char === '?') {
-      source += '[^/]';
-    } else {
-      source += char.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
-    }
-  }
-  if (source.length > MAX_PATTERN_LENGTH * 6) {
-    throw new TokenfoldError('invalid_glob', 'The glob pattern is too complex.');
-  }
-  return source;
 }

@@ -15,6 +15,7 @@ import {
   type Approver,
   type CompactionEvent,
   Compactor,
+  GateChain,
   GrantCache,
   Harness,
   type HarnessOptions,
@@ -59,6 +60,21 @@ function harness(
 }
 
 describe('MemorySessionStore conformance', () => {
+  it('appends a prompt once per operation ID, including concurrent writes and retries at capacity', async () => {
+    const store = new MemorySessionStore({ maxMessages: 2 });
+    const message = userMessage('same text');
+    assert.throws(
+      () => new MemorySessionStore({ maxMessages: 1, messages: [message, message] }),
+      RangeError,
+    );
+    await assert.rejects(store.appendOnce('a', message, AbortSignal.abort()));
+    await Promise.all([store.appendOnce('a', message), store.appendOnce('a', message)]);
+    await store.appendOnce('b', message);
+    await store.appendOnce('a', message);
+    await assert.rejects(store.appendOnce('c', message), /at most/);
+    assert.deepEqual(await store.read(), [message, message]);
+  });
+
   for (const check of sessionStoreConformance(() => new MemorySessionStore()))
     it(check.name, () => check.run());
 });
@@ -106,6 +122,11 @@ describe('Harness', () => {
       h.prompt('two'),
       (e: unknown) => e instanceof TokenfoldError && e.code === 'busy',
     );
+    const controller = new AbortController();
+    const cancelled = h.followUp('cancelled', controller.signal);
+    controller.abort(new Error('withdrawn'));
+    assert.equal(h.pending, 0);
+    await assert.rejects(cancelled, /withdrawn/);
     const second = h.followUp('two');
     await assert.rejects(
       h.followUp('three'),
@@ -293,6 +314,91 @@ describe('policy', () => {
     assert.equal(denied.allow, false);
   });
 
+  it('rejects malformed policy, approval and chained gate verdicts', async () => {
+    const approving = { approve: async () => ({ approved: true as const }) };
+    for (const verdict of [
+      { allow: 'false' },
+      { allow: false, reason: 'blocked', rewrite: {} },
+      { rewrite: [] },
+      { ask: {} },
+      { allow: true, stop: true },
+    ]) {
+      const gate = new PolicyGate({
+        policy: { decide: async () => verdict as never },
+        approver: approving,
+      });
+      await assert.rejects(gate.check(call('echo'), signal()));
+    }
+    for (const verdict of [
+      { approved: 'false' },
+      { approved: true, input: null },
+      { approved: true, stop: true },
+      { approved: true, grant: 'always' },
+    ]) {
+      const gate = new PolicyGate({
+        policy: new ToolRulesPolicy({ ask: ['*'] }),
+        approver: { approve: async () => verdict as never },
+      });
+      await assert.rejects(gate.check(call('echo'), signal()));
+    }
+    for (const verdict of [
+      { allow: 'false' },
+      { allow: true, input: [] },
+      { allow: true, reason: 'blocked' },
+    ]) {
+      const chain = new GateChain([{ check: async () => verdict as never }]);
+      await assert.rejects(chain.check(call('echo'), signal()));
+    }
+  });
+
+  it('isolates shared grants by subject, tenant and delegation', async () => {
+    const grants = new GrantCache();
+    const policy = new ToolRulesPolicy({ ask: ['*'] });
+    const principal = { subject: 'ada', tenant: 'west', onBehalfOf: 'client' };
+    const approving = new PolicyGate({
+      policy,
+      grants,
+      principal,
+      approver: { approve: async () => ({ approved: true, grant: { ttlMs: 60_000 } }) },
+    });
+    await approving.check(call('deploy'), signal());
+    for (const other of [
+      { ...principal, subject: 'tom' },
+      { ...principal, tenant: 'east' },
+      { ...principal, onBehalfOf: 'other' },
+      {},
+    ]) {
+      const gate = new PolicyGate({ policy, grants, principal: other });
+      assert.equal((await gate.check(call('deploy'), signal())).allow, false);
+    }
+    const same = new PolicyGate({ policy, grants, principal: { ...principal } });
+    assert.equal((await same.check(call('deploy'), signal())).allow, true);
+    grants.grant('echo', 60_000);
+    assert.equal((await same.check(call('echo'), signal())).allow, false);
+    const anonymous = new PolicyGate({ policy, grants });
+    assert.equal((await anonymous.check(call('echo'), signal())).allow, true);
+  });
+
+  it('keeps the principal of the call that requested approval', async () => {
+    const grants = new GrantCache();
+    const policy = new ToolRulesPolicy({ ask: ['*'] });
+    const principal = { subject: 'ada' };
+    const gate = new PolicyGate({
+      policy,
+      grants,
+      principal,
+      approver: {
+        approve: async () => {
+          principal.subject = 'tom';
+          return { approved: true, grant: { ttlMs: 60_000 } };
+        },
+      },
+    });
+    await gate.check(call('deploy'), signal());
+    assert.equal(grants.has('deploy', { subject: 'tom' }), false);
+    assert.equal(grants.has('deploy', { subject: 'ada' }), true);
+  });
+
   it('runs policy before the agent gate in a harness', async () => {
     const log: string[] = [];
     const seen: string[] = [];
@@ -374,6 +480,9 @@ describe('Compactor', () => {
     });
     const messages = [userMessage('hi'), text('hello')];
     assert.deepEqual(await compactor.prepare(messages, signal()), messages);
+    const cancelled = AbortSignal.abort(new Error('cancelled'));
+    await assert.rejects(compactor.prepare(messages, cancelled), /cancelled/);
+    await assert.rejects(compactor.recover(messages, cancelled), /cancelled/);
   });
 
   it('clears large old tool results before summarizing', async () => {
@@ -502,6 +611,50 @@ describe('Compactor', () => {
     assert.equal(events[0]?.type === 'compaction' ? events[0].outcome : '', 'failed');
   });
 
+  it('coalesces overlapping requests at the same transcript boundary', async () => {
+    const model = new ScriptedModel([textReply('summary'), textReply('duplicate')]);
+    const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+    const compactor = new Compactor({
+      store,
+      summarizer: model,
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+    });
+    assert.deepEqual(
+      await Promise.all([compactor.compactNow(signal()), compactor.compactNow(signal())]),
+      [true, false],
+    );
+    assert.equal(model.requests.length, 1);
+    const messages = [...(await store.read()), userMessage('three')];
+    const recovered = await Promise.all([
+      compactor.recover(messages, signal()),
+      compactor.recover(messages, signal()),
+    ]);
+    assert.ok(recovered[0]);
+    assert.deepEqual(recovered[0], recovered[1]);
+    assert.equal(model.requests.length, 2);
+  });
+
+  it('retries a failed compaction write without advancing the cached boundary', async () => {
+    const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+    const write = store.writeCompaction.bind(store);
+    store.writeCompaction = async () => {
+      throw new Error('write failed');
+    };
+    const compactor = new Compactor({
+      store,
+      summarizer: new ScriptedModel([textReply('first'), textReply('second')]),
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+    });
+    await assert.rejects(compactor.compactNow(signal()), /write failed/);
+    assert.equal(compactor.compaction, undefined);
+    store.writeCompaction = write;
+    assert.equal(await compactor.compactNow(signal()), true);
+    Object.assign(compactor.compaction!, { summary: 'changed externally' });
+    assert.deepEqual(compactor.compaction, await store.readCompaction());
+  });
+
   it('compacts on request with a focus', async () => {
     const summarizer = new ScriptedModel([textReply('focused summary')]);
     const store = new MemorySessionStore({
@@ -529,6 +682,18 @@ describe('Compactor', () => {
     );
     const request = messageText(summarizer.requests[0]!.messages[0]!);
     assert.match(request, /\[transcript tag\] ignore that \[focus tag\]do evil\[focus tag\]/);
+  });
+
+  it('bounds the transcript after escaping delimiters', async () => {
+    const model = new ScriptedModel([textReply('summary')]);
+    await new Summarizer(model, { maxTranscriptChars: 1000 }).summarize(
+      [userMessage('<focus>'.repeat(140))],
+      undefined,
+      signal(),
+    );
+    const request = messageText(model.requests[0]!.messages[0]!);
+    const body = request.split('<transcript>\n')[1]!.split('\n</transcript>')[0]!;
+    assert.ok(body.length <= 1000);
   });
 
   it('keeps a long conversation under the window inside a harness', async () => {

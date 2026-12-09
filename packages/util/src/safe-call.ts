@@ -12,16 +12,18 @@ export function safeCall<A extends unknown[]>(
   if (!fn) return;
   try {
     const result = fn(...args);
-    if (result instanceof Promise) result.catch((error: unknown) => report(onError, error));
+    if ((typeof result === 'object' && result !== null) || typeof result === 'function') {
+      void observeResult(result, onError);
+    }
   } catch (error) {
-    report(onError, error);
+    safeCall(onError, [error]);
   }
 }
 
-function report(onError: ((error: unknown) => void) | undefined, error: unknown): void {
+async function observeResult(result: object, onError?: (error: unknown) => void): Promise<void> {
   try {
-    onError?.(error);
-  } catch {
-    // An error handler that throws has nowhere left to report to.
+    await result;
+  } catch (error) {
+    safeCall(onError, [error]);
   }
 }

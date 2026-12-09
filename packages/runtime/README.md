@@ -82,11 +82,15 @@ const agent = new Agent({ model, tools: [...tools, codemode], gate, limits });
 The tool's description lists the callable tools as TypeScript (`renderToolDeclarations`). Every
 call a script makes is parsed by its tool and checked by the same `ToolGate` as the model's own
 calls. A gate that throws stops the whole run, not just the script. Limits cover calls, parallel
-calls, printed output and time. A script gets a seed and start time derived from the call's
-`operationId`, so a replayed script sees the same values.
+calls, printed output and time. When the script finishes, pending tool calls receive an abort
+signal and the host refuses further calls. The script’s virtual start time is its 32-bit
+operation seed in milliseconds since the Unix epoch. Replaying the same operation ID gives
+the script the same clock and random seed. The deadline uses the host clock.
 
-`ScriptEngine` is the interface a sandbox implements. `@tokenfold/quickjs` will provide one.
-`FakeScriptEngine` in `/testing` runs plain functions for tests and evaluates nothing.
+`ScriptEngine` is the interface a sandbox implements. `@tokenfold/quickjs` provides one.
+The `/testing` entry exports `FakeScriptEngine`, which runs registered test functions. Pass the
+same `clock` to the tool and the fake when testing deadlines with `ManualClock`. The fake keeps
+its latest 1,000 runs by default. Set `maxRuns` to change that limit.
 
 ## Durable steps
 
@@ -94,9 +98,16 @@ calls, printed output and time. A script gets a seed and start time derived from
 completed step records its result under its name, and when the work is replayed after a crash it
 returns that result instead of running again. Durable-execution engines with this shape satisfy it.
 `MemoryStep` is the in-memory version; `snapshot()` and a new `MemoryStep({ completed })` simulate a
-restart.
+restart. `maxQueuedEvents` defaults to 10,000. A full event queue rejects the next send.
 
-`DurableAgent` runs each prompt as a step over a transcript (a harness `SessionStore` fits):
+When a `MemoryStep.do` attempt times out, callers receive `step_timeout`. The callback can still
+finish, so it keeps its name and capacity reservation. Calls with the same name receive the timeout
+while it runs. A late success records the result for replay. A late failure releases the name for
+an explicit retry.
+
+`DurableAgent` runs each prompt as a step over a transcript (the harness `MemorySessionStore` fits).
+Persistent transcripts must implement `appendOnce(operationId, message, signal?)` by committing
+the message and the unique operation ID in the same transaction.
 
 - A completed prompt never runs again on replay.
 - The new message is appended exactly once.

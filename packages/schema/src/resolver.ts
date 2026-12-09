@@ -4,6 +4,16 @@
 import { SchemaError } from './errors.ts';
 import type { Draft, JsonSchema, SchemaObject } from './types.ts';
 
+const DRAFT_7 = /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/;
+const DRAFT_2020 = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/;
+
+export function schemaDraft(schema: JsonSchema, fallback: Draft): Draft {
+  if (!isSchemaObject(schema) || typeof schema.$schema !== 'string') return fallback;
+  if (DRAFT_7.test(schema.$schema)) return '7';
+  if (DRAFT_2020.test(schema.$schema)) return '2020-12';
+  return fallback;
+}
+
 /** A schema and the base URI its references resolve against. */
 export interface Resolved {
   readonly node: unknown;

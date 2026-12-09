@@ -82,6 +82,8 @@ A `ToolPolicy` decides each call: `allow`, `deny` (optionally stopping the run),
 allow. `@tokenfold/policy` will provide a full rules engine with an audit log.
 
 An `ask` goes to the `Approver`. The approver can edit the input, decline (optionally stopping the
-run), or grant the tool for a while (`grant: { ttlMs }`). With no approver, `ask` is a denial.
+run), or grant the tool for a while (`grant: { ttlMs }`). Gates sharing a `GrantCache` reuse an
+approval only for the same tool, subject, tenant and delegated principal. With no approver, an
+`ask` without a cached grant is a denial.
 Policy fails closed: a policy or approver that throws stops the run, and the call doesn't run. When
 the agent also has its own `gate`, the policy runs first, and an edited input is what the gate sees.

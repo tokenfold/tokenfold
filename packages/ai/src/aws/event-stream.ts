@@ -2,6 +2,8 @@
 
 import { TokenfoldError } from '@tokenfold/util';
 
+import { readChunks } from '../read-chunks.ts';
+
 export interface EventStreamMessage {
   readonly headers: Readonly<Record<string, string | number | boolean>>;
   readonly payload: Uint8Array;
@@ -47,45 +49,43 @@ export class EventStreamDecoder {
     body: ReadableStream<Uint8Array>,
     signal?: AbortSignal,
   ): AsyncGenerator<EventStreamMessage> {
-    const reader = body.getReader();
-    let buffer = new Uint8Array(0);
-    let finished = false;
-    try {
-      while (true) {
-        while (buffer.length >= 12) {
-          const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    const prelude = new Uint8Array(12);
+    let frame = prelude;
+    let filled = 0;
+    let headersLength = 0;
+    for await (const chunk of readChunks(body, signal)) {
+      let offset = 0;
+      while (offset < chunk.length) {
+        signal?.throwIfAborted();
+        const count = Math.min(frame.length - filled, chunk.length - offset);
+        frame.set(chunk.subarray(offset, offset + count), filled);
+        filled += count;
+        offset += count;
+        if (filled !== frame.length) continue;
+        const view = new DataView(frame.buffer);
+        if (frame === prelude) {
           const total = view.getUint32(0);
-          const headersLength = view.getUint32(4);
-          if (crc32(buffer.subarray(0, 8)) !== view.getUint32(8))
+          headersLength = view.getUint32(4);
+          if (crc32(prelude.subarray(0, 8)) !== view.getUint32(8))
             throw invalid('prelude checksum mismatch');
           if (total < 16 || total > this.maxFrameBytes || headersLength > total - 16)
             throw invalid('bad frame length');
-          if (buffer.length < total) break;
-          const frame = buffer.subarray(0, total);
-          if (crc32(frame.subarray(0, total - 4)) !== view.getUint32(total - 4))
-            throw invalid('frame checksum mismatch');
-          yield {
-            headers: readHeaders(frame.subarray(12, 12 + headersLength)),
-            payload: frame.slice(12 + headersLength, total - 4),
-          };
-          buffer = buffer.slice(total);
+          frame = new Uint8Array(total);
+          frame.set(prelude);
+          continue;
         }
-        signal?.throwIfAborted();
-        const chunk = await reader.read();
-        if (chunk.done) {
-          finished = true;
-          if (buffer.length > 0) throw invalid('the stream ended inside a frame');
-          return;
-        }
-        const joined = new Uint8Array(buffer.length + chunk.value.length);
-        joined.set(buffer);
-        joined.set(chunk.value, buffer.length);
-        buffer = joined;
+        const end = frame.length - 4;
+        if (crc32(frame.subarray(0, end)) !== view.getUint32(end))
+          throw invalid('frame checksum mismatch');
+        yield {
+          headers: readHeaders(frame.subarray(12, 12 + headersLength)),
+          payload: frame.slice(12 + headersLength, end),
+        };
+        filled = 0;
+        frame = prelude;
       }
-    } finally {
-      if (!finished) await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
     }
+    if (filled > 0) throw invalid('the stream ended inside a frame');
   }
 }
 

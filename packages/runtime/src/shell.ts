@@ -1,6 +1,6 @@
 import { BaseTool, type ToolContext, type ToolResult } from '@tokenfold/agent';
 import { s } from '@tokenfold/schema';
-import { requireInteger } from '@tokenfold/util';
+import { requireInteger, safeCall } from '@tokenfold/util';
 
 export interface ExecOptions {
   readonly cwd?: string;
@@ -77,13 +77,20 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
       maxOutputBytes: this.maxOutputBytes,
       signal: ctx.signal,
       ...(this.#cwd === undefined ? {} : { cwd: this.#cwd }),
-      onOutput: (chunk) => ctx.progress(chunk),
+      onOutput: (chunk) => safeCall(() => ctx.progress(chunk), []),
     });
+    let output = result.output;
+    if (output.length * 3 > this.maxOutputBytes) {
+      const { read } = new TextEncoder().encodeInto(output, new Uint8Array(this.maxOutputBytes));
+      output = output.slice(0, read);
+    }
     const notes = [
-      ...(result.truncated ? [`[Output cut at ${this.maxOutputBytes} bytes.]`] : []),
+      ...(result.truncated || output.length < result.output.length
+        ? [`[Output cut at ${this.maxOutputBytes} bytes.]`]
+        : []),
       ...(result.timedOut ? ['[The command timed out.]'] : []),
     ];
-    const text = [`exit code ${result.exitCode}`, result.output, ...notes]
+    const text = [`exit code ${result.exitCode}`, output, ...notes]
       .filter((line) => line !== '')
       .join('\n');
     return { content: [{ type: 'text', text }], isError: result.exitCode !== 0 || result.timedOut };

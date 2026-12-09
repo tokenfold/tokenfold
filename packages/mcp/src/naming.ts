@@ -27,11 +27,12 @@ export class ToolNamer {
     let name = base;
     if (name.length > MAX_NAME || this.#taken(name)) {
       const hash = fnv(`${server}\0${tool}`);
-      name = `${base.slice(0, MAX_NAME - hash.length - 1)}_${hash}`;
-      for (let n = 2; this.#taken(name); n++) {
-        const suffix = `_${hash}${n}`;
+      let attempt = 1;
+      do {
+        const suffix = `_${hash}${attempt === 1 ? '' : attempt}`;
         name = `${base.slice(0, MAX_NAME - suffix.length)}${suffix}`;
-      }
+        attempt++;
+      } while (this.#taken(name));
     }
     this.#used.add(name);
     return name;

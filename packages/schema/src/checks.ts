@@ -481,7 +481,14 @@ export function lengthCheck(min: number, max: number): Check {
 export function containsCheck(check: Check, min: number, max: number): Check {
   return (v) => {
     let n = 0;
-    for (const item of v as unknown[]) if (check(item) && ++n > max) return false;
+    const list = v as unknown[];
+    const unbounded = max === Number.POSITIVE_INFINITY;
+    if (unbounded && min === 0) return true;
+    for (let i = 0; i < list.length; i++) {
+      if (!check(list[i])) continue;
+      if (++n > max) return false;
+      if (unbounded && n >= min) return true;
+    }
     return n >= min;
   };
 }
@@ -489,8 +496,18 @@ export function containsCheck(check: Check, min: number, max: number): Check {
 /** `uniqueItems` (`v` is an array). */
 export function uniqueCheck(v: unknown): boolean {
   const list = v as unknown[];
-  for (let i = 1; i < list.length; i++) {
-    for (let j = 0; j < i; j++) if (deepEqual(list[i], list[j])) return false;
+  if (list.length < 2) return true;
+  const primitives = new Set<unknown>();
+  const objects: object[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (typeof item === 'object' && item !== null) {
+      if (objects.some((prior) => deepEqual(prior, item))) return false;
+      objects.push(item);
+    } else if (!Number.isNaN(item)) {
+      if (primitives.has(item)) return false;
+      primitives.add(item);
+    }
   }
   return true;
 }

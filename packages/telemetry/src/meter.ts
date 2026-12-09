@@ -1,7 +1,7 @@
-import { type Clock, canonicalJson, type Json } from '@tokenfold/util';
+import { type Clock, canonicalJson, type Json, requireInteger } from '@tokenfold/util';
 import type { Redactor } from './redactor.ts';
 import { storeAttributes } from './span.ts';
-import type { Attributes, MetricRecord, StoredAttributes } from './types.ts';
+import type { Attributes, MetricRecord, StoredAttributes, TelemetryLimits } from './types.ts';
 
 export interface InstrumentOptions {
   readonly unit?: string;
@@ -32,7 +32,8 @@ type Kind = MetricRecord['kind'];
 
 interface Instrument {
   readonly kind: Kind;
-  readonly options: HistogramOptions;
+  readonly unit: string | undefined;
+  readonly description: string | undefined;
   readonly boundaries: readonly number[] | undefined;
 }
 
@@ -56,7 +57,11 @@ export class Meter {
   readonly #clock: Clock;
   readonly #redactor: Redactor;
   readonly #maxAttributes: number;
+  readonly #maxInstruments: number;
+  readonly #maxBoundaries: number;
+  readonly #maxMetadataChars: number;
   readonly #enabled: boolean;
+  readonly #signal: AbortSignal | undefined;
   readonly #instruments = new Map<string, Instrument>();
   #series = new Map<string, Series>();
   #dropped = 0;
@@ -66,26 +71,40 @@ export class Meter {
     clock: Clock;
     redactor: Redactor;
     maxSeries: number;
+    limits?: Pick<
+      TelemetryLimits,
+      'maxMetricInstruments' | 'maxHistogramBoundaries' | 'maxMetricMetadataChars'
+    >;
     maxAttributes: number;
     enabled: boolean;
+    signal?: AbortSignal;
   }) {
     this.#clock = init.clock;
     this.#redactor = init.redactor;
     this.maxSeries = init.maxSeries;
+    const limits = init.limits ?? {};
+    this.#maxInstruments = requireInteger(
+      limits.maxMetricInstruments ?? 1000,
+      'limits.maxMetricInstruments',
+      { min: 1 },
+    );
+    this.#maxBoundaries = requireInteger(
+      limits.maxHistogramBoundaries ?? 128,
+      'limits.maxHistogramBoundaries',
+    );
+    this.#maxMetadataChars = requireInteger(
+      limits.maxMetricMetadataChars ?? 4096,
+      'limits.maxMetricMetadataChars',
+    );
     this.#maxAttributes = init.maxAttributes;
     this.#enabled = init.enabled;
+    this.#signal = init.signal;
   }
 
   counter(name: string, options: InstrumentOptions = {}): Counter {
     this.#register(name, 'counter', options);
     return {
-      add: (value, attributes) => {
-        if (!(value >= 0) || !Number.isFinite(value)) {
-          this.#dropped++;
-          return;
-        }
-        this.#record(name, value, attributes);
-      },
+      add: (value, attributes) => this.#record(name, value, attributes),
     };
   }
 
@@ -114,10 +133,8 @@ export class Meter {
       metrics.push({
         name: series.name,
         kind: instrument.kind,
-        ...(instrument.options.unit === undefined ? {} : { unit: instrument.options.unit }),
-        ...(instrument.options.description === undefined
-          ? {}
-          : { description: instrument.options.description }),
+        ...(instrument.unit === undefined ? {} : { unit: instrument.unit }),
+        ...(instrument.description === undefined ? {} : { description: instrument.description }),
         startMs: series.startMs,
         endMs: Math.max(series.startMs, now),
         attributes: series.attributes,
@@ -146,21 +163,43 @@ export class Meter {
         throw new TypeError(`Metric ${name} is already a ${existing.kind}.`);
       return;
     }
+    if (this.#instruments.size >= this.#maxInstruments) return;
+    const { unit, description } = options;
+    for (const value of [unit, description]) {
+      if (value === undefined) continue;
+      if (typeof value !== 'string')
+        throw new TypeError('Metric units and descriptions must be strings.');
+      if (value.length > this.#maxMetadataChars)
+        throw new RangeError('Metric unit or description exceeds limits.maxMetricMetadataChars.');
+    }
     let boundaries: readonly number[] | undefined;
     if (kind === 'histogram') {
-      boundaries = [...(options.boundaries ?? DEFAULT_BOUNDARIES)];
-      for (let i = 0; i < boundaries.length; i++) {
-        if (!Number.isFinite(boundaries[i]) || (i > 0 && boundaries[i]! <= boundaries[i - 1]!)) {
+      const bounds = options.boundaries ?? DEFAULT_BOUNDARIES;
+      if (!Array.isArray(bounds)) throw new TypeError('Histogram boundaries must be an array.');
+      const count = bounds.length;
+      if (count > this.#maxBoundaries)
+        throw new RangeError('Histogram boundaries exceed limits.maxHistogramBoundaries.');
+      const copy: number[] = [];
+      for (let i = 0; i < count; i++) {
+        const bound: number = bounds[i];
+        if (!Number.isFinite(bound) || (i > 0 && bound <= copy[i - 1]!)) {
           throw new RangeError(`Histogram ${name} boundaries must be finite and ascending.`);
         }
+        copy.push(bound);
       }
+      boundaries = Object.freeze(copy);
     }
-    this.#instruments.set(name, { kind, options, boundaries });
+    this.#instruments.set(name, { kind, unit, description, boundaries });
   }
 
   #record(name: string, value: number, attributes: Attributes | undefined): void {
-    if (!this.#enabled) return;
-    if (!Number.isFinite(value)) {
+    if (!this.#enabled || this.#signal?.aborted) return;
+    const instrument = this.#instruments.get(name);
+    if (
+      instrument === undefined ||
+      !Number.isFinite(value) ||
+      (value < 0 && instrument.kind === 'counter')
+    ) {
       this.#dropped++;
       return;
     }
@@ -173,7 +212,6 @@ export class Meter {
         this.#dropped++;
         return;
       }
-      const instrument = this.#instruments.get(name)!;
       series = {
         name,
         attributes: stored,
@@ -194,7 +232,7 @@ export class Meter {
     series.min = Math.min(series.min, value);
     series.max = Math.max(series.max, value);
     if (series.counts !== undefined) {
-      const bounds = this.#instruments.get(name)!.boundaries!;
+      const bounds = instrument.boundaries!;
       // A value equal to a bound belongs to that bound's bucket (OpenTelemetry: upper bound inclusive).
       let bucket = bounds.findIndex((bound) => value <= bound);
       if (bucket < 0) bucket = bounds.length;

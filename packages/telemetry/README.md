@@ -45,6 +45,10 @@ latency.record(42, { route: '/chat' });
 ```
 
 Measurements are aggregated per attribute set between flushes and exported with delta temporality.
+A meter retains up to `limits.maxMetricInstruments` distinct instrument names (default 1,000) across
+flushes. Measurements for additional names count toward `droppedMetrics`. At registration,
+histograms allow up to `limits.maxHistogramBoundaries` boundaries (default 128), and each unit and
+description allows up to `limits.maxMetricMetadataChars` characters (default 4,096).
 A counter refuses negative values.
 
 ## Safe by default
@@ -55,7 +59,7 @@ A counter refuses negative values.
 | Content | Message and tool-argument attributes (`gen_ai.input.messages` and the like) are dropped unless `new Redactor({ content: true })` |
 | Size | Strings are clipped (4,096 characters), arrays shortened (128), attributes per span (128), events (128) and links (32) capped, and the drop counts recorded |
 | Memory | At most 10,000 finished spans wait for a flush; the oldest are dropped and counted. At most 1,000 metric series. A background flush starts at 512 waiting spans |
-| Failures | A sink that throws or rejects goes to `onError` and never reaches your code |
+| Failures | Sink and sampler failures go to `onError`. If sampling throws, the span is unsampled and the application callback still runs |
 
 ## Sampling
 

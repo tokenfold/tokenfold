@@ -2,7 +2,7 @@
 // engines of felix (the VM bridge) and pi (the seeded clock and randomness); see the README.
 
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from '@tokenfold/runtime';
-import { type Json, requireInteger, TokenfoldError } from '@tokenfold/util';
+import { type Json, requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
 import { type JSValueHandle, QuickJS } from 'quickjs-wasi';
 
 /** A script's own failure, as `Name: message (line L:C)`. */
@@ -161,37 +161,71 @@ export class QuickJsEngine implements ScriptEngine {
   }
 
   async run(script: string, host: ScriptHost, options: ScriptRunOptions): Promise<Json> {
-    const { deadline, signal } = options;
-    signal.throwIfAborted();
-    const module = await this.#module();
-    signal.throwIfAborted();
-
-    // Ends a script that waits on a tool call, where the VM is not running and nothing polls it.
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    const ended = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(
-        () => reject(new ScriptError('The script ran past its deadline.')),
-        Math.max(0, deadline - Date.now()),
+    const { deadline } = options;
+    if (!Number.isFinite(deadline)) throw new RangeError('deadline must be finite.');
+    const finished = new AbortController();
+    const signal = AbortSignal.any([options.signal, finished.signal]);
+    const checkActive = (): void => {
+      signal.throwIfAborted();
+      if (Date.now() >= deadline) throw new ScriptError('The script ran past its deadline.');
+    };
+    checkActive();
+    const ended = new SystemClock().sleep(Math.max(0, deadline - Date.now()), signal).then(() => {
+      throw new ScriptError('The script ran past its deadline.');
+    });
+    let closed = false;
+    let vm: QuickJS | undefined;
+    try {
+      const module = await Promise.race([this.#module(), ended]);
+      checkActive();
+      const clock: VirtualClock | undefined =
+        options.seed === undefined
+          ? undefined
+          : {
+              creating: true,
+              startedAt: options.startedAt ?? Date.now(),
+              seed: options.seed >>> 0,
+            };
+      const creating = QuickJS.create({
+        wasm: module,
+        memoryLimit: this.memoryLimitBytes,
+        maxStackSize: this.maxStackBytes,
+        interruptHandler: () => signal.aborted || Date.now() >= deadline,
+        wasi: (clock === undefined ? discardOutput : seededWasi(clock)) as never,
+      }).then((created) => {
+        if (closed) created.dispose();
+        else vm = created;
+        return created;
+      });
+      const active = await Promise.race([creating, ended]);
+      checkActive();
+      if (clock !== undefined) clock.creating = false;
+      const result = await this.#execute(
+        active,
+        script,
+        host,
+        { signal, deadline },
+        ended,
+        checkActive,
       );
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-    ended.catch(() => undefined);
+      checkActive();
+      return result;
+    } finally {
+      closed = true;
+      finished.abort();
+      vm?.dispose();
+    }
+  }
 
-    const clock: VirtualClock | undefined =
-      options.seed === undefined
-        ? undefined
-        : { creating: true, startedAt: options.startedAt ?? Date.now(), seed: options.seed >>> 0 };
-    const vm = await QuickJS.create({
-      wasm: module,
-      memoryLimit: this.memoryLimitBytes,
-      maxStackSize: this.maxStackBytes,
-      interruptHandler: () => signal.aborted || Date.now() >= deadline,
-      wasi: (clock === undefined ? discardOutput : seededWasi(clock)) as never,
-    });
-    if (clock !== undefined) clock.creating = false;
-
+  async #execute(
+    vm: QuickJS,
+    script: string,
+    host: ScriptHost,
+    options: ScriptRunOptions,
+    ended: Promise<never>,
+    checkActive: () => void,
+  ): Promise<Json> {
+    const { signal, deadline } = options;
     let alive = true;
     let inFlight = 0;
     let running: JSValueHandle | undefined;
@@ -217,25 +251,32 @@ export class QuickJsEngine implements ScriptEngine {
     const deferred = (work: () => Promise<unknown>): JSValueHandle => {
       const promise = vm.newPromise();
       inFlight++;
-      work().then(
-        (value) => {
-          inFlight--;
-          if (!alive) return;
-          promise.resolve(vm.hostToHandle(toJson(value)));
-          drain();
-        },
-        (error: unknown) => {
-          inFlight--;
-          if (!alive) return;
-          promise.reject(vm.newError(error instanceof Error ? error.message : String(error)));
-          drain();
-        },
-      );
+      work()
+        .then(
+          (value) => {
+            inFlight--;
+            if (!alive) return;
+            checkActive();
+            vm.hostToHandle(toJson(value)).consume((handle) => promise.resolve(handle));
+            drain();
+          },
+          (error: unknown) => {
+            inFlight--;
+            if (!alive) return;
+            checkActive();
+            vm.newError(error instanceof Error ? error.message : String(error)).consume((handle) =>
+              promise.reject(handle),
+            );
+            drain();
+          },
+        )
+        .catch(fail);
       return promise.handle;
     };
     const callTool = (name: string, argument: JSValueHandle | undefined): JSValueHandle =>
-      deferred(() => {
+      deferred(async () => {
         const input = argument === undefined ? {} : toJson(vm.dump(argument));
+        checkActive();
         return host.call(name, input, signal);
       });
 
@@ -244,18 +285,21 @@ export class QuickJsEngine implements ScriptEngine {
       if (++prints > this.maxPrints)
         throw new Error(`The script printed more than ${this.maxPrints} times.`);
       const dumped = values.map((v) => vm.dump(v));
-      host.print(
+      const output =
         dumped.length === 1
           ? dumped[0]
-          : dumped.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' '),
-      );
+          : dumped.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' ');
+      checkActive();
+      host.print(output);
       return vm.undefined;
     };
 
     try {
       const tools = vm.newObject();
-      for (const name of host.tools) {
-        const fn = vm.newFunction(name, (argument?: JSValueHandle) => callTool(name, argument));
+      for (const [index, name] of host.tools.entries()) {
+        const fn = vm.newFunction(`tool:${index}`, (argument?: JSValueHandle) =>
+          callTool(name, argument),
+        );
         vm.setProp(tools, name, fn);
         fn.dispose();
       }
@@ -280,7 +324,6 @@ export class QuickJsEngine implements ScriptEngine {
       running = promise;
       drain();
       const result = await Promise.race([vm.resolvePromise(promise), broken, ended]);
-      promise.dispose();
       if ('error' in result)
         throw new ScriptError(describe(result.error.consume((h) => vm.dump(h))));
       return result.value.consume((h) => toJson(vm.dump(h)));
@@ -292,9 +335,7 @@ export class QuickJsEngine implements ScriptEngine {
       throw new ScriptError(describe(error), { cause: error });
     } finally {
       alive = false;
-      clearTimeout(timer);
-      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
-      vm.dispose();
+      running?.dispose();
     }
   }
 

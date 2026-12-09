@@ -74,6 +74,7 @@ export class EnforcerToolPolicy {
   ): Promise<ToolPolicyDecision> {
     const result = await this.#enforcer.enforce(this.#map(call, principal), {
       args: call.input,
+      ...(principal === undefined ? {} : { principal }),
       signal,
     });
     const decisionId = result.decision.id;

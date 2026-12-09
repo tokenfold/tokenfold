@@ -67,6 +67,7 @@ export interface HarnessOptions {
 type Input = string | UserMessage;
 
 interface Task {
+  readonly onAbort: () => void;
   readonly input: Input | undefined;
   readonly signal: AbortSignal | undefined;
   readonly resolve: (result: RunResult) => void;
@@ -170,7 +171,7 @@ export class Harness {
 
   /** Stops the running prompt and cancels queued follow-ups. */
   stop(reason: unknown = new TokenfoldError('stopped', 'Stopped.')): void {
-    for (const task of this.#pending.splice(0)) task.reject(reason);
+    this.#rejectPending(reason);
     this.#active?.abort(reason);
   }
 
@@ -193,15 +194,31 @@ export class Harness {
       return Promise.reject(new TokenfoldError('queue_full', 'Too many prompts are waiting.'));
     }
     const { promise, resolve, reject } = Promise.withResolvers<RunResult>();
-    this.#pending.push({ input, signal, resolve, reject });
+    const onAbort = (): void => {
+      const index = this.#pending.indexOf(task);
+      if (index < 0) return;
+      this.#pending.splice(index, 1);
+      reject(signal?.reason);
+    };
+    const task: Task = { input, signal, resolve, reject, onAbort };
+    this.#pending.push(task);
+    signal?.addEventListener('abort', onAbort, { once: true });
     this.#drain();
     return promise;
+  }
+
+  #rejectPending(reason: unknown): void {
+    for (const task of this.#pending.splice(0)) {
+      task.signal?.removeEventListener('abort', task.onAbort);
+      task.reject(reason);
+    }
   }
 
   #drain(): void {
     if (this.#active !== undefined || this.#closed) return;
     const task = this.#pending.shift();
     if (task === undefined) return;
+    task.signal?.removeEventListener('abort', task.onAbort);
     if (task.signal?.aborted) {
       task.reject(task.signal.reason);
       this.#drain();
@@ -228,7 +245,7 @@ export class Harness {
       (error: unknown) => {
         settle();
         // A failed prompt leaves the conversation in a state later prompts should not build on blindly.
-        for (const next of this.#pending.splice(0)) next.reject(error);
+        this.#rejectPending(error);
         task.reject(error);
       },
     );

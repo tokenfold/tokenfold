@@ -3,12 +3,18 @@ import {
   ContextOverflowError,
   type Message,
   type Model,
+  type ModelEvent,
   type ModelRequest,
   ProviderError,
   type ToolSpec,
   type Usage,
 } from '@tokenfold/ai';
-import type { BudgetTracker, EventDispatcher, Transcript } from './support.ts';
+import {
+  type BudgetTracker,
+  type EventDispatcher,
+  raceSignal,
+  type Transcript,
+} from './support.ts';
 import type { ContextPreparer, OverflowRecovery } from './types.ts';
 
 export interface TurnRunnerOptions {
@@ -49,13 +55,14 @@ export class TurnRunner {
       let partial = '';
       let reported: Usage | undefined;
       try {
-        for await (const event of this.#o.model.stream({
+        for await (const event of this.#events({
           ...this.#o.request,
           ...(system === undefined ? {} : { system }),
           messages: visible,
           ...(tools.length > 0 ? { tools } : {}),
           signal,
         })) {
+          signal.throwIfAborted();
           switch (event.type) {
             case 'text':
               streamed = true;
@@ -63,6 +70,7 @@ export class TurnRunner {
               await events.emit({ type: 'text', turn, text: event.text });
               break;
             case 'reasoning':
+              streamed = true;
               await events.emit({ type: 'reasoning', turn, text: event.text });
               break;
             case 'tool_call_delta':
@@ -80,9 +88,10 @@ export class TurnRunner {
               reported = event.usage;
               break;
             case 'done':
+              reported = event.usage ?? reported;
               return {
                 message: event.message,
-                ...(event.usage === undefined ? {} : { usage: event.usage }),
+                ...(reported === undefined ? {} : { usage: reported }),
               };
           }
         }
@@ -98,7 +107,7 @@ export class TurnRunner {
       } catch (error) {
         // The provider counted this turn's input even though it never completed.
         if (reported !== undefined) budget.add(reported);
-        if (partial.trim() !== '' && (signal.aborted || error instanceof ProviderError)) {
+        if (partial.trim() !== '') {
           const interrupted: AssistantMessage = {
             role: 'assistant',
             content: [{ type: 'text', text: partial }],
@@ -121,8 +130,8 @@ export class TurnRunner {
           throw error;
         }
         recovered = true;
-        const smaller = await this.#o.overflow.recover(
-          structuredClone(transcript.messages),
+        const smaller = await raceSignal(
+          this.#o.overflow.recover(structuredClone(transcript.messages), signal),
           signal,
         );
         signal.throwIfAborted();
@@ -133,11 +142,43 @@ export class TurnRunner {
     }
   }
 
+  async *#events(request: ModelRequest): AsyncGenerator<ModelEvent> {
+    const { signal } = request;
+    signal.throwIfAborted();
+    const iterator = this.#o.model.stream(request)[Symbol.asyncIterator]();
+    let finished = false;
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const next = await raceSignal(iterator.next(), signal);
+        signal.throwIfAborted();
+        if (next.done) {
+          finished = true;
+          return;
+        }
+        yield next.value;
+      }
+    } finally {
+      if (!finished && iterator.return) {
+        try {
+          const closing = iterator.return();
+          if (signal.aborted) void closing.catch(() => undefined);
+          else await raceSignal(closing, signal);
+        } catch {
+          signal.throwIfAborted();
+        }
+      }
+    }
+  }
+
   async #prepare(): Promise<readonly Message[]> {
     const { context, transcript, signal } = this.#o;
     // A snapshot: the transcript keeps growing while a provider may still read its request.
     if (context === undefined) return [...transcript.messages];
-    const prepared = await context.prepare(structuredClone(transcript.messages), signal);
+    const prepared = await raceSignal(
+      context.prepare(structuredClone(transcript.messages), signal),
+      signal,
+    );
     signal.throwIfAborted();
     return prepared;
   }
