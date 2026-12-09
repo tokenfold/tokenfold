@@ -639,28 +639,29 @@ export class McpClient {
     const id: RequestId = this.#nextId++;
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     const timeout = AbortSignal.timeout(timeoutMs);
-    const signal =
-      options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+    const signal = AbortSignal.any([this.#openSignal(options.signal), timeout]);
     const request = this.#envelope(id, method, params, era, options.onProgress !== undefined);
     try {
+      signal.throwIfAborted();
       const replies = await this.#transport.send(request, {
         signal,
         headers: this.#headers(era, method, options.name),
       });
       for await (const message of replies) {
+        signal.throwIfAborted();
         if (isReply(message, id)) {
           if ('error' in message) throw rpcError(message.error);
           return message.result;
         }
         this.#handle(message, id, options, signal);
       }
+      throw new McpProtocolError(`${method} ended without a reply.`);
     } catch (error) {
-      if (timeout.aborted && !(options.signal?.aborted ?? false))
+      if (timeout.aborted && signal.reason === timeout.reason)
         throw new McpTimeoutError(method, timeoutMs);
+      signal.throwIfAborted();
       throw error;
     }
-    signal.throwIfAborted();
-    throw new McpProtocolError(`${method} ended without a reply.`);
   }
 
   /** Handles a message that is not the awaited reply: progress, list changes, server requests. */

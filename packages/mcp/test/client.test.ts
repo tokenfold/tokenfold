@@ -375,6 +375,62 @@ describe('McpClient against a legacy server', () => {
     await assert.rejects(small.listTools(), McpProtocolError);
   });
 
+  it('cancels a stalled HTTP reply when the client closes', async () => {
+    const server = new FakeLegacyServer();
+    const reading = Promise.withResolvers<void>();
+    let cancelled = false;
+    const client = new McpClient({
+      era: 'legacy',
+      transport: new StreamableHttpTransport({
+        url: URL_,
+        fetch: (input, init) => {
+          if (typeof init?.body === 'string' && JSON.parse(init.body).method === 'tools/list') {
+            const body = new ReadableStream<Uint8Array>(
+              {
+                pull: () => reading.resolve(),
+                cancel() {
+                  cancelled = true;
+                },
+              },
+              { highWaterMark: 0 },
+            );
+            return Promise.resolve(
+              new Response(body, { headers: { 'content-type': 'application/json' } }),
+            );
+          }
+          return server.fetch(input, init);
+        },
+      }),
+    });
+    const listing = client.listTools();
+    await reading.promise;
+    const rejected = assert.rejects(listing, /client is closed/);
+    await client.close();
+    await rejected;
+    assert.equal(cancelled, true);
+  });
+
+  it('aborts an active request on close and discards a late transport reply', async () => {
+    const server = new FakeLegacyServer();
+    const transport = new StreamableHttpTransport({ url: URL_, fetch: server.fetch });
+    const client = new McpClient({ transport, era: 'legacy' });
+    await client.connect();
+    const started = Promise.withResolvers<AbortSignal>();
+    const resume = Promise.withResolvers<void>();
+    transport.send = async (message, { signal }) => {
+      assert.ok('id' in message && message.id !== null);
+      started.resolve(signal);
+      await resume.promise;
+      return [{ jsonrpc: '2.0', id: message.id, result: { tools: [] } }];
+    };
+    const listing = client.listTools();
+    const pending = await started.promise;
+    await client.close();
+    resume.resolve();
+    await assert.rejects(listing, /client is closed/);
+    assert.equal(pending.aborted, true);
+  });
+
   it('times out a request that gets no reply', async () => {
     const server = new FakeLegacyServer();
     const client = new McpClient({
