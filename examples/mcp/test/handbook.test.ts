@@ -125,6 +125,31 @@ describe('MCP handbook example', () => {
     }
   });
 
+  it('bounds the number and length of errors retained by a watch', async () => {
+    const server = new HandbookServer({});
+    await using client = connect(server);
+    const cache = new HandbookCache(client, { maxErrors: 2, maxErrorChars: 10 });
+    const stop = new AbortController();
+    let reads = 0;
+    client.listResources = async () => {
+      throw new Error(`failure${++reads}: details`);
+    };
+    const watching = cache.watch([], stop.signal);
+    try {
+      await until(() => reads === 1, 'the initial failed refresh');
+      for (const n of [2, 3]) {
+        server.edit(`page${n}`, 'text');
+        await until(() => reads === n, 'the next failed refresh');
+      }
+      await cache.settled();
+      assert.deepEqual(cache.errors, ['failure2:…', 'failure3:…']);
+    } finally {
+      stop.abort();
+      await watching;
+      await server.close();
+    }
+  });
+
   it('validates its page limit', () => {
     const server = new HandbookServer({});
     assert.throws(() => new HandbookCache(connect(server), { maxPages: 0 }), RangeError);

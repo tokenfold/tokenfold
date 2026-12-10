@@ -2,8 +2,7 @@
 // a page that changes is read again, and a change to the list reloads it.
 
 import type { McpClient, McpResourceContents } from '@tokenfold/mcp';
-
-import { Semaphore } from '@tokenfold/util';
+import { clip, requireInteger, Semaphore } from '@tokenfold/util';
 
 export class HandbookCache {
   readonly #client: McpClient;
@@ -11,11 +10,20 @@ export class HandbookCache {
   #pages = new Map<string, string>();
   readonly #pending = new Set<Promise<void>>();
   readonly #maxPages: number;
+  readonly #maxErrors: number;
+  readonly #maxErrorChars: number;
   /** Refreshes that failed, kept for display; the cache keeps the last good copy. */
   readonly errors: string[] = [];
 
-  constructor(client: McpClient, options: { maxPages?: number } = {}) {
+  constructor(
+    client: McpClient,
+    options: { maxPages?: number; maxErrors?: number; maxErrorChars?: number } = {},
+  ) {
     this.#client = client;
+    this.#maxErrors = requireInteger(options.maxErrors ?? 100, 'maxErrors');
+    this.#maxErrorChars = requireInteger(options.maxErrorChars ?? 1024, 'maxErrorChars', {
+      min: 1,
+    });
     this.#maxPages = options.maxPages ?? 100;
     if (!Number.isSafeInteger(this.#maxPages) || this.#maxPages < 1)
       throw new RangeError('maxPages must be a positive integer.');
@@ -81,7 +89,15 @@ export class HandbookCache {
 
   #track(work: Promise<void>): void {
     const tracked = work.catch((error: unknown) => {
-      this.errors.push(error instanceof Error ? error.message : String(error));
+      if (this.#maxErrors === 0) return;
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === 'string'
+            ? error
+            : 'Refresh failed.';
+      if (this.errors.length >= this.#maxErrors) this.errors.shift();
+      this.errors.push(clip(message, this.#maxErrorChars));
     });
     this.#pending.add(tracked);
     void tracked.finally(() => this.#pending.delete(tracked));
