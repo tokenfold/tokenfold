@@ -66,6 +66,65 @@ describe('MCP handbook example', () => {
     await server.close();
   });
 
+  it('preserves the last complete snapshot when a later page read fails', async () => {
+    const server = new HandbookServer({ refunds: 'old', shipping: 'original' });
+    await using client = connect(server);
+    try {
+      const cache = new HandbookCache(client);
+      await cache.load();
+      const previous = cache.pages();
+      server.edit('refunds', 'new');
+      const read = client.readResource.bind(client);
+      client.readResource = async (uri, options) => {
+        if (uri === pageUri('shipping')) throw new Error('unavailable');
+        return read(uri, options);
+      };
+      await assert.rejects(cache.load(), /unavailable/);
+      assert.deepEqual(cache.pages(), previous);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps overlapping refreshes in order and skips cancelled queued reads', async () => {
+    const server = new HandbookServer({ refunds: 'original' });
+    await using client = connect(server);
+    const release = Promise.withResolvers<void>();
+    try {
+      const cache = new HandbookCache(client);
+      const started = Promise.withResolvers<void>();
+      const read = client.readResource.bind(client);
+      let reads = 0;
+      client.readResource = async (uri, options) => {
+        const first = ++reads === 1;
+        const contents = await read(uri, options);
+        if (first) {
+          started.resolve();
+          await release.promise;
+        }
+        return contents;
+      };
+      const first = cache.load();
+      await started.promise;
+      server.edit('refunds', 'updated');
+      const stop = new AbortController();
+      const skipped = cache.load(stop.signal);
+      const second = cache.load();
+      stop.abort();
+      await assert.rejects(skipped, (reason) => reason === stop.signal.reason);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const readsBeforeRelease = reads;
+      release.resolve();
+      await Promise.all([first, second]);
+      assert.equal(readsBeforeRelease, 1);
+      assert.equal(reads, 2);
+      assert.equal(cache.pages().get(pageUri('refunds')), 'updated');
+    } finally {
+      release.resolve();
+      await server.close();
+    }
+  });
+
   it('validates its page limit', () => {
     const server = new HandbookServer({});
     assert.throws(() => new HandbookCache(connect(server), { maxPages: 0 }), RangeError);

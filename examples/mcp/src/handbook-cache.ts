@@ -3,9 +3,12 @@
 
 import type { McpClient, McpResourceContents } from '@tokenfold/mcp';
 
+import { Semaphore } from '@tokenfold/util';
+
 export class HandbookCache {
   readonly #client: McpClient;
-  readonly #pages = new Map<string, string>();
+  readonly #refreshes = new Semaphore({ limit: 1 });
+  #pages = new Map<string, string>();
   readonly #pending = new Set<Promise<void>>();
   readonly #maxPages: number;
   /** Refreshes that failed, kept for display; the cache keeps the last good copy. */
@@ -25,12 +28,17 @@ export class HandbookCache {
 
   /** Lists the server's pages and reads each one. */
   async load(signal?: AbortSignal): Promise<void> {
-    const listed = await this.#client.listResources(signal);
-    if (listed.length > this.#maxPages)
-      throw new RangeError(`The handbook lists more than ${this.#maxPages} pages.`);
-    const uris = new Set(listed.map((r) => r.uri));
-    for (const uri of this.#pages.keys()) if (!uris.has(uri)) this.#pages.delete(uri);
-    for (const uri of uris) await this.#read(uri, signal);
+    await this.#refreshes.run(async () => {
+      const listed = await this.#client.listResources(signal);
+      if (listed.length > this.#maxPages)
+        throw new RangeError(`The handbook lists more than ${this.#maxPages} pages.`);
+      const next = new Map<string, string>();
+      for (const { uri } of listed) {
+        if (!next.has(uri)) next.set(uri, await this.#read(uri, signal));
+      }
+      signal?.throwIfAborted();
+      this.#pages = next;
+    }, signal);
   }
 
   /**
@@ -43,7 +51,14 @@ export class HandbookCache {
    */
   watch(resources: readonly string[], signal: AbortSignal): Promise<string> {
     const stopUpdates = this.#client.onResourceUpdated((uri) =>
-      this.#track(this.#read(uri, signal)),
+      this.#track(
+        this.#refreshes.run(async () => {
+          if (!this.#pages.has(uri)) return;
+          const text = await this.#read(uri, signal);
+          signal.throwIfAborted();
+          this.#pages.set(uri, text);
+        }, signal),
+      ),
     );
     const stopChanges = this.#client.onResourcesChanged(() => this.#track(this.load(signal)));
     return this.#client
@@ -59,9 +74,9 @@ export class HandbookCache {
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
   }
 
-  async #read(uri: string, signal?: AbortSignal): Promise<void> {
+  async #read(uri: string, signal?: AbortSignal): Promise<string> {
     const contents = await this.#client.readResource(uri, signal === undefined ? {} : { signal });
-    this.#pages.set(uri, contents.map(textOf).join('\n'));
+    return contents.map(textOf).join('\n');
   }
 
   #track(work: Promise<void>): void {
