@@ -146,6 +146,9 @@ importers:
       '@tokenfold/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../../packages/util
 
   packages/agent:
     dependencies:
