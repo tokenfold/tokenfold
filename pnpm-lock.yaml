@@ -18,6 +18,9 @@ catalogs:
     esbuild:
       specifier: 0.28.2
       version: 0.28.2
+    playwright-core:
+      specifier: 1.65.2
+      version: 1.65.2
     quickjs-wasi:
       specifier: 3.7.0
       version: 3.7.0
@@ -41,6 +44,9 @@ importers:
       esbuild:
         specifier: 'catalog:'
         version: 0.28.2
+      playwright-core:
+        specifier: 'catalog:'
+        version: 1.65.2
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
@@ -676,6 +682,11 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
+  playwright-core@1.65.2:
+    resolution: {integrity: sha512-aHu9F46Mx5ha9iiB+VLZMUUtex3PBw4am9MHptc0IXaJhz++6YXsH96eEyThwCwMkIUiB8TdZcwXqnb3xKDzmA==}
+    engines: {node: '>=20'}
+    hasBin: true
+
   quickjs-wasi@3.7.0:
     resolution: {integrity: sha512-6nOShBtCglrQL6yH+hptIfEdA1WlSmvY/Mm5Ypn9IvtsaDsrYIg8x+xoIXQt02w66a0f1eLTAj1lhfgAbJ4WVw==}
 
@@ -934,6 +945,8 @@ snapshots:
       '@esbuild/win32-arm64': 0.28.2
       '@esbuild/win32-ia32': 0.28.2
       '@esbuild/win32-x64': 0.28.2
+
+  playwright-core@1.65.2: {}
 
   quickjs-wasi@3.7.0: {}
 

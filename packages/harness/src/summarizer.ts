@@ -67,18 +67,17 @@ export class Summarizer {
     signal: AbortSignal,
     focus?: string,
   ): Promise<string> {
+    signal.throwIfAborted();
     const asked = focus?.trim();
     if (asked !== undefined && asked.length > MAX_FOCUS_CHARS) {
       throw new RangeError(`A summary focus may be at most ${MAX_FOCUS_CHARS} characters.`);
     }
     let summary = previous;
-    const chunks = this.#chunks(messages);
-    for (const [index, chunk] of chunks.entries()) {
+    for (const chunk of this.#chunks(messages)) {
       const request = [
         summary === undefined
           ? ''
           : `An earlier summary exists. Update it with the new transcript; keep still-relevant details.\n<previous-summary>\n${neutralize(summary)}\n</previous-summary>`,
-        chunks.length > 1 ? `This transcript is part ${index + 1} of ${chunks.length}.` : '',
         `<transcript>\n${chunk}\n</transcript>`,
         asked
           ? `The person asked the summary to focus on this; keep the sections and give it most of the detail:\n<focus>\n${neutralize(asked)}\n</focus>`
@@ -112,18 +111,16 @@ export class Summarizer {
   }
 
   /** The transcript in parts of at most `maxTranscriptChars`, split between messages. */
-  #chunks(messages: readonly Message[]): string[] {
-    const chunks: string[] = [];
+  *#chunks(messages: readonly Message[]): Generator<string> {
     let current = '';
     for (const message of messages) {
       const text = clipMiddle(neutralize(render(message)), this.maxTranscriptChars);
       if (current !== '' && current.length + 2 + text.length > this.maxTranscriptChars) {
-        chunks.push(current);
+        yield current;
         current = '';
       }
       current = current === '' ? text : `${current}\n\n${text}`;
     }
-    chunks.push(current);
-    return chunks;
+    yield current;
   }
 }

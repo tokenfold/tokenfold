@@ -2,9 +2,29 @@ import type { Digest } from '@tokenfold/util';
 import { withArguments } from './arguments.ts';
 import type { Activation, FileDigests, Frontmatter, SkillMeta } from './types.ts';
 
-export const SKILL_NAME: RegExp = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-export const MAX_NAME_CHARS = 64;
-export const MAX_DESCRIPTION_CHARS = 1024;
+const SKILL_NAME: RegExp = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_NAME_CHARS = 64;
+const MAX_DESCRIPTION_CHARS = 1024;
+export const ACTIVATION_REQUIREMENT = 'activation must be model, manual or always.';
+export const DESCRIPTION_REQUIREMENT: string = `Expected a non-blank description of at most ${MAX_DESCRIPTION_CHARS} characters.`;
+export const NAME_REQUIREMENT: string = `Use lowercase letters, digits and single hyphens (max ${MAX_NAME_CHARS} characters).`;
+
+export function validSkillName(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_NAME_CHARS && SKILL_NAME.test(value);
+}
+
+export function validActivation(value: unknown): value is Activation {
+  return value === 'model' || value === 'manual' || value === 'always';
+}
+
+export function descriptionProblem(
+  value: unknown,
+): 'missing_description' | 'description_too_long' | undefined {
+  if (typeof value !== 'string' || !value.trim()) return 'missing_description';
+  if (value.length > MAX_DESCRIPTION_CHARS) return 'description_too_long';
+  return undefined;
+}
+
 /** A single-file skill's file name: one path segment ending in `.md`. */
 export const SKILL_FILE: RegExp = /^[A-Za-z0-9._-]{1,125}\.md$/;
 
@@ -38,42 +58,34 @@ export class Skill implements SkillMeta {
   readonly digest: Digest;
   readonly #body: string;
 
-  constructor(init: SkillInit) {
-    if (
-      typeof init.name !== 'string' ||
-      !SKILL_NAME.test(init.name) ||
-      init.name.length > MAX_NAME_CHARS
-    ) {
-      throw new TypeError(
-        `Invalid skill name ${JSON.stringify(init.name)}: lowercase letters, digits and single hyphens, at most ${MAX_NAME_CHARS}.`,
-      );
+  constructor({
+    name,
+    description,
+    activation,
+    files,
+    fields,
+    dir,
+    entry = 'SKILL.md',
+    digest,
+    body,
+  }: SkillInit) {
+    if (!validSkillName(name)) throw new TypeError(NAME_REQUIREMENT);
+    if (descriptionProblem(description)) {
+      throw new TypeError(DESCRIPTION_REQUIREMENT);
     }
-    if (
-      typeof init.description !== 'string' ||
-      init.description.trim() === '' ||
-      init.description.length > MAX_DESCRIPTION_CHARS
-    ) {
-      throw new TypeError(
-        `Skill ${init.name} needs a description of at most ${MAX_DESCRIPTION_CHARS} characters.`,
-      );
-    }
-    if (!['model', 'manual', 'always'].includes(init.activation))
-      throw new TypeError(`Skill ${init.name} has an invalid activation.`);
-    const entry = init.entry ?? 'SKILL.md';
-    if (!SKILL_FILE.test(entry)) throw new TypeError(`Skill ${init.name} has an invalid entry.`);
-    if (!init.files.has(entry)) throw new TypeError(`Skill ${init.name} has no ${entry} digest.`);
-    this.name = init.name;
-    this.description = init.description;
-    this.activation = init.activation;
-    this.fields = Object.freeze(structuredClone(init.fields));
-    for (const value of Object.values(this.fields)) {
-      if (typeof value === 'object' && value !== null) Object.freeze(value);
-    }
-    this.dir = init.dir;
+    if (!validActivation(activation)) throw new TypeError(ACTIVATION_REQUIREMENT);
+    if (!SKILL_FILE.test(entry)) throw new TypeError(`Skill ${name} has an invalid entry.`);
+    this.#files = new Map(files);
+    if (!this.#files.has(entry)) throw new TypeError(`Skill ${name} has no ${entry} digest.`);
+    this.name = name;
+    this.description = description;
+    this.activation = activation;
+    this.fields = Object.freeze(structuredClone(fields));
+    for (const value of Object.values(this.fields)) Object.freeze(value);
+    this.dir = dir;
     this.entry = entry;
-    this.#files = new Map(init.files);
-    this.digest = init.digest;
-    this.#body = init.body;
+    this.digest = digest;
+    this.#body = body;
     if (new.target === Skill) Object.freeze(this);
   }
 

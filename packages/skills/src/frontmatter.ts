@@ -314,11 +314,7 @@ function isBlank(line: Line): boolean {
 /** Index of the colon that ends a key (followed by a space or the end), outside quotes. */
 function keyEnd(text: string): number {
   if (text.startsWith('"') || text.startsWith("'")) return -1;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === ':' && (i + 1 === text.length || text[i + 1] === ' ' || text[i + 1] === '\t'))
-      return i;
-  }
-  return -1;
+  return text.search(/:(?=[ \t]|$)/);
 }
 
 /** Drops a ` # comment` after a value, outside quotes. */
@@ -394,9 +390,7 @@ function splitFlow(inner: string, line: number): string[] {
   }
   if (quote !== undefined)
     throw new YamlProblem('invalid_value', 'An unclosed quote in a flow list.', line);
-  if (current.trim() !== '') items.push(current.trim());
-  else if (items.length > 0)
-    throw new YamlProblem('invalid_value', 'An empty item in a flow list.', line);
+  if (items.length || current.trim()) items.push(current.trim());
   if (items.some((item) => item === ''))
     throw new YamlProblem('invalid_value', 'An empty item in a flow list.', line);
   return items;

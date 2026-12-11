@@ -1,5 +1,6 @@
 import { type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
-import { requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
+import { requireInteger, requireOneOf, SystemClock, TokenfoldError } from '@tokenfold/util';
+import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import { BudgetTracker, EventDispatcher, limitText, raceSignal, Transcript } from './support.ts';
 import { ToolExecutor } from './tool-executor.ts';
 import { ToolRegistry } from './tools.ts';
@@ -7,6 +8,7 @@ import { TurnRunner } from './turn-runner.ts';
 import type {
   AgentEvent,
   AgentOptions,
+  Checkpointer,
   EndReason,
   LimitKind,
   RunInput,
@@ -24,6 +26,7 @@ const DEFAULT_STOP_GRACE_MS = 5_000;
  */
 export class Agent {
   readonly #o: AgentOptions;
+  readonly #pending = new WeakMap<Checkpointer, Set<PendingCheckpointError>>();
   readonly #registry: ToolRegistry;
 
   constructor(options: AgentOptions) {
@@ -44,13 +47,8 @@ export class Agent {
     if (limits.maxToolResultChars !== undefined) {
       requireInteger(limits.maxToolResultChars, 'limits.maxToolResultChars', { min: 100 });
     }
-    if (
-      options.toolExecution !== undefined &&
-      options.toolExecution !== 'sequential' &&
-      options.toolExecution !== 'parallel'
-    ) {
-      throw new TypeError('toolExecution must be sequential or parallel.');
-    }
+    if (options.toolExecution !== undefined)
+      requireOneOf(options.toolExecution, 'toolExecution', ['sequential', 'parallel']);
     if (options.stopGraceMs !== undefined) requireInteger(options.stopGraceMs, 'stopGraceMs');
     if (
       options.finalTurnNote !== undefined &&
@@ -67,11 +65,15 @@ export class Agent {
   }
 
   async run(input: RunInput): Promise<RunResult> {
-    if (!(input?.signal instanceof AbortSignal)) throw new TypeError('input.signal is required.');
-    if (typeof input.checkpointer?.save !== 'function')
+    const callerSignal = input?.signal;
+    if (!(callerSignal instanceof AbortSignal)) throw new TypeError('input.signal is required.');
+    const { checkpointer, system: systemPrompt } = input;
+    if (typeof checkpointer?.save !== 'function')
       throw new TypeError('input.checkpointer is required.');
     if (!Array.isArray(input.messages)) throw new TypeError('input.messages must be an array.');
-    input.signal.throwIfAborted();
+    callerSignal.throwIfAborted();
+    const pending = this.#pending.get(checkpointer)?.values().next().value;
+    if (pending) throw pending;
     const o = this.#o;
     const clock = o.clock ?? new SystemClock();
     const deadline =
@@ -83,10 +85,10 @@ export class Agent {
             stop: new AbortController(),
             reason: new TokenfoldError('deadline', 'The run reached its time budget.'),
           };
-    const signal = deadline ? AbortSignal.any([input.signal, deadline.stop.signal]) : input.signal;
+    const signal = deadline ? AbortSignal.any([callerSignal, deadline.stop.signal]) : callerSignal;
     const events = new EventDispatcher(o.observers ?? [], signal);
     const budget = new BudgetTracker(o.limits, clock);
-    const transcript = new Transcript(input.messages, input.checkpointer, events, signal);
+    const transcript = new Transcript(input.messages, checkpointer, events, signal);
     const executor = new ToolExecutor({
       registry: this.#registry,
       transcript,
@@ -177,11 +179,11 @@ export class Agent {
         steered = false;
         const final = o.finalTurnNote !== undefined && turn === maxTurns;
         const system = final
-          ? [input.system, o.finalTurnNote].filter(Boolean).join('\n\n')
-          : input.system;
+          ? [systemPrompt, o.finalTurnNote].filter(Boolean).join('\n\n')
+          : systemPrompt;
         const active = o.selector?.active(transcript.messages, this.#registry.list());
         const completion = await runner.run(turn, system, this.#registry.specs(active));
-        if (completion === undefined) return await finish('limit', 'deadline');
+        if ('limit' in completion) return await finish('limit', completion.limit);
         await transcript.save(completion.message);
         if (completion.usage !== undefined) {
           budget.add(completion.usage);
@@ -206,11 +208,19 @@ export class Agent {
       }
       return await finish('limit', 'turns');
     } catch (error) {
-      if (input.signal.aborted) {
+      if (error instanceof PendingCheckpointError) {
+        const writes = this.#pending.get(checkpointer) ?? new Set<PendingCheckpointError>();
+        this.#pending.set(checkpointer, writes);
+        writes.add(error);
+        const release = (): void => {
+          writes.delete(error);
+        };
+        void error.settled.then(release, release);
+      } else if (callerSignal.aborted) {
         await events.emit({ type: 'end', reason: 'stopped' });
-        throw input.signal.reason;
-      }
-      if (deadline && signal.reason === deadline.reason) return await finish('limit', 'deadline');
+        throw callerSignal.reason;
+      } else if (deadline && signal.reason === deadline.reason)
+        return await finish('limit', 'deadline');
       await events.emit({
         type: 'end',
         reason: 'error',
@@ -224,13 +234,14 @@ export class Agent {
 
   /** The calls of the last assistant message that have no result yet. */
   static unresolvedCalls(messages: readonly Message[]): ToolCallPart[] {
-    let index = messages.length - 1;
-    while (index >= 0 && messages[index]!.role === 'tool') index--;
-    const last = messages[index];
-    if (last?.role !== 'assistant') return [];
     const answered = new Set<string>();
-    for (const message of messages.slice(index + 1))
-      if (message.role === 'tool') answered.add(message.callId);
-    return toolCalls(last).filter((call) => !answered.has(call.id));
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index]!;
+      if (message.role === 'assistant')
+        return toolCalls(message).filter((call) => !answered.has(call.id));
+      if (message.role !== 'tool') break;
+      answered.add(message.callId);
+    }
+    return [];
   }
 }

@@ -33,7 +33,7 @@ jobs:
       - run: pnpm test
 
   runtimes:
-    name: Tests on Node 24, Node 26, Bun and Deno
+    name: Tests on Node 24, Node 26, Bun, Deno and workerd
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -50,7 +50,7 @@ jobs:
       - run: pnpm test:all
 
   dist:
-    name: Packed packages on Node, Bun, Deno, workerd and Chrome
+    name: Packed packages on Node, Bun, Deno, workerd, Chrome, Firefox and WebKit
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -63,7 +63,6 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # Builds, packs and installs every package, type-checks a consumer, then runs the smoke
-      # checks on Node, workerd and Chrome (preinstalled on ubuntu-latest).
+      - run: pnpm exec playwright-core install --with-deps firefox webkit
       - run: pnpm test:dist
       - run: pnpm test:dist:runtimes

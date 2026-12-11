@@ -38,8 +38,11 @@ export class ReplayBuffer {
   push(event: RunEvent): Frame {
     if (this.#closed) throw new TypeError('The replay buffer is closed.');
     const seq = this.#next;
+    if (!Number.isSafeInteger(seq)) throw new RangeError('Replay positions are exhausted.');
     const frame: Frame = { v: WIRE_VERSION, pos: String(seq), event };
     const json = JSON.stringify(frame);
+    if (this.#closed || this.#next !== seq)
+      throw new TypeError('The replay buffer changed while serializing the event.');
     const size = this.#encoder.encode(json).byteLength;
     this.#next++;
     this.#frames.push({ json, seq, size });
@@ -56,17 +59,29 @@ export class ReplayBuffer {
    * has not seen were already dropped.
    */
   since(pos?: string): Frame[] {
-    const after = pos === undefined ? 0 : Number(pos);
-    if (!Number.isSafeInteger(after) || after < 0)
-      throw new TypeError('pos must be a position from this buffer.');
-    const oldest = this.#frames[0]?.seq ?? this.#next;
-    const frames = this.#frames
-      .filter((s) => s.seq > after)
-      .map((s) => JSON.parse(s.json) as Frame);
-    if (after + 1 < oldest && this.#next > 1) {
-      return [{ v: WIRE_VERSION, pos: String(oldest - 1), event: { type: 'gap' } }, ...frames];
+    const frames: Frame[] = [];
+    let after = this.#position(pos);
+    while (after < this.#next - 1) {
+      const frame = this.#nextFrame(after);
+      frames.push(frame);
+      after = Number(frame.pos);
     }
     return frames;
+  }
+
+  #position(pos: string | undefined): number {
+    if (pos === undefined) return 0;
+    const after = Number(pos);
+    if (!Number.isSafeInteger(after) || after < 0 || after >= this.#next || String(after) !== pos)
+      throw new TypeError('pos must be a position from this buffer.');
+    return after;
+  }
+
+  #nextFrame(after: number): Frame {
+    const oldest = this.#frames[0]?.seq ?? this.#next;
+    if (after + 1 < oldest)
+      return { v: WIRE_VERSION, pos: String(oldest - 1), event: { type: 'gap' } };
+    return JSON.parse(this.#frames[after + 1 - oldest]!.json) as Frame;
   }
 
   /** Ends the stream: subscribers finish after the remaining frames. */
@@ -108,18 +123,16 @@ export class ReplayBuffer {
     wake: AbortSignal,
     signal?: AbortSignal,
   ): AsyncGenerator<Frame> {
-    let last = pos;
+    signal?.throwIfAborted();
+    let after = this.#position(pos);
     while (true) {
       signal?.throwIfAborted();
       if (wake.aborted) return;
-      const frames = this.since(last);
-      for (const frame of frames) {
-        signal?.throwIfAborted();
-        if (wake.aborted) return;
-        last = frame.pos;
+      if (after < this.#next - 1) {
+        const frame = this.#nextFrame(after);
+        after = Number(frame.pos);
         yield frame;
-      }
-      if (frames.length === 0) {
+      } else {
         if (this.#closed) return;
         await this.#wait(wake);
       }

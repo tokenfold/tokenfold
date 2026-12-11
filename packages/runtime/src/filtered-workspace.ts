@@ -1,11 +1,13 @@
-import { Glob, requireInteger } from '@tokenfold/util';
+import { Glob, raceAbort } from '@tokenfold/util';
 import { WorkspaceError } from './errors.ts';
+import { integerOptions } from './options.ts';
 import {
   type Entry,
   type ListOptions,
   normalizePath,
   parentPath,
   type ReadOptions,
+  requireWorkspace,
   type Stat,
   type Workspace,
   type WriteOptions,
@@ -47,15 +49,7 @@ export class FilteredWorkspace implements Workspace {
   readonly #hide: readonly Glob[];
 
   constructor(options: FilteredWorkspaceOptions) {
-    const inner = options.workspace;
-    if (
-      typeof inner !== 'object' ||
-      inner === null ||
-      typeof inner.read !== 'function' ||
-      typeof inner.list !== 'function'
-    ) {
-      throw new TypeError('workspace must be a Workspace.');
-    }
+    this.#inner = requireWorkspace(options.workspace);
     if (!Array.isArray(options.hide) || options.hide.length === 0) {
       throw new TypeError('hide must be a non-empty array of globs.');
     }
@@ -68,10 +62,7 @@ export class FilteredWorkspace implements Workspace {
       // Patterns are written the way paths are: relative, without `./` or a trailing slash.
       return new Glob(pattern.replace(/^(\.\/)+/, '').replace(/\/+$/, ''), { ignoreCase });
     });
-    this.maxRemoveScan = requireInteger(options.maxRemoveScan ?? 10_000, 'maxRemoveScan', {
-      min: 1,
-    });
-    this.#inner = inner;
+    this.maxRemoveScan = integerOptions(options)('maxRemoveScan', 10_000);
   }
 
   /** Whether `path`, or a directory above it, is hidden. Invalid paths throw `invalid_path`. */
@@ -103,19 +94,28 @@ export class FilteredWorkspace implements Workspace {
     return entries.filter((entry) => !this.isHidden(entry.path));
   }
 
-  async stat(path: string): Promise<Stat | null> {
+  async stat(path: string, signal?: AbortSignal): Promise<Stat | null> {
+    signal?.throwIfAborted();
     const normal = normalizePath(path);
-    return this.isHidden(normal) ? null : this.#inner.stat(normal);
+    if (this.isHidden(normal)) return null;
+    const stat = this.#inner.stat(normal, signal);
+    return signal ? raceAbort(stat, signal) : stat;
   }
 
-  async remove(path: string): Promise<void> {
+  async remove(path: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const normal = this.#visible(path);
-    const stat = await this.#inner.stat(normal);
+    const pending = this.#inner.stat(normal, signal);
+    const stat = await (signal ? raceAbort(pending, signal) : pending);
+    signal?.throwIfAborted();
     if (stat?.type === 'dir') {
-      const below = await this.#inner.list(normal, {
+      const listing = this.#inner.list(normal, {
+        ...(signal === undefined ? {} : { signal }),
         recursive: true,
         limit: Math.min(this.maxRemoveScan + 1, Number.MAX_SAFE_INTEGER),
       });
+      const below = await (signal ? raceAbort(listing, signal) : listing);
+      signal?.throwIfAborted();
       if (below.length > this.maxRemoveScan || below.some((e) => this.isHidden(e.path))) {
         throw new WorkspaceError(
           'invalid_path',
@@ -124,11 +124,12 @@ export class FilteredWorkspace implements Workspace {
         );
       }
     }
-    return this.#inner.remove(normal);
+    return this.#inner.remove(normal, signal);
   }
 
-  async rename(from: string, to: string): Promise<void> {
-    return this.#inner.rename(this.#visible(from), this.#writable(to));
+  async rename(from: string, to: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    return this.#inner.rename(this.#visible(from), this.#writable(to), signal);
   }
 
   /** The normalized path, or `not_found` when it is hidden. */

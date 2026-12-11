@@ -13,7 +13,9 @@ export class MemorySink implements Sink {
 
   async export(batch: Batch, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    this.#batches.push(structuredClone(batch));
+    const snapshot = structuredClone(batch);
+    signal?.throwIfAborted();
+    this.#batches.push(snapshot);
     if (this.#batches.length > this.maxBatches) this.#batches.shift();
   }
 
@@ -48,7 +50,8 @@ export class ConsoleSink implements Sink {
   async export(batch: Batch, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     const text = this.#renderer.render(batch);
-    if (text !== '') this.#log(text);
+    signal?.throwIfAborted();
+    if (text !== '') await this.#log(text);
   }
 }
 
@@ -60,17 +63,25 @@ export class TeeSink implements Sink {
   readonly #sinks: readonly Sink[];
 
   constructor(sinks: readonly Sink[]) {
-    for (const sink of sinks) {
+    this.#sinks = [...sinks];
+    for (const sink of this.#sinks) {
       if (typeof sink?.export !== 'function')
         throw new TypeError('Every sink needs an export method.');
     }
-    this.#sinks = [...sinks];
   }
 
   async export(batch: Batch, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    if (this.#sinks.length === 0) return;
+    const snapshot = structuredClone(batch);
+    signal?.throwIfAborted();
     const results = await Promise.allSettled(
-      this.#sinks.map(async (sink) => sink.export(batch, signal)),
+      this.#sinks.map(async (sink, index) =>
+        sink.export(
+          index === this.#sinks.length - 1 ? snapshot : structuredClone(snapshot),
+          signal,
+        ),
+      ),
     );
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failed !== undefined) throw failed.reason;

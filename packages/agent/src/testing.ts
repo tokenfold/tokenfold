@@ -1,6 +1,7 @@
 // Test helpers for code built on the agent loop.
 
 import type { Message } from '@tokenfold/ai';
+import { canonicalJson, type Json } from '@tokenfold/util';
 import type { AgentEvent, AgentObserver, Checkpointer } from './types.ts';
 
 /** Collects every event a run emits. */
@@ -30,6 +31,8 @@ export function checkpointerConformance(
   const fail = (message: string): never => {
     throw new Error(`Checkpointer contract: ${message}`);
   };
+  const serialized = (messages: readonly Message[]): string =>
+    canonicalJson(messages as unknown as Json);
   const user: Message = { role: 'user', content: [{ type: 'text', text: 'hi' }] };
   return [
     {
@@ -40,19 +43,42 @@ export function checkpointerConformance(
         await checkpointer.save(user, new AbortController().signal);
         await checkpointer.save(reply, new AbortController().signal);
         const saved = await read();
-        if (JSON.stringify(saved) !== JSON.stringify([user, reply]))
+        if (serialized(saved) !== serialized([user, reply]))
           fail('messages must be kept in order, unchanged');
+      },
+    },
+    {
+      name: 'reads an isolated snapshot of saved messages',
+      async run() {
+        const { checkpointer, read } = create();
+        const signal = new AbortController().signal;
+        await checkpointer.save(user, signal);
+        const snapshot = await read();
+        await checkpointer.save(user, signal);
+        if (snapshot.length !== 1) fail('later saves must not change an earlier snapshot');
+        Reflect.set(snapshot[0]!.content[0]!, 'text', 'edited');
+        Reflect.set(snapshot, 'length', 0);
+        const saved = await read();
+        if (
+          saved.length !== 2 ||
+          saved[0]?.content[0]?.type !== 'text' ||
+          saved[0].content[0].text !== 'hi'
+        )
+          fail('editing a snapshot must not change saved messages');
       },
     },
     {
       name: 'refuses to save after the signal aborts',
       async run() {
-        const { checkpointer } = create();
+        const { checkpointer, read } = create();
+        await checkpointer.save(user, new AbortController().signal);
         const controller = new AbortController();
         controller.abort(new Error('stop'));
         try {
           await checkpointer.save(user, controller.signal);
         } catch {
+          if (serialized(await read()) !== serialized([user]))
+            fail('a cancelled save must preserve the transcript');
           return;
         }
         fail('save must reject when the signal is aborted');
@@ -69,7 +95,11 @@ export function checkpointerConformance(
         await checkpointer.save(message, new AbortController().signal);
         message.content[0]!.text = 'after';
         const saved = await read();
-        if (JSON.stringify(saved[0]).includes('after'))
+        if (
+          saved.length !== 1 ||
+          saved[0]?.content[0]?.type !== 'text' ||
+          saved[0].content[0].text !== 'before'
+        )
           fail('a saved message must not change afterwards');
       },
     },

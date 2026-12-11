@@ -67,7 +67,9 @@ export class Tracer {
 
   constructor(options: TracerOptions = {}) {
     const limits = options.limits ?? {};
-    this.#enabled = options.enabled ?? true;
+    const { enabled = true } = options;
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean.');
+    this.#enabled = enabled;
     this.sampler = this.#enabled ? (options.sampler ?? new AlwaysSampler()) : new NeverSampler();
     this.#sinks = [...(options.sinks ?? [])];
     for (const sink of this.#sinks) {
@@ -165,10 +167,16 @@ export class Tracer {
     try {
       return await fn(span);
     } catch (error) {
-      span.recordError(error);
+      safeCall(
+        () => {
+          span.recordError(error);
+        },
+        [],
+        this.#onError,
+      );
       throw error;
     } finally {
-      span.end();
+      safeCall(() => span.end(), [], this.#onError);
     }
   }
 
@@ -247,7 +255,7 @@ export class Tracer {
     await Promise.all(
       this.#sinks.map(async (sink) => {
         try {
-          await sink.export(batch, signal);
+          await sink.export(this.#sinks.length === 1 ? batch : structuredClone(batch), signal);
         } catch (error) {
           safeCall(this.#onError, [error]);
         }

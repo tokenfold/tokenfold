@@ -156,6 +156,77 @@ describe('arguments', () => {
 });
 
 describe('SkillLoader', () => {
+  it('cancels a stalled listing during load and discovery', async () => {
+    for (const discover of [false, true]) {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let closed = false;
+      const loader = new SkillLoader({
+        source: {
+          async *list() {
+            try {
+              started.resolve();
+              await release.promise;
+              yield 'root/a.md';
+            } finally {
+              closed = true;
+            }
+          },
+          read: async () => new Uint8Array(),
+        },
+      });
+      const controller = new AbortController();
+      const operation = discover
+        ? SkillRegistry.discover(loader, ['root'], { signal: controller.signal })
+        : loader.load('root', controller.signal);
+      await started.promise;
+      const reason = new Error('stop listing');
+      controller.abort(reason);
+      try {
+        assert.equal(
+          await Promise.race([
+            operation.catch((error) => error),
+            new Promise((resolve) => setTimeout(resolve, 0)),
+          ]),
+          reason,
+        );
+      } finally {
+        release.resolve();
+        await operation.catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      assert.equal(closed, true);
+    }
+  });
+
+  it('counts directory markers against the listing limit', async () => {
+    const source = new MemorySkillSource({
+      'a/one/': '',
+      'a/two/': '',
+      'a/SKILL.md': skillMd('a', 'test'),
+    });
+    const loader = new SkillLoader({ source, limits: { paths: 2 } });
+    assert.deepEqual(codes((await loader.load('a')).diagnostics), ['too_many_paths']);
+  });
+
+  it('only discovers skills below the requested root when the source over-lists', async () => {
+    const files = new MemorySkillSource({
+      'root/a.md': skillMd('a', 'inside'),
+      'sibling/b/SKILL.md': skillMd('b', 'outside'),
+    });
+    const loader = new SkillLoader({
+      source: {
+        list: () => files.list(''),
+        read: (path, signal) => files.read(path, signal),
+      },
+    });
+    const { registry } = await SkillRegistry.discover(loader, ['root']);
+    assert.deepEqual(
+      registry.list().map((skill) => skill.name),
+      ['a'],
+    );
+  });
+
   it('loads a skill with per-file digests and a stable digest', async () => {
     const source = new MemorySkillSource({
       'skills/pdf/SKILL.md': skillMd(
@@ -639,6 +710,7 @@ describe('bundles', () => {
       /files has an invalid entry/,
     );
     assert.throws(() => parseManifest(bad({ name: 'Bad' })), /name is invalid/);
+    assert.throws(() => parseManifest(bad({ description: '  ' })), /description is invalid/);
     const source = new MemorySkillSource({
       'm.json': JSON.stringify(bad({ digest: await sha256('wrong') })),
     });

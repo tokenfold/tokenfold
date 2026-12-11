@@ -3,6 +3,17 @@ import { ModelTimeoutError, ProviderError } from './errors.ts';
 import { closeIterator } from './stream-iterator.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
 
+function incomplete(provider: string): ProviderError {
+  return new ProviderError(
+    provider,
+    'incomplete',
+    'The provider stream ended before its final reply.',
+    {
+      retryable: true,
+    },
+  );
+}
+
 /** Each attempt owns the signal sent to the provider, including during iterator cleanup. */
 async function* attemptEvents(model: Model, request: ModelRequest): AsyncGenerator<ModelEvent> {
   request.signal.throwIfAborted();
@@ -10,7 +21,6 @@ async function* attemptEvents(model: Model, request: ModelRequest): AsyncGenerat
   const signal = AbortSignal.any([lifetime.signal, request.signal]);
   let iterator: AsyncIterator<ModelEvent> | undefined;
   let finished = false;
-  let sawReply = false;
   try {
     iterator = model.stream({ ...request, signal })[Symbol.asyncIterator]();
     while (true) {
@@ -19,16 +29,12 @@ async function* attemptEvents(model: Model, request: ModelRequest): AsyncGenerat
       signal.throwIfAborted();
       if (next.done) {
         finished = true;
-        if (!sawReply)
-          throw new ProviderError(
-            model.provider,
-            'incomplete',
-            'The provider stream ended before its final reply.',
-            { retryable: true },
-          );
+        throw incomplete(model.provider);
+      }
+      if (next.value.type === 'done') {
+        yield next.value;
         return;
       }
-      if (next.value.type === 'done') sawReply = true;
       yield next.value;
     }
   } finally {
@@ -188,6 +194,10 @@ export class TimeoutModel implements Model {
         }
         if (next.done) {
           completed = true;
+          throw incomplete(this.provider);
+        }
+        if (next.value.type === 'done') {
+          yield next.value;
           return;
         }
         yield next.value;

@@ -153,7 +153,14 @@ function invalid(reason: string): TokenfoldError {
 export function parseFrame(value: unknown): Frame {
   if (!plainObject(value)) throw invalid('not an object');
   if (value.v !== WIRE_VERSION) throw invalid('unsupported version');
-  if (typeof value.pos !== 'string' || value.pos === '' || value.pos.length > 64)
+  if (
+    typeof value.pos !== 'string' ||
+    value.pos === '' ||
+    value.pos.length > 64 ||
+    value.pos.includes('\0') ||
+    /[\r\n]/.test(value.pos) ||
+    !value.pos.isWellFormed()
+  )
     throw invalid('bad position');
   const event = value.event;
   if (!plainObject(event) || typeof event.type !== 'string') throw invalid('event has no type');

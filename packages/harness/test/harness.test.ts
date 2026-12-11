@@ -62,6 +62,68 @@ function harness(
 }
 
 describe('MemorySessionStore conformance', () => {
+  it('restores only the messages counted against the session limit', async () => {
+    const first = userMessage('first');
+    const messages = [first];
+    Object.defineProperty(messages, 0, {
+      get() {
+        messages.push(userMessage('later'));
+        return first;
+      },
+    });
+    const store = new MemorySessionStore({ messages, maxMessages: 1 });
+    assert.deepEqual(await store.read(), [first]);
+  });
+
+  it('checks remaining capacity after copying an incoming message', async () => {
+    const store = new MemorySessionStore({ maxMessages: 1 });
+    const first = userMessage('first');
+    let nested: Promise<void> | undefined;
+    await assert.rejects(
+      store.append({
+        role: 'user',
+        get content() {
+          nested = store.append(first);
+          return userMessage('second').content;
+        },
+      }),
+      { code: 'session_full' },
+    );
+    await nested;
+    assert.deepEqual(await store.read(), [first]);
+  });
+
+  it('honors an operation committed while copying a new prompt', async () => {
+    const store = new MemorySessionStore();
+    const first = userMessage('first');
+    let nested: Promise<void> | undefined;
+    await store.appendOnce('id', {
+      role: 'user',
+      get content() {
+        nested = store.appendOnce('id', first);
+        return userMessage('duplicate').content;
+      },
+    });
+    await nested;
+    assert.deepEqual(await store.read(), [first]);
+  });
+
+  it('keeps pending calls and the new prompt atomic at capacity', async () => {
+    const assistant: AssistantMessage = {
+      role: 'assistant',
+      content: [{ type: 'tool_call', name: 'read', id: 'one', arguments: {} }],
+    };
+    const store = new MemorySessionStore({ messages: [assistant], maxMessages: 2 });
+    await assert.rejects(store.appendOnce('new', userMessage('next')), { code: 'session_full' });
+    assert.deepEqual(await store.read(), [assistant]);
+    await store.appendOnce('new', {
+      role: 'tool',
+      callId: 'one',
+      content: [{ type: 'text', text: 'done' }],
+    });
+    assert.equal((await store.read()).length, 2);
+  });
+
   it('appends a prompt once per operation ID, including concurrent writes and retries at capacity', async () => {
     const store = new MemorySessionStore({ maxMessages: 2 });
     const message = userMessage('same text');
@@ -75,6 +137,25 @@ describe('MemorySessionStore conformance', () => {
     await store.appendOnce('a', message);
     await assert.rejects(store.appendOnce('c', message), /at most/);
     assert.deepEqual(await store.read(), [message, message]);
+  });
+
+  it('preserves the saved compaction if cancelled while reading its replacement', async () => {
+    const store = new MemorySessionStore();
+    const saved = { summary: 'saved', firstKept: 1, madeAt: 1, tokensBefore: 4 };
+    await store.writeCompaction(saved);
+    const controller = new AbortController();
+    const replacement = {
+      ...saved,
+      get summary() {
+        controller.abort();
+        return 'replacement';
+      },
+    };
+    await assert.rejects(
+      store.writeCompaction(replacement, controller.signal),
+      (error) => error === controller.signal.reason,
+    );
+    assert.deepEqual(await store.readCompaction(), saved);
   });
 
   it('keeps the previous compaction when a replacement record is malformed', async () => {
@@ -1165,6 +1246,66 @@ describe('Compactor', () => {
       messageText(summarizer.requests[0]!.messages[0]!),
       /<focus>\nthe database migration\n<\/focus>/,
     );
+  });
+
+  it('cancels pending transcript and compaction reads independently of the adapter', async () => {
+    for (const method of ['read', 'readCompaction'] as const) {
+      const store = new MemorySessionStore();
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<never>();
+      store[method] = async () => {
+        started.resolve();
+        return release.promise;
+      };
+      const controller = new AbortController();
+      const compactor = new Compactor({
+        store,
+        contextWindow: 4096,
+        summarizer: new ScriptedModel([]),
+      });
+      const operation = compactor.compactNow(controller.signal);
+      await started.promise;
+      const reason = new Error('cancel read');
+      controller.abort(reason);
+      const timer = setTimeout(() => release.reject(new Error('still waiting for storage')), 100);
+      try {
+        await assert.rejects(operation, (e) => e === reason);
+      } finally {
+        clearTimeout(timer);
+        release.reject(new Error('storage finished late'));
+      }
+    }
+  });
+
+  it('stops formatting later transcript chunks when the summary model fails', async () => {
+    const failure = new Error('model unavailable');
+    const model = new ScriptedModel([{ error: failure }]);
+    const messages = [
+      userMessage('a'.repeat(950)),
+      userMessage('b'.repeat(950)),
+      userMessage('last'),
+    ];
+    Object.defineProperty(messages, 2, {
+      get() {
+        throw new Error('read a later chunk');
+      },
+    });
+    await assert.rejects(
+      new Summarizer(model, { maxTranscriptChars: 1000 }).summarize(messages, undefined, signal()),
+      (e) => e === failure,
+    );
+    assert.equal(model.requests.length, 1);
+  });
+
+  it('carries each completed chunk summary into the next model request', async () => {
+    const model = new ScriptedModel([textReply('first summary'), textReply('final summary')]);
+    const result = await new Summarizer(model, { maxTranscriptChars: 1000 }).summarize(
+      [userMessage('a'.repeat(950)), userMessage('b'.repeat(950))],
+      undefined,
+      signal(),
+    );
+    assert.equal(result, 'final summary');
+    assert.match(messageText(model.requests[1]!.messages[0]!), /<previous-summary>\nfirst summary/);
   });
 
   it('keeps transcript text from closing its fence', async () => {

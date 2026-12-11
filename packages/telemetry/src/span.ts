@@ -139,10 +139,12 @@ export class Span {
 
   setStatus(status: SpanStatus): this {
     if (this.#host === undefined || this.#ended) return this;
+    const { code } = status;
+    const message = code === 'error' ? status.message : undefined;
     this.#status =
-      status.code === 'error' && status.message !== undefined
-        ? { code: 'error', message: status.message.slice(0, 1024) }
-        : status;
+      code === 'error' && message !== undefined
+        ? { code, message: message.slice(0, 1024) }
+        : { code };
     return this;
   }
 

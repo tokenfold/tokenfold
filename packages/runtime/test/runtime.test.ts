@@ -4,6 +4,7 @@ import {
   Agent,
   FunctionTool,
   MemoryCheckpointer,
+  PendingCheckpointError,
   type Tool,
   type ToolContext,
   ToolRegistry,
@@ -29,6 +30,7 @@ import {
   type Shell,
   ShellTool,
   TransientStepError,
+  type Workspace,
   WorkspaceError,
   WorkspaceToolkit,
 } from '../src/index.ts';
@@ -177,6 +179,22 @@ describe('MemoryWorkspace', () => {
     assert.equal(ws.size, 6);
   });
 
+  it('applies the listing limit to directory prefixes and files in traversal order', async () => {
+    const ws = workspace({ 'root/b': '', 'root/a/n/y': '', 'root/a/n/x': '' });
+    for (const [recursive, expected] of [
+      [false, ['root/a', 'root/b']],
+      [true, ['root/a', 'root/a/n', 'root/a/n/x', 'root/a/n/y', 'root/b']],
+    ] as const) {
+      for (let limit = 1; limit <= expected.length; limit++) {
+        const entries = await ws.list('root', { recursive, limit });
+        assert.deepEqual(
+          entries.map((entry) => entry.path),
+          expected.slice(0, limit),
+        );
+      }
+    }
+  });
+
   it('refuses writing through a file or onto a directory', async () => {
     const ws = workspace({ 'f.txt': 'x', 'dir/inner': 'y' });
     await assert.rejects(
@@ -225,6 +243,15 @@ describe('FilteredWorkspace', () => {
     );
   });
 
+  it('rejects workspace adapters missing methods used by the tools or filter', () => {
+    const incomplete = { read: async () => '', list: async () => [] } as unknown as Workspace;
+    assert.throws(
+      () => new FilteredWorkspace({ workspace: incomplete, hide: ['private'] }),
+      TypeError,
+    );
+    assert.throws(() => new WorkspaceToolkit(incomplete), TypeError);
+  });
+
   it('makes hidden paths look absent to reads, stat and listings', async () => {
     const ws = filtered();
     assert.ok(ws.isHidden('./secrets//deep/token'));
@@ -264,6 +291,21 @@ describe('FilteredWorkspace', () => {
     await ws.write('docs/a.md', 'a');
     await ws.remove('docs');
     assert.equal(await ws.stat('docs'), null);
+  });
+
+  it('honors cancellation during the directory scan before removing anything', async () => {
+    const inner = workspace({ 'dir/a': 'keep' });
+    const ws = filtered(inner);
+    const controller = new AbortController();
+    const reason = new Error('cancel removal');
+    const list = inner.list.bind(inner);
+    inner.list = async (path, options) => {
+      const entries = await list(path, options);
+      controller.abort(reason);
+      return entries;
+    };
+    await assert.rejects(ws.remove('dir', controller.signal), (error) => error === reason);
+    assert.equal(await inner.read('dir/a'), 'keep');
   });
 
   it('allows directory removal exactly at the scan limit and refuses larger directories', async () => {
@@ -330,6 +372,46 @@ describe('WorkspaceToolkit', () => {
     );
     await call(edit, { path: 'code.ts', old_text: '= ', new_text: ':= ', replace_all: true });
     assert.equal(await ws.read('code.ts'), 'let a := $&;\nlet b := 1;\n');
+  });
+
+  it('cancels an edit stalled on metadata without starting a file read', async () => {
+    const ws = workspace({ file: 'before' });
+    const controller = new AbortController();
+    const reason = new Error('stop edit');
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<null>();
+    let metadataSignal: AbortSignal | undefined;
+    let reads = 0;
+    ws.stat = (_path, signal) => {
+      metadataSignal = signal;
+      started.resolve();
+      return release.promise;
+    };
+    ws.readBytes = async () => {
+      reads++;
+      return new Uint8Array();
+    };
+    const editing = call(
+      tools(ws).get('edit_file')!,
+      { path: 'file', old_text: 'before', new_text: 'after' },
+      ctx({ signal: controller.signal }),
+    );
+    await started.promise;
+    controller.abort(reason);
+    try {
+      assert.equal(
+        await Promise.race([
+          editing.catch((error) => error),
+          new Promise((resolve) => setTimeout(resolve, 0)),
+        ]),
+        reason,
+      );
+      assert.equal(metadataSignal, controller.signal);
+      assert.equal(reads, 0);
+    } finally {
+      release.resolve(null);
+      await editing.catch(() => undefined);
+    }
   });
 
   it('preserves the UTF-8 byte order mark and line endings during edits', async () => {
@@ -419,6 +501,28 @@ describe('WorkspaceToolkit', () => {
       text(await call(registry.get('find_files')!, { pattern: 'src/**.ts' })),
       'src/a.ts\nsrc/deep/b.ts',
     );
+  });
+
+  it('reports partial searches at the file and directory entry limits', async () => {
+    for (const files of [{ a: 'first', b: 'last' }, { 'deep/sub/b': 'last' }] as Record<
+      string,
+      string
+    >[]) {
+      const registry = tools(workspace(files), { maxFilesScanned: 1 });
+      assert.match(text(await call(registry.get('find_files')!, { pattern: 'b' })), /scan limit/i);
+      assert.match(text(await call(registry.get('grep')!, { pattern: 'last' })), /scan limit/i);
+    }
+    for (const limit of [1, Number.MAX_SAFE_INTEGER]) {
+      const registry = tools(workspace({ a: 'first' }), { maxFilesScanned: limit });
+      assert.equal(
+        text(await call(registry.get('find_files')!, { pattern: 'b' })),
+        'No files match b.',
+      );
+      assert.equal(
+        text(await call(registry.get('grep')!, { pattern: 'last' })),
+        'No matches for last.',
+      );
+    }
   });
 
   it('greps with bounds, a glob filter and invalid patterns as errors', async () => {
@@ -647,6 +751,38 @@ describe('ShellTool', () => {
 });
 
 describe('FakeScriptEngine', () => {
+  it('propagates cancellation while the script and clock are both pending', async () => {
+    const started = Promise.withResolvers<void>();
+    const work = Promise.withResolvers<null>();
+    const sleep = Promise.withResolvers<void>();
+    const engine = new FakeScriptEngine({
+      wait: async () => {
+        started.resolve();
+        return work.promise;
+      },
+    });
+    const stop = new AbortController();
+    const pending = engine.run(
+      'wait',
+      { tools: [], call: async () => null, print() {} },
+      {
+        signal: stop.signal,
+        deadline: 10_000,
+        clock: { now: () => 0, sleep: () => sleep.promise },
+      },
+    );
+    await started.promise;
+    stop.abort(new Error('stop'));
+    const fallback = setTimeout(() => work.reject(new Error('late script failure')), 50);
+    try {
+      await assert.rejects(pending, (error) => error === stop.signal.reason);
+    } finally {
+      clearTimeout(fallback);
+      work.resolve(null);
+      sleep.reject(new Error('timer stopped'));
+    }
+  });
+
   it('rechecks the absolute deadline if a timer wakes early', async () => {
     const clock = new ManualClock(1000);
     const sleep = clock.sleep.bind(clock);
@@ -765,6 +901,104 @@ describe('CodemodeTool', () => {
       run.startedAt,
       'replay sees the same virtual time',
     );
+  });
+
+  it('runs sequential script calls alone in submission order and ordinary calls concurrently', async () => {
+    const events: string[] = [];
+    const makeTool = (name: string, sequential: boolean) =>
+      new FunctionTool({
+        name,
+        description: name,
+        traits: { sequential },
+        input: s.object({ id: s.string() }),
+        run: async ({ id }) => {
+          events.push(`start ${id}`);
+          await Promise.resolve();
+          events.push(`end ${id}`);
+          if (id === 'c') throw new Error('failed');
+          return id;
+        },
+      });
+    const tool = new CodemodeTool({
+      gate: null,
+      tools: [makeTool('read', false), makeTool('write', true)],
+      engine: new FakeScriptEngine({
+        batch: async (host, options) => {
+          const jobs = ['read', 'read', 'write', 'write', 'read'].map((name, index) =>
+            host.call(name, { id: 'abcde'[index]! }, options.signal),
+          );
+          await Promise.allSettled(jobs);
+          return null;
+        },
+      }),
+    });
+    await call(tool, { script: 'batch' });
+    assert.deepEqual(events, [
+      'start a',
+      'start b',
+      'end a',
+      'end b',
+      'start c',
+      'end c',
+      'start d',
+      'end d',
+      'start e',
+      'end e',
+    ]);
+  });
+
+  it('rejects an aborted sequential waiter while preserving earlier calls for the next waiter', async () => {
+    const release = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const tool = new CodemodeTool({
+      gate: null,
+      tools: [
+        new FunctionTool({
+          name: 'read',
+          description: 'Read',
+          input: s.object({}),
+          run: async () => {
+            started.resolve();
+            await release.promise;
+            events.push('read');
+            return 'read';
+          },
+        }),
+        new FunctionTool({
+          name: 'write',
+          description: 'Write',
+          traits: { sequential: true },
+          input: s.object({ id: s.string() }),
+          run: async ({ id }) => {
+            events.push(id);
+            return id;
+          },
+        }),
+      ],
+      engine: new FakeScriptEngine({
+        batch: async (host, options) => {
+          const read = host.call('read', {}, options.signal);
+          await started.promise;
+          const controller = new AbortController();
+          const waiting = host.call('write', { id: 'cancelled' }, controller.signal);
+          const last = host.call('write', { id: 'last' }, options.signal);
+          const reason = new Error('skip this write');
+          controller.abort(reason);
+          try {
+            await assert.rejects(waiting, (error) => error === reason);
+            assert.deepEqual(events, []);
+          } finally {
+            release.resolve();
+          }
+          await Promise.all([read, last]);
+          return null;
+        },
+      }),
+    });
+    const result = await call(tool, { script: 'batch' });
+    assert.equal(text(result), '(no output)');
+    assert.deepEqual(events, ['read', 'last']);
   });
 
   it('closes host calls after script completion, including calls awaiting a gate', async () => {
@@ -1155,6 +1389,37 @@ describe('MemoryStep', () => {
     assert.equal(await waiting, 2);
   });
 
+  it('preserves FIFO delivery and capacity when copying an event triggers another send', async () => {
+    const step = new MemoryStep({ maxQueuedEvents: 1 });
+    const options = { type: 'ready', timeoutMs: 100 };
+    const payload = {
+      get value() {
+        step.send('ready', 'first');
+        return 'second';
+      },
+    };
+    assert.throws(() => step.send('ready', payload), /queued events/);
+    assert.equal(await step.waitForEvent('queued', options), 'first');
+
+    const waiting = step.waitForEvent('waiting', options);
+    step.send('ready', payload);
+    assert.equal(await waiting, 'first');
+    assert.deepEqual(await step.waitForEvent('next', options), { value: 'second' });
+  });
+
+  it('rejects malformed snapshot containers before they can replay as empty or numbered steps', () => {
+    for (const completed of [null, false, 'saved', [], new Map([['saved', 1]]), new Date()]) {
+      assert.throws(() => new MemoryStep({ completed: completed as never }), TypeError);
+    }
+  });
+
+  it('restores a null-prototype snapshot with an own __proto__ step', async () => {
+    const completed = Object.assign(Object.create(null), { ['__proto__']: 7 });
+    const step = new MemoryStep({ completed });
+    assert.equal(await step.do('__proto__', async () => 0), 7);
+    assert.equal(step.runs('__proto__'), 0);
+  });
+
   it('validates restored results and rejects invalid sleep targets without recording a step', async () => {
     assert.throws(() => new MemoryStep({ completed: { bad: Infinity } }));
     const step = new MemoryStep();
@@ -1298,6 +1563,38 @@ describe('MemoryStep', () => {
     assert.equal(ran, 1);
   });
 
+  it('keeps exponential retry delays finite across long retry sequences', async () => {
+    for (const delayMs of [0, 1]) {
+      const sleeps: number[] = [];
+      const clock = {
+        now: () => 0,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+        },
+      };
+      const step = new MemoryStep({ clock });
+      const retry = new Error('try again');
+      await step.do(
+        'retry',
+        async ({ attempt }) => {
+          if (attempt <= 1026) throw retry;
+          return null;
+        },
+        { retries: { limit: 1026, delayMs, backoff: 'exponential' } },
+      );
+      assert.equal(sleeps.length, 1026);
+      assert.deepEqual(sleeps.slice(0, 3), [delayMs, delayMs * 2, delayMs * 4]);
+      assert.deepEqual(sleeps.slice(-2), Array(2).fill(delayMs === 0 ? 0 : Number.MAX_VALUE));
+    }
+  });
+
+  it('accepts only finite non-negative retry hints', () => {
+    for (const ms of [-1, NaN, Infinity]) {
+      assert.throws(() => new TransientStepError('try again', ms), RangeError);
+    }
+    assert.equal(new TransientStepError('try again', 0.5).retryAfterMs, 0.5);
+  });
+
   it('retries with backoff, honoring retryAfterMs, and times out an attempt', async () => {
     const clock = new ManualClock(0);
     const sleeps: number[] = [];
@@ -1368,6 +1665,259 @@ describe('DurableAgent', () => {
     const model = new ScriptedModel(replies);
     return { model, agent: new Agent({ model, tools, limits: { maxTurns: 4 } }) };
   };
+
+  it('rejects invalid retry and timeout settings at construction', () => {
+    const { agent } = make([], []);
+    const transcript = new Transcript();
+    const step = new MemoryStep();
+    for (const stepOptions of [
+      { retries: { limit: -1, delayMs: 0 } },
+      { retries: { limit: 1, delayMs: NaN } },
+      { retries: { limit: 1, delayMs: 0, backoff: 'other' as never } },
+      { timeoutMs: 2_147_483_648 },
+    ]) {
+      assert.throws(
+        () => new DurableAgent({ agent, step, transcript, stepOptions }),
+        (error) => error instanceof TypeError || error instanceof RangeError,
+      );
+    }
+  });
+
+  it('retains the configured retries when the caller reuses its options', async () => {
+    const { agent, model } = make([textReply('done')], []);
+    const transcript = new Transcript();
+    const read = transcript.read.bind(transcript);
+    transcript.read = async () => {
+      transcript.read = read;
+      throw new Error('temporary read failure');
+    };
+    const step = new MemoryStep();
+    const stepOptions = { retries: { limit: 1, delayMs: 0 } };
+    const durable = new DurableAgent({ agent, step, transcript, stepOptions });
+    stepOptions.retries.limit = 0;
+    await durable.run({
+      name: 'p',
+      message: userMessage('question'),
+      signal: new AbortController().signal,
+    });
+    assert.equal(step.runs('p:run'), 2);
+    assert.equal(model.requests.length, 1);
+    assert.deepEqual(transcript.messages.map(messageText), ['question', 'done']);
+  });
+
+  it('preserves adapter defaults and isolates the policy passed to each step', async () => {
+    const { agent } = make([textReply('first'), textReply('second')], []);
+    const step = new MemoryStep();
+    const run = step.do.bind(step);
+    const observed: unknown[] = [];
+    step.do = (name, fn, options) => {
+      observed.push(structuredClone(options));
+      const result = run(name, fn, options);
+      Object.assign(options?.retries ?? {}, { limit: 99 });
+      return result;
+    };
+    const retries = { limit: 1, delayMs: 0 };
+    const durable = new DurableAgent({
+      agent,
+      step,
+      transcript: new Transcript(),
+      stepOptions: { retries },
+    });
+    for (const name of ['first', 'second']) {
+      await durable.run({ name, message: userMessage(name), signal: new AbortController().signal });
+    }
+    assert.deepEqual(observed, [
+      { retries: { limit: 1, delayMs: 0 } },
+      { retries: { limit: 1, delayMs: 0 } },
+    ]);
+    assert.equal(retries.limit, 1);
+  });
+
+  it('releases the original prompt reservation when the caller reuses its input', async () => {
+    const transcript = new Transcript();
+    const { agent } = make([textReply('first'), textReply('second')], []);
+    const durable = new DurableAgent({ agent, step: new MemoryStep(), transcript });
+    const input = {
+      name: 'one',
+      message: userMessage('one'),
+      signal: new AbortController().signal,
+    };
+    const first = durable.run(input);
+    input.name = 'two';
+    input.message = userMessage('two');
+    await first;
+    await durable.run(input);
+    assert.deepEqual(transcript.messages.map(messageText), ['one', 'first', 'two', 'second']);
+  });
+
+  it('cancels a caller waiting on the same step while the original run continues', async () => {
+    const transcript = new Transcript();
+    const { model, agent } = make([textReply('done')], []);
+    const step = new MemoryStep();
+    const durable = new DurableAgent({ agent, step, transcript });
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = transcript.read.bind(transcript);
+    transcript.read = async () => {
+      started.resolve();
+      await release.promise;
+      return read();
+    };
+    const input = { name: 'prompt', message: userMessage('question') };
+    const owner = durable.run({ ...input, signal: new AbortController().signal });
+    await started.promise;
+    const controller = new AbortController();
+    const waiting = durable
+      .run({ ...input, signal: controller.signal })
+      .catch((error: unknown) => error);
+    controller.abort();
+    try {
+      assert.equal(
+        await Promise.race([waiting, new Promise<void>((resolve) => setTimeout(resolve, 250))]),
+        controller.signal.reason,
+      );
+      assert.deepEqual(step.snapshot(), {});
+    } finally {
+      release.resolve();
+      await owner;
+      await waiting;
+    }
+    assert.equal(model.requests.length, 1);
+    assert.equal(step.runs('prompt:run'), 1);
+  });
+
+  it('releases a cancelled transcript read and retries the reserved prompt', async () => {
+    const transcript = new Transcript();
+    const { model, agent } = make([textReply('finished')], []);
+    const step = new MemoryStep();
+    const durable = new DurableAgent({ agent, step, transcript });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<readonly Message[]>();
+    const read = transcript.read.bind(transcript);
+    transcript.read = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    const controller = new AbortController();
+    const input = { name: 'p', message: userMessage('question'), signal: controller.signal };
+    const run = durable.run(input).catch((error: unknown) => error);
+    await entered.promise;
+    const reason = new Error('cancelled');
+    controller.abort(reason);
+    try {
+      assert.equal(
+        await Promise.race([run, new Promise<void>((resolve) => setTimeout(() => resolve(), 200))]),
+        reason,
+      );
+      assert.deepEqual(step.snapshot(), {});
+      transcript.read = read;
+      await durable.run({ ...input, signal: new AbortController().signal });
+    } finally {
+      release.resolve([]);
+      await run;
+    }
+    assert.deepEqual(transcript.messages.map(messageText), ['question', 'finished']);
+    assert.equal(model.requests.length, 1);
+  });
+
+  for (const stage of ['prompt', 'recovery'] as const) {
+    for (const commits of [true, false]) {
+      it(`retains the lock until a cancelled ${stage} write ${commits ? 'commits' : 'fails'}`, async () => {
+        const transcript = new Transcript();
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        if (stage === 'prompt') {
+          const appendOnce = transcript.appendOnce.bind(transcript);
+          transcript.appendOnce = async (id, message) => {
+            transcript.appendOnce = appendOnce;
+            entered.resolve();
+            await release.promise;
+            await appendOnce(id, message);
+          };
+        } else {
+          await transcript.append(userMessage('question'));
+          await transcript.append({
+            role: 'assistant',
+            content: [{ type: 'tool_call', id: 'old', name: 'send', arguments: {} }],
+          });
+          const append = transcript.append.bind(transcript);
+          transcript.append = async (message) => {
+            transcript.append = append;
+            entered.resolve();
+            await release.promise;
+            await append(message);
+          };
+        }
+        const { model, agent } = make([textReply('done')], []);
+        const step = new MemoryStep();
+        const durable = new DurableAgent({ agent, step, transcript });
+        const controller = new AbortController();
+        const input =
+          stage === 'prompt' ? { name: 'p', message: userMessage('question') } : { name: 'p' };
+        const run = durable
+          .run({ ...input, signal: controller.signal })
+          .catch((error: unknown) => error);
+        await entered.promise;
+        controller.abort();
+        try {
+          const error = await Promise.race([
+            run,
+            new Promise<void>((resolve) => setTimeout(resolve, 250)),
+          ]);
+          assert.ok(error instanceof PendingCheckpointError);
+          assert.equal(error.cause, controller.signal.reason);
+          assert.deepEqual(step.snapshot(), {});
+          await assert.rejects(
+            new DurableAgent({ agent, step: new MemoryStep(), transcript }).run({
+              ...input,
+              signal: new AbortController().signal,
+            }),
+            { code: 'queue_full' },
+          );
+          if (commits) {
+            release.resolve();
+            await error.settled;
+          } else {
+            const failure = new Error('write failed');
+            release.reject(failure);
+            await assert.rejects(error.settled, (e) => e === failure);
+          }
+          await durable.run({ ...input, signal: new AbortController().signal });
+          assert.equal(model.requests.length, 1);
+          assert.deepEqual(
+            transcript.messages.map((m) => m.role),
+            stage === 'prompt' ? ['user', 'assistant'] : ['user', 'assistant', 'tool', 'assistant'],
+          );
+        } finally {
+          release.resolve();
+          await run;
+        }
+      });
+    }
+  }
+
+  it('retains the submitted message while its durable append is pending', async () => {
+    const transcript = new Transcript();
+    const release = Promise.withResolvers<void>();
+    const append = transcript.appendOnce.bind(transcript);
+    transcript.appendOnce = async (id, message) => {
+      await release.promise;
+      await append(id, message);
+    };
+    const { agent } = make([textReply('done')], []);
+    const durable = new DurableAgent({ agent, step: new MemoryStep(), transcript });
+    const part = { type: 'text' as const, text: 'original' };
+    const input = {
+      name: 'prompt',
+      message: { role: 'user' as const, content: [part] },
+      signal: new AbortController().signal,
+    };
+    const run = durable.run(Object.create(input) as typeof input);
+    part.text = 'reused';
+    release.resolve();
+    await run;
+    assert.deepEqual(transcript.messages.map(messageText), ['original', 'done']);
+  });
 
   it('refuses overlapping prompts on the same transcript before writing', async () => {
     const transcript = new Transcript();

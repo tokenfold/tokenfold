@@ -262,6 +262,24 @@ describe('clocks', () => {
     await assert.rejects(sleep, RangeError);
   });
 
+  it('bounds pending manual sleeps and frees capacity on cancellation and wakeup', async () => {
+    const clock = new ManualClock(10, { maxPending: 1 });
+    const controller = new AbortController();
+    const waiting = clock.sleep(3, controller.signal);
+    await assert.rejects(clock.sleep(2), { code: 'queue_full' });
+    assert.equal(clock.pending, 1);
+    await clock.sleep(0);
+    controller.abort(new Error('stop'));
+    await assert.rejects(waiting, /stop/);
+    for (let i = 0; i < 2; i++) {
+      const next = clock.sleep(1);
+      clock.advance(1);
+      await next;
+      assert.equal(clock.pending, 0);
+    }
+    assert.throws(() => new ManualClock(0, { maxPending: -1 }), RangeError);
+  });
+
   it('ManualClock sleep rejects when aborted', async () => {
     const clock = new ManualClock();
     const controller = new AbortController();
@@ -381,6 +399,28 @@ describe('Semaphore', () => {
     assert.equal(await second, 'queued');
   });
 
+  it('preserves FIFO order when a shared signal cancels nonadjacent waiters', async () => {
+    const pool = new Semaphore({ limit: 1 });
+    const gate = Promise.withResolvers<void>();
+    const first = pool.run(() => gate.promise);
+    const controller = new AbortController();
+    const started: number[] = [];
+    const waiting = [0, 1, 2, 3, 4].map((i) =>
+      pool.run(async () => started.push(i), i % 2 === 0 ? controller.signal : undefined),
+    );
+    const settled = Promise.allSettled(waiting);
+    controller.abort();
+    assert.equal(pool.waiting, 2);
+    gate.resolve();
+    await first;
+    assert.deepEqual(
+      (await settled).map((result) => result.status),
+      ['rejected', 'fulfilled', 'rejected', 'fulfilled', 'rejected'],
+    );
+    assert.deepEqual(started, [1, 3]);
+    assert.equal(pool.running, 0);
+  });
+
   it('passes the slot on when a waiter aborts during handoff', async () => {
     const semaphore = new Semaphore({ limit: 1 });
     const gate = Promise.withResolvers<void>();
@@ -448,6 +488,8 @@ describe('Semaphore', () => {
 
   it('validates its options', () => {
     assert.throws(() => new Semaphore({ limit: 0 }), RangeError);
+    assert.throws(() => new Semaphore({ limit: 2 ** 53 }), RangeError);
+    assert.throws(() => new Semaphore({ limit: 1, maxWaiting: 2 ** 53 }), RangeError);
     assert.throws(() => new Semaphore({ limit: 1, maxWaiting: -1 }), RangeError);
   });
 });

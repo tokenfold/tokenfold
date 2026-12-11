@@ -4,19 +4,22 @@
 //
 // 1. type-checks a consumer against the shipped `.d.ts` files, with `skipLibCheck` off;
 // 2. imports every public entry point and runs scripts/dist-smoke/smoke.ts on Node (the host),
-//    on workerd (the Cloudflare Workers runtime) and in headless Chrome.
+//    on workerd and in headless Chrome, Firefox and WebKit.
 //
 // `pnpm test:dist` runs all of that. `pnpm test:dist:runtimes` then runs the same checks on
 // Node 24, Node 26, Bun and Deno in Docker. Set CHROME_BIN to choose the browser.
 
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { chromium, firefox, webkit } from 'playwright-core';
+import { testWorkerd } from './test-workerd.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, '.dist-smoke');
@@ -179,45 +182,21 @@ async function node(): Promise<void> {
   run(process.execPath, [join(out, 'src', 'run.ts')], out);
 }
 
-async function bundle(entry: string, platform: 'browser' | 'neutral'): Promise<string> {
+async function browserBundle(): Promise<string> {
   const result = await build({
     absWorkingDir: out,
-    entryPoints: [join(out, 'src', entry)],
+    entryPoints: [join(out, 'src', 'browser.ts')],
     bundle: true,
     write: false,
     format: 'esm',
-    platform,
+    platform: 'browser',
+    conditions: [],
     target: 'es2024',
-    conditions: platform === 'neutral' ? ['workerd', 'worker', 'browser'] : [],
     mainFields: ['module', 'main'],
     external: ['./quickjs.wasm'],
     logLevel: 'warning',
   });
   return result.outputFiles[0]!.text;
-}
-
-async function workerd(): Promise<void> {
-  step('workerd');
-  const dir = join(out, 'workerd');
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, 'worker.js'), await bundle('worker.ts', 'neutral'));
-  await cp(join(out, 'node_modules', 'quickjs-wasi', 'quickjs.wasm'), join(dir, 'quickjs.wasm'));
-  await writeFile(
-    join(dir, 'config.capnp'),
-    [
-      'using Workerd = import "/workerd/workerd.capnp";',
-      'const config :Workerd.Config = (services = [(name = "main", worker = .smoke)]);',
-      'const smoke :Workerd.Worker = (',
-      '  modules = [',
-      '    (name = "worker.js", esModule = embed "worker.js"),',
-      '    (name = "quickjs.wasm", wasm = embed "quickjs.wasm"),',
-      '  ],',
-      '  compatibilityDate = "2026-11-01",',
-      ');',
-      '',
-    ].join('\n'),
-  );
-  run(bin('workerd'), ['test', join(dir, 'config.capnp')], dir);
 }
 
 function chrome(): string {
@@ -231,43 +210,53 @@ function chrome(): string {
   ];
   for (const candidate of candidates) {
     if (candidate === undefined || candidate === '') continue;
-    if (spawnSync(candidate, ['--version'], { stdio: 'ignore' }).status === 0) return candidate;
+    const paths =
+      dirname(candidate) === '.'
+        ? (process.env.PATH ?? '').split(delimiter).map((dir) => resolve(dir, candidate))
+        : [resolve(candidate)];
+    for (const path of paths) {
+      if (existsSync(path) && spawnSync(path, ['--version'], { stdio: 'ignore' }).status === 0)
+        return path;
+    }
   }
   throw new Error('No Chrome or Chromium found. Install one or set CHROME_BIN.');
 }
 
 async function browser(): Promise<void> {
-  const executable = chrome();
-  step(`browser: ${execFileSync(executable, ['--version'], { encoding: 'utf8' }).trim()}`);
-  const dir = join(out, 'browser');
-  await mkdir(dir, { recursive: true });
   const files: Record<string, { type: string; body: string | Buffer }> = {
     '/': {
       type: 'text/html',
       body: '<!doctype html><meta charset="utf-8"><title>dist smoke</title><script type="module" src="/smoke.js"></script>',
     },
-    '/smoke.js': { type: 'text/javascript', body: await bundle('browser.ts', 'browser') },
+    '/smoke.js': { type: 'text/javascript', body: await browserBundle() },
     '/quickjs.wasm': {
       type: 'application/wasm',
       body: await readFile(join(out, 'node_modules', 'quickjs-wasi', 'quickjs.wasm')),
     },
   };
-  // Real time, not --virtual-time-budget, which fast-forwards timers past real async work.
-  let settle: (text: string) => void = () => undefined;
-  const reported = new Promise<string>((resolve) => {
-    settle = resolve;
-  });
-  const server = createServer((request, response) => {
-    if (request.method === 'POST' && request.url === '/result') {
-      let text = '';
-      request.setEncoding('utf8');
-      request.on('data', (chunk: string) => {
-        text += chunk;
-      });
-      request.on('end', () => {
-        response.end();
-        settle(text);
-      });
+  const { createTrackerServer } = await import(pathToFileURL(join(out, 'src', 'smoke.ts')).href);
+  const tracker: { fetch(request: Request): Promise<Response>; close(): Promise<void> } =
+    createTrackerServer();
+  const server = createServer(async (request, response) => {
+    if (request.url === '/mcp') {
+      try {
+        const headers = new Headers();
+        for (let i = 0; i < request.rawHeaders.length; i += 2)
+          headers.append(request.rawHeaders[i]!, request.rawHeaders[i + 1]!);
+        const init = {
+          method: request.method ?? 'GET',
+          headers,
+          duplex: 'half',
+          ...(request.method === 'POST' && {
+            body: Readable.toWeb(request) as ReadableStream<Uint8Array>,
+          }),
+        };
+        const reply = await tracker.fetch(new Request('http://127.0.0.1/mcp', init));
+        response.writeHead(reply.status, Object.fromEntries(reply.headers));
+        response.end(Buffer.from(await reply.arrayBuffer()));
+      } catch (error) {
+        response.destroy(error instanceof Error ? error : undefined);
+      }
       return;
     }
     const file = files[request.url ?? ''];
@@ -278,43 +267,37 @@ async function browser(): Promise<void> {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
-  const child = spawn(
-    executable,
-    [
-      '--headless',
-      '--disable-gpu',
-      '--no-sandbox',
-      '--no-first-run',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${join(dir, 'profile')}`,
-      `http://127.0.0.1:${port}/`,
-    ],
-    { stdio: 'ignore' },
-  );
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const text = await Promise.race([
-      reported,
-      new Promise<string>((resolve) => {
-        timer = setTimeout(
-          () => resolve('DIST-SMOKE-FAILED no result within 120 seconds'),
-          120_000,
-        );
-      }),
-    ]);
-    if (!text.includes('DIST-SMOKE-PASSED'))
-      throw new Error(`the browser run did not pass:\n${text}`);
-    console.log(text.replace('DIST-SMOKE-PASSED', 'dist smoke passed in the browser'));
+    for (const engine of [chromium, firefox, webkit]) {
+      const browser = await engine.launch(engine === chromium ? { executablePath: chrome() } : {});
+      try {
+        step(`${engine.name()} ${browser.version()}`);
+        const page = await browser.newPage();
+        await page.goto(`http://127.0.0.1:${port}/`);
+        const result = await page.waitForFunction(() => document.body.dataset.result, undefined, {
+          timeout: 120_000,
+        });
+        const text = await result.jsonValue();
+        if (!text?.endsWith('DIST-SMOKE-PASSED'))
+          throw new Error(`${engine.name()} smoke failed: ${text}`);
+        console.log(text.replace('DIST-SMOKE-PASSED', `dist smoke passed on ${engine.name()}`));
+      } finally {
+        await browser.close();
+      }
+    }
   } finally {
-    clearTimeout(timer);
-    child.kill();
     server.close();
+    await tracker.close();
   }
 }
 
 await prepare();
 await typecheck();
 await node();
-await workerd();
+step('workerd');
+await testWorkerd(
+  join(out, 'src', 'worker.ts'),
+  join(out, 'node_modules', 'quickjs-wasi', 'quickjs.wasm'),
+);
 await browser();
-console.log('\nThe packed packages pass on Node, workerd and Chrome.');
+console.log('\nThe packed packages pass on Node, workerd, Chrome, Firefox and WebKit.');

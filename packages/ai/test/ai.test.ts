@@ -191,6 +191,32 @@ describe('SseDecoder', () => {
     assert.equal(cancelled, true);
   });
 
+  it('unlocks a paused reader on abort and skips buffered heartbeats', async () => {
+    const controller = new AbortController();
+    const seen: boolean[] = [];
+    const decoder = new SseDecoder({ onActivity: ({ keepAlive }) => seen.push(keepAlive) });
+    const body = bodyOf(['data: a\n\n: ping\n\ndata: b\n\n']);
+    const events = decoder.decode(body, controller.signal);
+    assert.deepEqual((await events.next()).value, { data: 'a' });
+    const reason = new Error('stop');
+    controller.abort(reason);
+    const locked = body.locked;
+    await assert.rejects(events.next(), (error) => error === reason);
+    assert.equal(locked, false);
+    assert.deepEqual(seen, [false]);
+  });
+
+  it('preserves multibyte text and CRLF across decoding windows in one transport chunk', async () => {
+    const value = `${'x'.repeat(16_384 - 7)}界`;
+    const padding = `:${'x'.repeat(16_384 - 6)}`;
+    const events = [];
+    for await (const event of new SseDecoder().decode(
+      bodyOf([`data: ${value}\r\n${padding}\r\n\r\ndata: tail\n\n`]),
+    ))
+      events.push(event.data);
+    assert.deepEqual(events, [value, 'tail']);
+  });
+
   it('releases the reader on early return even while source cancellation is pending', async () => {
     const cleanup = Promise.withResolvers<void>();
     const body = new ReadableStream<Uint8Array>({
@@ -856,10 +882,44 @@ describe('decorators', () => {
     }
   });
 
+  it('stops at the terminal reply without reading the provider again', async () => {
+    for (const wrap of [
+      (m: Model) => new RetryingModel(m),
+      (m: Model) => new FallbackModel([m, m]),
+      (m: Model) => new TimeoutModel(m, { idleMs: 1000 }),
+    ]) {
+      let readsAfterReply = 0;
+      let closed = 0;
+      const inner: Model = {
+        id: 'm',
+        provider: 'p',
+        info: {},
+        async *stream(request) {
+          try {
+            yield { type: 'done', message: { role: 'assistant', content: [] } };
+            readsAfterReply++;
+            throw retryable;
+          } finally {
+            assert.equal(request.signal.aborted, true);
+            closed++;
+          }
+        },
+      };
+      const events = await collect(wrap(inner).stream({ messages: [], signal: signal() }));
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ['done'],
+      );
+      assert.equal(readsAfterReply, 0);
+      assert.equal(closed, 1);
+    }
+  });
+
   it('reports a truncated committed stream without starting another attempt', async () => {
     for (const wrap of [
       (m: Model) => new RetryingModel(m),
       (m: Model) => new FallbackModel([m, m]),
+      (m: Model) => new TimeoutModel(m, { firstEventMs: 1000 }),
     ]) {
       const inner = new ScriptedModel([
         { events: [{ type: 'text', index: 0, text: 'partial' }] },

@@ -176,7 +176,7 @@ export function base64Decode(text: string): Uint8Array;
 
 export interface Clock { now(): number; sleep(ms: number, signal?: AbortSignal): Promise<void> }
 export class SystemClock implements Clock {}
-export class ManualClock implements Clock { advance(ms: number): void }           // for tests
+export class ManualClock implements Clock { constructor(start?: number, options?: { maxPending?: number }); advance(ms: number): void } // maxPending defaults to 10,000
 
 export class Semaphore {
   constructor(o: { limit: number; maxWaiting?: number });
@@ -247,6 +247,8 @@ export class ProviderError, AuthenticationError, RateLimitError, ContextOverflow
 // '/anthropic':  AnthropicModel (Messages API; ordered signed thinking; cache breakpoints), claudeThinking
 // '/google':     GeminiModel (thought signatures kept as replay data), thinkingConfig, geminiSchema
 // '/bedrock':    BedrockModel (Converse stream), SigV4Signer, EventStreamDecoder
+// EventStreamDecoder returns binary headers as Uint8Array, UUIDs as strings, and 64-bit integers
+// and epoch milliseconds as numbers when safe or bigint otherwise.
 // strictTools option on every provider: a StrictToolTransform port (StrictSchemaTransform satisfies it)
 // '/sse':        SseDecoder
 // '/testing':    ScriptedModel, textReply, toolCallReply, modelConformance
@@ -278,11 +280,19 @@ export class FunctionTool<S extends Schema> extends BaseTool<Static<S>>;
 export class ToolRegistry;
 export function parseGateDecision(value: unknown): GateDecision; // throws on malformed verdicts
 export class MemoryCheckpointer implements Checkpointer;
+export class PendingCheckpointError extends TokenfoldError { readonly settled: Promise<void> }
+export function awaitCheckpoint(write: Promise<void>, signal: AbortSignal): Promise<void>;
 // ports: Checkpointer, ToolGate, ToolResultFilter, SteeringSource, ContextPreparer, OverflowRecovery, ToolSelector, AgentObserver
 // internal collaborators: ToolExecutor, TurnRunner, BudgetTracker, EventDispatcher, Transcript
 // '/wire':    RunEvent, Frame, parseFrame, toRunEvent, ReplayBuffer (subscribe, since, gap), WireObserver, SseCodec
 // '/testing': RecordingObserver, checkpointerConformance
 ```
+
+If a checkpoint is still pending when its signal expires, the agent rejects with
+`PendingCheckpointError` (code `checkpoint_pending`). Its `settled` promise mirrors the
+adapter write. Wait for settlement and reload the authoritative transcript before retrying.
+The harness keeps the session busy while that write is pending, and durable runs retain
+the transcript lock until the write settles.
 
 ### `@tokenfold/harness`
 
@@ -314,7 +324,7 @@ export class SteerQueue implements SteeringSource ; export class CharTokenEstima
 Built. Ports with in-memory implementations; no platform implementations ship.
 
 ```ts
-export interface Workspace { read; readBytes; write(path, content, { expectedVersion? }); list(path, { limit?, recursive? }); stat; remove; rename }
+export interface Workspace { read; readBytes; write(path, content, { expectedVersion? }); list(path, { limit?, recursive? }); stat(path, signal?); remove(path, signal?); rename(from, to, signal?) }
 export class MemoryWorkspace implements Workspace;   // bounded files/bytes; versions v<n>
 export class FilteredWorkspace implements Workspace; // { workspace, hide: globs, ignoreCase?, maxRemoveScan? }; hidden paths read as absent, writes into them are invalid_path
 export function normalizePath(path): string;          // refuses absolute, '..', '\', control chars
@@ -342,7 +352,11 @@ A callback that fails after timeout frees the slot for an explicit retry.
 - A completed prompt never reruns. Each active attempt holds an exclusive lock on its transcript, including across workers using the same persistent store. The store retains the pending prompt name between attempts until its step result is recorded. A retry of a recorded step clears only its own reservation.
 - The transcript atomically records the prompt message and its operation ID with `appendOnce`.
   Retrying the same prompt after a crash leaves one message in storage. `MemorySessionStore`
-  implements this port. Persistent stores must retain the IDs across restarts.
+  implements this port. Persistent stores must retain the IDs across restarts. For a new user
+  prompt, `appendOnce` atomically appends an error result for each unanswered call in the prior
+  turn, followed by the user message and operation ID. Check the ID first so retrying an existing
+  prompt leaves its unanswered calls available for recovery. Adapter authors can verify this with
+  `durableTranscriptConformance` from `@tokenfold/runtime/testing`.
 - After a crash, only replay-safe calls run again; any other unanswered call is recorded with an
   unknown outcome.
 - A model turn that was in flight at the crash is asked again.
@@ -448,9 +462,9 @@ outcome, a reason code, the rule ids behind it and the policy digest.
 export class Policy { static create(doc, { engine? }): Promise<Policy>; readonly document; readonly digest; decide(req): Decision /* never throws */; recordable(req): { request, problem? } }
 export class RuleEngine implements PolicyEngine;     // rules: { id, effect, tools, agents?, onBehalfOf?, constraints? }; constraints: prefix | deny_glob | one_of | min | max
 export class Enforcer { constructor({ policy, log, approver?, approvalTimeoutMs?, mode?, shadow?, revoked?, clock?, maxGrants? }); enforce(req, { args?, principal?, signal? }): Promise<{ allowed, code, decision, approval?, record }> }
-export class DecisionLog { constructor(sink, { last? }); append(body): Promise<DecisionRecord>; static verify(records): Promise<{ ok, count, brokenAt? }> }
+export class DecisionLog { constructor(sink, { last? }); append(body): Promise<DecisionRecord>; static verify(records, { last?, expectedHead? }?): Promise<{ ok, count, brokenAt? }> }
 export class MemoryDecisionSink implements DecisionSink; export class DenyAllApprover implements PolicyApprover;
-export class PolicyReplayer { replay(records): { total, changed } }
+export class PolicyReplayer { replay(records): { total, changed, unreplayable? } }
 export class EnforcerToolPolicy { constructor(enforcer, { agent, map? }); decide(call, principal, signal) }   // structurally @tokenfold/harness ToolPolicy
 ```
 
@@ -466,7 +480,8 @@ How it behaves:
 - **Shadow mode:** allows every call but records what would have happened, and can evaluate a
   candidate policy beside the real one. It never asks the approver: an escalation is recorded as
   `shadow:approval_required`.
-- **Decision log:** a hash chain. Each record's hash covers its body, its sequence number and the
+- **Replay:** validation failures discard input values. The enforcer records whether request validation succeeded. Replay lists the sequence numbers of discarded inputs in `unreplayable`.
+- **Decision log:** a hash chain. An optional trusted `expectedHead` pins the final sequence number and hash. Each record's hash covers its body, its sequence number and the
   previous hash. A full or failing sink rejects the call instead of dropping history, so nothing
   runs without a record.
 
@@ -482,6 +497,8 @@ Changes from the earlier sketch, made while building:
 Built. Changes from the earlier sketch:
 - Environment config is the functions `otlpSinkFromEnv` and `otlpResource`, since a static-only class
   breaks the AGENTS.md rules.
+- OTLP `headers` apply to both collectors. `tracesHeaders` and `metricsHeaders` override matching
+  names for their respective requests.
 - `Batch` reports `droppedSpans` and `droppedMetrics`, and `SpanStatus` includes `unset`.
 - `recordError` records the error's type, never its message.
 - `TracedModel` is generic over the model it wraps.
@@ -540,7 +557,10 @@ How it behaves:
 - **Results:** framed as data from the server and clipped at both ends. Read-only hints count only
   when trusted.
 - **OAuth:** PKCE with S256 is required, the state is checked, and the issuer in the server's
-  metadata must match.
+  metadata must match. OAuthProvider requires a stable application-supplied `storageScope` for the
+  signed-in account. Store keys also include the MCP server, redirect URI and client metadata URL.
+  Tokens, client registrations and pending grants are bound to their issuer. Upgrading requires
+  fresh authorization because legacy store keys carry no ownership information.
 - **Resources and prompts:** listings are paged and bounded like tools (`maxResources`,
   `maxPrompts`, `maxPages`). `readResource` returns text or base64 blob contents and refuses
   more than `maxResourceBytes` (8 MiB by default) in one read.

@@ -37,12 +37,16 @@ result.end.reason; // 'complete'
 ```
 
 An `Agent` holds configuration, not a conversation, so one instance serves many runs. For a
-conversation that persists across runs, use `@tokenfold/harness`.
+conversation that persists across runs, use `@tokenfold/harness`. Each run captures its submitted
+messages, system text, signal, and checkpointer before asynchronous work begins.
 
 ## What the loop guarantees
 
 - **Every message is saved before the loop acts on it.** The `Checkpointer` is awaited for each
-  assistant reply and tool result, so storage never lags what has happened.
+  assistant reply and tool result. If a write stays pending after cancellation or a deadline,
+  `run` rejects with `PendingCheckpointError`. Its `settled` promise resolves when the write
+  succeeds or rejects when it fails. The same agent refuses a retry using that checkpointer
+  while the write is pending. After settlement, reload the transcript before retrying.
 - **Results are saved in call order**, even when calls run in parallel (`toolExecution: 'parallel'`,
   at most `limits.maxConcurrency` at once). A tool with `traits.sequential` makes its whole batch
   run one call at a time.
@@ -50,7 +54,7 @@ conversation that persists across runs, use `@tokenfold/harness`.
   the tool's schema, a spent budget, or a tool that throws all become error results the model reads
   and can correct.
 - **Stopping is honest.** When the signal aborts, a running tool gets `stopGraceMs` to finish. Then
-  every unanswered call gets a result that says what is known: "not run", or "may have partly taken
+  the loop attempts to record a result for each unanswered call: "not run", or "may have partly taken
   effect". Text that had streamed is kept as an `interrupted` reply.
 - **Resume repeats only what is safe.** `run({ resume: true })` runs the calls a lost run left
   unanswered, and only if their tools are `replaySafe`. Each call's `context.operationId` is stable

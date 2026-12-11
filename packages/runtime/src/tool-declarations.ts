@@ -2,7 +2,9 @@ import type { Tool } from '@tokenfold/agent';
 import { isJsonObject } from '@tokenfold/util';
 
 const MAX_DEPTH = 6;
-const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+function propertyName(name: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+}
 
 /**
  * TypeScript declarations for tools, so a model writing code-mode scripts knows each tool's input.
@@ -11,13 +13,8 @@ const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  */
 export function renderToolDeclarations(tools: readonly Tool[]): string {
   const methods = tools.map((tool) => {
-    const doc = tool.description
-      .replaceAll('*/', '*\\/')
-      .split('\n')
-      .map((line) => `   * ${line}`)
-      .join('\n');
-    const name = IDENTIFIER.test(tool.name) ? tool.name : JSON.stringify(tool.name);
-    return `  /**\n${doc}\n   */\n  ${name}(input: ${schemaToTypeScript(tool.parameters)}): Promise<unknown>;`;
+    const doc = tool.description.replaceAll('*/', '*\\/').replaceAll('\n', '\n   * ');
+    return `  /**\n   * ${doc}\n   */\n  ${propertyName(tool.name)}(input: ${schemaToTypeScript(tool.parameters)}): Promise<unknown>;`;
   });
   return [
     'declare const tools: {',
@@ -34,25 +31,18 @@ export function schemaToTypeScript(schema: unknown, depth = 0): string {
   if (Array.isArray(schema.enum))
     return schema.enum.map((v) => JSON.stringify(v)).join(' | ') || 'never';
   if (schema.const !== undefined) return JSON.stringify(schema.const);
-  const union = Array.isArray(schema.anyOf)
-    ? schema.anyOf
-    : Array.isArray(schema.oneOf)
-      ? schema.oneOf
-      : undefined;
-  if (union !== undefined)
-    return union.map((s) => schemaToTypeScript(s, depth + 1)).join(' | ') || 'unknown';
+  const union = [schema.anyOf, schema.oneOf].find(Array.isArray);
+  if (union) return union.map((s) => schemaToTypeScript(s, depth + 1)).join(' | ') || 'unknown';
   const types = Array.isArray(schema.type) ? schema.type : [schema.type];
   const rendered = types.map((type) => {
     switch (type) {
       case 'string':
-        return 'string';
       case 'number':
+      case 'boolean':
+      case 'null':
+        return type;
       case 'integer':
         return 'number';
-      case 'boolean':
-        return 'boolean';
-      case 'null':
-        return 'null';
       case 'array':
         return `Array<${schemaToTypeScript(schema.items, depth + 1)}>`;
       case 'object':
@@ -68,12 +58,11 @@ function objectType(schema: Record<string, unknown>, depth: number): string {
   const properties = isJsonObject(schema.properties) ? schema.properties : {};
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   const fields = Object.entries(properties).map(([key, value]) => {
-    const name = IDENTIFIER.test(key) ? key : JSON.stringify(key);
     const description =
       isJsonObject(value) && typeof value.description === 'string'
-        ? ` /** ${value.description.replaceAll('*/', '*\\/')} */`
+        ? ` /** ${value.description.replaceAll('*/', '*\\/')} */ `
         : '';
-    return `${description}${description ? ' ' : ''}${name}${required.has(key) ? '' : '?'}: ${schemaToTypeScript(value, depth + 1)}`;
+    return `${description}${propertyName(key)}${required.has(key) ? '' : '?'}: ${schemaToTypeScript(value, depth + 1)}`;
   });
   if (
     schema.additionalProperties !== undefined &&

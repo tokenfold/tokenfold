@@ -38,12 +38,29 @@ import { canonicalJson } from '@tokenfold/util';
 import { ENTRY_POINTS } from './entries.ts';
 
 export interface SmokeEnv {
+  readonly mcpUrl?: string;
   /** The QuickJS binary, loaded however the runtime loads files. */
   readonly quickjsWasm: BufferSource | WebAssembly.Module;
 }
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`smoke: ${message}`);
+}
+
+export function createTrackerServer(): McpServerHandler {
+  const lookup = new FunctionTool({
+    name: 'lookup_issue',
+    description: 'Look up an issue by id.',
+    input: s.object({ id: s.string({ pattern: '^ISSUE-\\d+$' }) }),
+    traits: { readOnly: true },
+    run: async ({ id }) => `${id}: uploads fail on flaky networks.`,
+  });
+  return new McpServerHandler({
+    name: 'tracker',
+    version: '1.0.0',
+    tools: [lookup],
+    authorizer: null,
+  });
 }
 
 /** Runs every check and returns one line per check passed. Throws on the first failure. */
@@ -58,27 +75,13 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
   passed.push(`${Object.keys(ENTRY_POINTS).length} entry points load`);
 
   check(canonicalJson({ b: 1, a: [true, null] }) === '{"a":[true,null],"b":1}', 'canonicalJson');
-  const issue = s.object({ id: s.string({ pattern: '^ISSUE-\\d+$' }) });
   passed.push('util and schema');
 
-  // An MCP server reached through fetch, approved tool by tool.
-  const lookup = new FunctionTool({
-    name: 'lookup_issue',
-    description: 'Look up an issue by id.',
-    input: issue,
-    traits: { readOnly: true },
-    run: async ({ id }) => `${id}: uploads fail on flaky networks.`,
-  });
-  const server = new McpServerHandler({
-    name: 'tracker',
-    version: '1.0.0',
-    tools: [lookup],
-    authorizer: null,
-  });
+  const server = env.mcpUrl ? undefined : createTrackerServer();
   const client = new McpClient({
     transport: new StreamableHttpTransport({
-      url: 'https://tracker.example/mcp',
-      fetch: (input, init) => server.fetch(new Request(input, init)),
+      url: env.mcpUrl ?? 'https://tracker.example/mcp',
+      ...(server && { fetch: (input, init) => server.fetch(new Request(input, init)) }),
     }),
   });
   const approvals = new ApprovalCatalog();
@@ -189,5 +192,6 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
   passed.push('quickjs');
 
   await client.close();
+  await server?.close();
   return passed;
 }

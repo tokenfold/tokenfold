@@ -3,9 +3,12 @@ export async function* readChunks(
   signal?: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
   const reader = body.getReader();
-  let finished = false;
+  let released = false;
   const cancel = (): void => {
+    if (released) return;
+    released = true;
     void reader.cancel(signal?.reason).catch(() => undefined);
+    reader.releaseLock();
   };
   signal?.addEventListener('abort', cancel, { once: true });
   try {
@@ -13,15 +16,11 @@ export async function* readChunks(
       signal?.throwIfAborted();
       const chunk = await reader.read();
       signal?.throwIfAborted();
-      if (chunk.done) {
-        finished = true;
-        return;
-      }
+      if (chunk.done) return;
       yield chunk.value;
     }
   } finally {
     signal?.removeEventListener('abort', cancel);
-    if (!finished) cancel();
-    reader.releaseLock();
+    cancel();
   }
 }

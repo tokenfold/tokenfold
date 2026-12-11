@@ -110,7 +110,19 @@ function runFile(
     let compileError: unknown;
     try {
       const validator = compiler.compile(group.schema);
-      validate = (value) => validator.is(value);
+      validate = (value) => {
+        const result = validator.validate(value);
+        assert.equal(result.ok, validator.is(value), group.description);
+        if (result.ok) assert.equal(result.value, value);
+        else {
+          assert.ok(result.issues.length > 0 && result.issues.length <= compiler.maxIssues);
+          for (const issue of result.issues) {
+            assert.ok(issue.path === '' || issue.path.startsWith('/'), issue.path);
+            assert.ok(issue.message.length > 0 && issue.keyword.length > 0);
+          }
+        }
+        return result.ok;
+      };
     } catch (error) {
       compileError = error;
     }

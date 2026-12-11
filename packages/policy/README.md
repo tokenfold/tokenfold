@@ -87,12 +87,26 @@ the decision log before returning:
 ## Decision log
 
 `DecisionLog` chains each record to the one before it: the record's hash covers its body, its
-sequence number and the previous hash. `DecisionLog.verify(records)` finds the first record that
-was changed, removed or reordered. A `DecisionSink` must not resolve `append` until the record is
-durable. If it fails, the call is rejected and the chain is unchanged, so `EnforcerToolPolicy`
-stops the run rather than act without a record.
+sequence number and the previous hash. `DecisionLog.verify(records)` checks continuity from
+sequence 1 and recomputes each hash. To verify a later segment, pass `{ last: checkpoint }` with
+the trusted sequence number and hash immediately preceding that segment.
+
+To detect a missing tail, pass `expectedHead` with the final sequence number and hash saved
+independently of the records being checked. A short segment reports the first missing sequence in
+`brokenAt`. An extra record or mismatched final hash also fails verification. For a trusted empty
+log, use `{ seq: 0, hash: GENESIS }`.
+
+A `DecisionSink` must not resolve `append` until the record is durable. If it fails, the call is
+rejected and the chain is unchanged, so `EnforcerToolPolicy` stops the run rather than act
+without a record.
 
 ## Replay
 
-`new PolicyReplayer(candidate).replay(records)` re-decides logged requests under a candidate policy
-and lists the decisions that would change, before the candidate ships.
+`new PolicyReplayer(candidate).replay(records)` evaluates the declared inputs retained by the
+original policy. The report lists outcome changes in `changed`. If validation discarded the
+original inputs, the record's sequence number appears in `unreplayable` and counts toward
+`total`.
+
+Older records have no `requestValid` marker. Replay conservatively skips denials with code
+`invalid_input`, `invalid_request`, or `path_traversal`, including custom engines that reused
+those codes.

@@ -5,7 +5,8 @@ export {
   type Retainer,
   summaryMessage,
 } from './compactor.ts';
-export { Harness, type HarnessOptions, interruptedResult } from './harness.ts';
+export { Harness, type HarnessOptions } from './harness.ts';
+export { interruptedResult } from './interrupted-result.ts';
 export {
   AllowAllPolicy,
   type ApprovalAnswer,

@@ -1,4 +1,4 @@
-import { isJsonObject, type Json, type JsonObject } from '@tokenfold/util';
+import { isJsonObject, type Json, type JsonObject, randomId } from '@tokenfold/util';
 import {
   BaseModel,
   type BaseModelOptions,
@@ -258,7 +258,7 @@ export class ChatCompletionsModel extends BaseModel {
     const cut = stopReason === 'length';
     const toolCalls: ToolCallPart[] = [...calls.entries()]
       .sort(([a], [b]) => a - b)
-      .map(([, call], i) => {
+      .map(([, call]) => {
         const parsed = cut
           ? { arguments: {}, argumentsError: CUT_OFF }
           : parseToolArguments(call.arguments);
@@ -268,7 +268,7 @@ export class ChatCompletionsModel extends BaseModel {
             : parsed.arguments;
         return {
           type: 'tool_call',
-          id: call.id ?? `call_${i}`,
+          id: call.id ?? `call_${randomId()}`,
           name: call.name,
           ...parsed,
           arguments: args,

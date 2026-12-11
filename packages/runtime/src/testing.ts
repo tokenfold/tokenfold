@@ -1,8 +1,15 @@
 // Test helpers: a script engine that runs functions, and conformance checks for `Workspace` and
 // `DurableStep`.
 
-import { type Clock, type Json, ManualClock, requireInteger, SystemClock } from '@tokenfold/util';
-import type { DurableStep, PromptLock } from './durable.ts';
+import {
+  type Clock,
+  type Json,
+  ManualClock,
+  raceAbort,
+  requireInteger,
+  SystemClock,
+} from '@tokenfold/util';
+import type { DurableStep, DurableTranscript, PromptLock } from './durable.ts';
 import { WorkspaceError } from './errors.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
 import type { Workspace } from './workspace.ts';
@@ -48,7 +55,8 @@ export class FakeScriptEngine implements ScriptEngine {
     const timer = (async () => {
       let delay = remaining;
       while (delay > 0) {
-        await clock.sleep(delay, signal);
+        await raceAbort(clock.sleep(delay, signal), signal);
+        signal.throwIfAborted();
         delay = options.deadline - clock.now();
       }
       throw overdue;
@@ -163,6 +171,55 @@ export function scriptEngineConformance(
         }
       },
     })),
+  ];
+}
+
+/** Checks prompt deduplication and tool-result ordering on a fresh durable transcript. */
+export function durableTranscriptConformance(
+  create: () => DurableTranscript | Promise<DurableTranscript>,
+): ConformanceCase[] {
+  return [
+    {
+      name: 'closes unanswered calls only when appending a new prompt',
+      async run() {
+        const store = await create();
+        const signal = new AbortController().signal;
+        const first = { role: 'user', content: [{ type: 'text', text: 'first' }] } as const;
+        const next = { role: 'user', content: [{ type: 'text', text: 'next' }] } as const;
+        await store.appendOnce('first', first, signal);
+        await store.append(
+          {
+            role: 'assistant',
+            content: ['answered', 'pending'].map((id) => ({
+              type: 'tool_call',
+              name: 'read',
+              arguments: {},
+              id,
+            })),
+          },
+          signal,
+        );
+        await store.append(
+          { role: 'tool', callId: 'answered', content: [{ type: 'text', text: 'ok' }] },
+          signal,
+        );
+        await store.appendOnce('first', first, signal);
+        if ((await store.read(signal)).length !== 3)
+          throw new Error('A retry changed its unfinished turn.');
+        await store.appendOnce('next', next, signal);
+        await store.appendOnce('next', next, signal);
+        const messages = await store.read(signal);
+        const result = messages[3];
+        if (
+          messages.length !== 5 ||
+          messages[4]?.role !== 'user' ||
+          result?.role !== 'tool' ||
+          result.callId !== 'pending' ||
+          result.isError !== true
+        )
+          throw new Error('A new prompt must follow a result for every outstanding tool call.');
+      },
+    },
   ];
 }
 
@@ -301,6 +358,34 @@ export function workspaceConformance(
         if ((await ws.stat('d/sub/two')) !== null)
           fail('removing a directory must remove what is below it');
         await rejectsWith(ws.remove('nothing'), 'not_found', 'removing a missing path');
+      },
+    },
+    {
+      name: 'preserves files when stat, remove or rename is cancelled',
+      async run() {
+        const ws = await create();
+        const { version } = await ws.write('d/f', 'keep');
+        const reason = new Error('cancelled');
+        const signal = AbortSignal.abort(reason);
+        for (const operation of [
+          () => ws.stat('d/f', signal),
+          () => ws.rename('d/f', 'moved', signal),
+          () => ws.remove('d', signal),
+        ]) {
+          try {
+            await operation();
+          } catch (error) {
+            if (error === reason) continue;
+            throw error;
+          }
+          fail('a cancelled operation must reject with the signal reason');
+        }
+        if (
+          (await ws.stat('d/f'))?.version !== version ||
+          (await ws.read('d/f')) !== 'keep' ||
+          (await ws.stat('moved')) !== null
+        )
+          fail('cancelled operations must preserve the original path, version and contents');
       },
     },
     {

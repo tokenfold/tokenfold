@@ -256,6 +256,19 @@ describe('gates', () => {
     assert.equal(denied.reasonCode, 'secret');
   });
 
+  it('bounds gate refusal text before checkpointing it', async () => {
+    const { run, checkpointer } = setup([toolCallReply('echo', { text: 'a' }), textReply('ok')], {
+      tools: [echoTool()],
+      limits: { maxTurns: 2, maxToolResultChars: 100 },
+      gate: { check: async () => ({ allow: false, reason: 'r'.repeat(300) }) },
+    });
+    await run();
+    assert.equal(
+      messageText(toolResults(checkpointer.messages)[0]!),
+      `${'r'.repeat(100)}\n[Output cut at 100 characters.]`,
+    );
+  });
+
   it('stops the run when a gate says stop, marking the rest not run', async () => {
     const log: string[] = [];
     const { run, model } = setup(
@@ -339,6 +352,84 @@ describe('parallel execution', () => {
       toolResults(result.messages).map((m) => messageText(m)),
       ['waited 40', 'waited 5', 'waited 25', 'waited 10', 'waited 1'],
     );
+  });
+
+  it('refuses queued calls after a parallel tool stops the run', async () => {
+    const started: string[] = [];
+    const { run, observer } = setup(
+      [callsReply(['1', '2', '3'].map((id) => ({ id, name: 'work', args: {} })))],
+      {
+        toolExecution: 'parallel',
+        limits: { maxTurns: 2, maxConcurrency: 1 },
+        tools: [
+          new FunctionTool({
+            name: 'work',
+            description: 'Work',
+            input: s.object({}),
+            run: async (_, ctx) => {
+              started.push(ctx.callId);
+              await Promise.resolve();
+              ctx.stopRun();
+              return 'finished';
+            },
+          }),
+        ],
+      },
+    );
+    const result = await run();
+    assert.equal(result.end.reason, 'stopped');
+    assert.deepEqual(started, ['1']);
+    assert.deepEqual(
+      toolResults(result.added).map((m) => [m.callId, m.isError === true]),
+      [
+        ['1', false],
+        ['2', true],
+        ['3', true],
+      ],
+    );
+    assert.deepEqual(
+      observer.of('tool_end').map((e) => e.blocked),
+      [false, true, true],
+    );
+  });
+
+  it('leaves queued calls unstarted after a checkpoint failure', async () => {
+    const release = Promise.withResolvers<void>();
+    const started: string[] = [];
+    const { run } = setup(
+      [callsReply(['1', '2', '3'].map((id) => ({ id, name: 'work', args: {} })))],
+      {
+        toolExecution: 'parallel',
+        limits: { maxTurns: 2, maxConcurrency: 1 },
+        tools: [
+          new FunctionTool({
+            name: 'work',
+            description: 'Work',
+            input: s.object({}),
+            run: async (_, ctx) => {
+              started.push(ctx.callId);
+              if (ctx.callId === '2') await release.promise;
+              return 'finished';
+            },
+          }),
+        ],
+      },
+    );
+    const failure = new Error('checkpoint failed');
+    await assert.rejects(
+      run(undefined, {
+        checkpointer: {
+          save: async (message: Message) => {
+            if (message.role === 'tool') {
+              setTimeout(() => release.resolve(), 0);
+              throw failure;
+            }
+          },
+        },
+      }),
+      (error) => error === failure,
+    );
+    assert.ok(!started.includes('3'));
   });
 
   it('runs a batch one at a time when any tool is sequential', async () => {
@@ -773,6 +864,78 @@ describe('results, selection and observers', () => {
 });
 
 describe('MemoryCheckpointer conformance', () => {
+  it('preserves the last slot for the save that commits first', async () => {
+    const store = new MemoryCheckpointer({ maxMessages: 1 });
+    const inner = userMessage('inner');
+    let saved: Promise<void> | undefined;
+    await assert.rejects(
+      store.save(
+        {
+          role: 'user',
+          get content() {
+            saved = store.save(inner, signal());
+            return userMessage('outer').content;
+          },
+        },
+        signal(),
+      ),
+      { code: 'checkpoint_full' },
+    );
+    await saved;
+    assert.deepEqual(store.messages, [inner]);
+  });
+
+  it('leaves the slot available when cancelled while copying the message', async () => {
+    const store = new MemoryCheckpointer({ maxMessages: 1 });
+    const controller = new AbortController();
+    await assert.rejects(
+      store.save(
+        {
+          role: 'user',
+          get content() {
+            controller.abort();
+            return userMessage('cancelled').content;
+          },
+        },
+        controller.signal,
+      ),
+      (error) => error === controller.signal.reason,
+    );
+    const next = userMessage('next');
+    await store.save(next, signal());
+    assert.deepEqual(store.messages, [next]);
+  });
+
+  it('accepts adapters that deserialize message fields in a different order', async () => {
+    for (const check of checkpointerConformance(() => {
+      const checkpointer = new MemoryCheckpointer();
+      return {
+        checkpointer,
+        read: async () =>
+          checkpointer.messages.map((m) => Object.assign({ content: m.content }, m)),
+      };
+    }))
+      await check.run();
+  });
+
+  it('detects adapters that commit a pre-cancelled save before rejecting', async () => {
+    const checks = checkpointerConformance(() => {
+      const store = new MemoryCheckpointer();
+      return {
+        checkpointer: {
+          async save(message, s) {
+            await store.save(message, signal());
+            s.throwIfAborted();
+          },
+        },
+        read: async () => store.messages,
+      };
+    });
+    await assert.rejects(async () => {
+      for (const check of checks) await check.run();
+    }, /cancelled save/);
+  });
+
   for (const check of checkpointerConformance(() => {
     const checkpointer = new MemoryCheckpointer();
     return { checkpointer, read: async () => checkpointer.messages };

@@ -1,6 +1,7 @@
 import { BaseTool, type ToolContext, type ToolResult } from '@tokenfold/agent';
 import { s } from '@tokenfold/schema';
-import { raceAbort, requireInteger, safeCall } from '@tokenfold/util';
+import { raceAbort, safeCall } from '@tokenfold/util';
+import { integerOptions, requireMethods } from './options.ts';
 
 export interface ExecOptions {
   readonly cwd?: string;
@@ -56,16 +57,12 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
       description: 'Run a shell command and return its exit code and combined output.',
       input: SHELL_INPUT,
     });
-    if (typeof shell?.exec !== 'function') throw new TypeError('shell must be a Shell.');
-    this.#shell = shell;
+    this.#shell = requireMethods(shell, 'exec');
     this.#cwd = options.cwd;
-    this.timeoutMs = requireInteger(options.timeoutMs ?? 120_000, 'timeoutMs', { min: 1 });
-    this.maxTimeoutMs = requireInteger(options.maxTimeoutMs ?? 600_000, 'maxTimeoutMs', {
-      min: this.timeoutMs,
-    });
-    this.maxOutputBytes = requireInteger(options.maxOutputBytes ?? 64 * 1024, 'maxOutputBytes', {
-      min: 1,
-    });
+    const limit = integerOptions(options);
+    this.timeoutMs = limit('timeoutMs', 120_000);
+    this.maxTimeoutMs = limit('maxTimeoutMs', 600_000, this.timeoutMs);
+    this.maxOutputBytes = limit('maxOutputBytes', 64 * 1024);
   }
 
   protected async run(
@@ -104,15 +101,12 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
       result.output.length * 3 <= this.maxOutputBytes
         ? result.output
         : utf8Prefix(result.output, this.maxOutputBytes).text;
-    const notes = [
-      ...(result.truncated || output.length < result.output.length
-        ? [`[Output cut at ${this.maxOutputBytes} bytes.]`]
-        : []),
-      ...(result.timedOut ? ['[The command timed out.]'] : []),
-    ];
-    const text = [`exit code ${result.exitCode}`, output, ...notes]
-      .filter((line) => line !== '')
-      .join('\n');
+    const lines = [`exit code ${result.exitCode}`];
+    if (output) lines.push(output);
+    if (result.truncated || output.length < result.output.length)
+      lines.push(`[Output cut at ${this.maxOutputBytes} bytes.]`);
+    if (result.timedOut) lines.push('[The command timed out.]');
+    const text = lines.join('\n');
     return { content: [{ type: 'text', text }], isError: result.exitCode !== 0 || result.timedOut };
   }
 }
