@@ -6,6 +6,7 @@ import {
   GitignoreMatcher,
   MemorySkillSource,
   parseManifest,
+  Skill,
   SkillBundle,
   SkillLoader,
   SkillPromotion,
@@ -17,6 +18,100 @@ const codes = (d: readonly { code: string }[]): string[] => d.map((x) => x.code)
 function skillMd(name: string, description: string, body = 'Do the thing.'): string {
   return `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}\n`;
 }
+
+describe('skill source and discovery boundaries', () => {
+  it('registers the skill metadata and file map that were validated', async () => {
+    const digest = await sha256('skill');
+    const files = new Map([['SKILL.md', digest]]);
+    let names = 0;
+    const init = {
+      get name() {
+        return ++names === 1 ? 'sample' : 'invalid name';
+      },
+      description: 'A sample skill.',
+      activation: 'model' as const,
+      fields: {},
+      dir: 'sample',
+      files,
+      digest,
+      body: 'Instructions.',
+    };
+    const skill = new Skill(init);
+    assert.equal(new SkillRegistry([skill]).get('sample'), skill);
+    assert.equal(names, 1);
+    let reads = 0;
+    assert.ok(
+      new Skill({
+        ...init,
+        name: 'sample',
+        get files() {
+          return ++reads === 1 ? files : new Map();
+        },
+      }).files.has('SKILL.md'),
+    );
+    assert.equal(reads, 1);
+  });
+
+  it('keeps the submitted discovery roots after the caller reuses its array', async () => {
+    const loader = new SkillLoader({
+      source: new MemorySkillSource({
+        'chosen/a.md': skillMd('a', 'Chosen.'),
+        'other/b.md': skillMd('b', 'Other.'),
+      }),
+    });
+    const roots = ['empty', 'chosen'];
+    const pending = SkillRegistry.discover(loader, roots);
+    roots[1] = 'other';
+    const { registry } = await pending;
+    assert.deepEqual(
+      registry.list().map((skill) => skill.name),
+      ['a'],
+    );
+  });
+
+  it('keeps the submitted cancellation signal across discovery roots', async () => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const loader = new SkillLoader({
+      source: {
+        async *list(prefix) {
+          options.signal = new AbortController().signal;
+          if (prefix === 'second/') controller.abort();
+          yield prefix;
+        },
+        async read() {
+          return new Uint8Array();
+        },
+      },
+    });
+    await assert.rejects(
+      SkillRegistry.discover(loader, ['first', 'second'], options),
+      (e) => e === controller.signal.reason,
+    );
+  });
+
+  it('rejects a cancelled listing even when the source is empty', async () => {
+    const signal = AbortSignal.abort();
+    await assert.rejects(
+      new MemorySkillSource().list('', signal).next(),
+      (e) => e === signal.reason,
+    );
+  });
+
+  it('observes cancellation when a listing resumes after its final path', async () => {
+    const controller = new AbortController();
+    const listing = new MemorySkillSource({ a: 'one' }).list('', controller.signal);
+    assert.equal((await listing.next()).value, 'a');
+    controller.abort();
+    await assert.rejects(listing.next(), (e) => e === controller.signal.reason);
+  });
+
+  it('preserves file contents after an invalid replacement', async () => {
+    const source = new MemorySkillSource({ file: 'saved' });
+    assert.throws(() => source.write('file', 5 as never), TypeError);
+    assert.equal(new TextDecoder().decode(await source.read('file')), 'saved');
+  });
+});
 
 describe('GitignoreMatcher', () => {
   it('matches the common syntax, last pattern winning', () => {

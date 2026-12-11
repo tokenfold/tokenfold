@@ -3,6 +3,7 @@ import { SkillError } from './errors.ts';
 import type { SkillLoader } from './loader.ts';
 import { joinPath, normalizeDir } from './paths.ts';
 import { SKILL_FILE, type Skill, sortedSkills } from './skill.ts';
+import { scanPaths } from './source.ts';
 import type { Diagnostic, SkillMeta, SkillProvider } from './types.ts';
 
 export interface DiscoverOptions {
@@ -31,8 +32,9 @@ export class SkillRegistry implements SkillProvider {
   constructor(skills: readonly Skill[] = []) {
     const map = new Map<string, Skill>();
     for (const skill of skills) {
-      if (map.has(skill.name)) throw new TypeError(`Duplicate skill name: ${skill.name}.`);
-      map.set(skill.name, skill);
+      const name = skill.name;
+      if (map.has(name)) throw new TypeError(`Duplicate skill name: ${name}.`);
+      map.set(name, skill);
     }
     this.#skills = map;
   }
@@ -42,32 +44,36 @@ export class SkillRegistry implements SkillProvider {
     roots: readonly string[],
     options: DiscoverOptions = {},
   ): Promise<{ registry: SkillRegistry; diagnostics: Diagnostic[] }> {
+    const { signal } = options;
     const maxSkills = requireInteger(options.maxSkills ?? 1000, 'maxSkills', { min: 1 });
     const maxPaths = requireInteger(options.maxPaths ?? 100_000, 'maxPaths', { min: 1 });
     const diagnostics: Diagnostic[] = [];
     const chosen = new Map<string, Skill>();
-    options.signal?.throwIfAborted();
-    rootsLoop: for (const given of roots) {
-      options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
+    rootsLoop: for (const given of [...roots]) {
+      signal?.throwIfAborted();
       const root = normalizeDir(given);
       const dirs = new Set<string>();
       const singles: string[] = [];
-      let listed = 0;
-      for await (const path of loader.source.list(root === '' ? '' : `${root}/`, options.signal)) {
-        options.signal?.throwIfAborted();
-        if (++listed > maxPaths) {
-          diagnostics.push({
-            level: 'error',
-            code: 'too_many_paths',
-            message: `More than ${maxPaths} paths under this root; this root was skipped.`,
-            path: root,
-          });
-          continue rootsLoop;
-        }
-        const rest = root === '' ? path : path.slice(root.length + 1);
-        if (rest === 'SKILL.md') dirs.add(root);
-        else if (path.endsWith('/SKILL.md')) dirs.add(path.slice(0, -'/SKILL.md'.length));
-        else if (!rest.includes('/') && SKILL_FILE.test(rest)) singles.push(path);
+      const complete = await scanPaths(
+        loader.source,
+        root,
+        maxPaths,
+        (path, rest) => {
+          if (rest === 'SKILL.md') dirs.add(root);
+          else if (path.endsWith('/SKILL.md')) dirs.add(path.slice(0, -'/SKILL.md'.length));
+          else if (!rest.includes('/') && SKILL_FILE.test(rest)) singles.push(path);
+        },
+        signal,
+      );
+      if (!complete) {
+        diagnostics.push({
+          level: 'error',
+          code: 'too_many_paths',
+          message: `Skipped root with more than ${maxPaths} paths.`,
+          path: root,
+        });
+        continue;
       }
       // A skill's own subdirectories are part of it, not skills of their own.
       const skillDirs = [...dirs].sort().filter((dir) => {
@@ -84,9 +90,9 @@ export class SkillRegistry implements SkillProvider {
       ] as const) {
         for (const path of paths) {
           const result = single
-            ? await loader.loadFile(path, options.signal)
-            : await loader.load(path, options.signal);
-          options.signal?.throwIfAborted();
+            ? await loader.loadFile(path, signal)
+            : await loader.load(path, signal);
+          signal?.throwIfAborted();
           // Markdown without frontmatter (a README) is not a single-file skill.
           if (single && result.diagnostics.some((d) => d.code === 'missing_frontmatter')) continue;
           diagnostics.push(...result.diagnostics);
@@ -97,7 +103,7 @@ export class SkillRegistry implements SkillProvider {
             diagnostics.push({
               level: 'warning',
               code: 'name_collision',
-              message: `Skill ${skill.name} at ${where(skill)} is hidden by the one at ${where(winner)}.`,
+              message: `Duplicate skill ${skill.name}; using ${where(winner)}.`,
               path: where(skill),
             });
             continue;
@@ -106,7 +112,7 @@ export class SkillRegistry implements SkillProvider {
             diagnostics.push({
               level: 'error',
               code: 'too_many_skills',
-              message: `More than ${maxSkills} skills; the rest were not loaded.`,
+              message: `Stopped after ${maxSkills} skills.`,
               path: where(skill),
             });
             break rootsLoop;
@@ -154,7 +160,7 @@ export function skillIndex(skills: readonly SkillMeta[], options: IndexOptions =
   const lines: string[] = [];
   if (options.toolName !== undefined) {
     lines.push(
-      `When a task matches a skill's description, load it with the ${escapeXml(options.toolName)} tool before starting.`,
+      `If a skill matches the task, load it with the ${escapeXml(options.toolName)} tool before starting.`,
     );
   }
   lines.push('<available_skills>');
