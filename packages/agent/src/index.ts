@@ -1,6 +1,8 @@
 export { Agent } from './agent.ts';
 export { parseGateDecision } from './gate-decision.ts';
 export { MemoryCheckpointer } from './memory-checkpointer.ts';
+export { PendingCheckpointError } from './pending-checkpoint-error.ts';
+export { awaitCheckpoint } from './support.ts';
 export {
   BaseTool,
   type BaseToolOptions,

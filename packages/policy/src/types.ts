@@ -123,6 +123,8 @@ export type FinalOutcome = 'allow' | 'deny';
 /** One entry of the decision log. `hash` chains it to the record before it. */
 export interface DecisionRecord {
   readonly schema: 'tokenfold.decision.v1';
+  /** Whether validation retained the declared inputs. Absent on older records. */
+  readonly requestValid?: boolean;
   readonly seq: number;
   readonly ts: number;
   readonly mode: 'enforce' | 'shadow';

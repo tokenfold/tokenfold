@@ -17,14 +17,14 @@ import { decodeUtf8, skillDigest } from './digests.ts';
 import { SkillError } from './errors.ts';
 import { FrontmatterParser } from './frontmatter.ts';
 import { type SkillLimits, skillLimits } from './loader.ts';
-import { joinPath, normalizeDir, skillPathProblem } from './paths.ts';
+import { joinPath, skillPathProblem } from './paths.ts';
 import {
-  MAX_DESCRIPTION_CHARS,
-  MAX_NAME_CHARS,
+  descriptionProblem,
   SKILL_FILE,
-  SKILL_NAME,
   type Skill,
   sortedSkills,
+  validActivation,
+  validSkillName,
 } from './skill.ts';
 import { readBytes, type SkillSource } from './source.ts';
 import type { Activation, Frontmatter, SkillMeta, SkillProvider } from './types.ts';
@@ -425,25 +425,14 @@ export function parseManifest(value: unknown): BundleManifest {
     if (Object.keys(entry).some((k) => !allowed.has(k))) fail(`skills[${i}] has an unknown field`);
     const { name, description, activation, fields, dir, digest, files } = entry;
     const main = entry.entry ?? 'SKILL.md';
-    if (typeof name !== 'string' || !SKILL_NAME.test(name) || name.length > MAX_NAME_CHARS)
-      fail(`skills[${i}].name is invalid`);
+    if (!validSkillName(name)) fail(`skills[${i}].name is invalid`);
     if (names.has(name as string)) fail(`duplicate skill ${name as string}`);
     names.add(name as string);
-    if (
-      typeof description !== 'string' ||
-      description === '' ||
-      description.length > MAX_DESCRIPTION_CHARS
-    )
-      fail(`skills[${i}].description is invalid`);
-    if (activation !== 'model' && activation !== 'manual' && activation !== 'always')
-      fail(`skills[${i}].activation is invalid`);
+    if (descriptionProblem(description)) fail(`skills[${i}].description is invalid`);
+    if (!validActivation(activation)) fail(`skills[${i}].activation is invalid`);
     if (!isJsonObject(fields)) fail(`skills[${i}].fields is invalid`);
-    if (typeof dir !== 'string') fail(`skills[${i}].dir is invalid`);
-    try {
-      if (normalizeDir(dir as string) !== dir) fail(`skills[${i}].dir is not normalized`);
-    } catch {
+    if (typeof dir !== 'string' || (dir !== '' && skillPathProblem(dir) !== undefined))
       fail(`skills[${i}].dir is invalid`);
-    }
     if (!isDigest(digest)) fail(`skills[${i}].digest is invalid`);
     // A single-file skill names its file and has no others; `entry: "SKILL.md"` is not written.
     if (

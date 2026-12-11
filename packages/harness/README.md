@@ -46,8 +46,9 @@ as "outcome unknown", so the model knows to check before repeating it. With
 `replayInterrupted: true`, `resume()` instead runs the replay-safe calls again.
 
 Stopping a prompt releases a pending session read. If a transcript append has already
-started, the harness waits for it to settle before accepting another prompt. A completed
-append is available to `resume()`. Queued follow-ups and steering messages retain the
+started, the harness keeps the session busy until it settles. An agent checkpoint that
+outlasts its signal rejects the active prompt with `PendingCheckpointError`. A later
+`resume()` reads the stored transcript after settlement. Queued follow-ups and steering messages retain the
 content they had when submitted.
 
 ## Sessions

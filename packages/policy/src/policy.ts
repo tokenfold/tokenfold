@@ -29,6 +29,10 @@ export interface Recordable {
   readonly problem?: readonly [code: string, reason: string];
 }
 
+export function deniedDecision(digest: Digest, code: string, reasons: readonly string[]): Decision {
+  return { id: randomId(12), outcome: 'deny', code, reasons, ruleIds: [], digest };
+}
+
 /**
  * A validated policy document and the engine that evaluates it. Create one with `Policy.create`,
  * which validates the document and computes its digest. `decide` never throws: anything that goes
@@ -62,47 +66,38 @@ export class Policy {
 
   /** The decision for a request. Never throws. */
   decide(request: DecisionRequest): Decision {
-    const id = randomId(12);
-    const deny = (
-      code: string,
-      reasons: readonly string[],
-      ruleIds: readonly string[] = [],
-    ): Decision => ({
-      id,
-      outcome: 'deny',
-      code,
-      reasons,
-      ruleIds,
-      digest: this.digest,
-    });
     try {
       const { request: canonical, problem } = this.recordable(request);
-      if (problem !== undefined) return deny(problem[0], [problem[1]]);
+      if (problem !== undefined) return deniedDecision(this.digest, problem[0], [problem[1]]);
+      const tool = canonical.tool;
       const verdict = this.#engine.evaluate(this.document, canonical);
+      if (!isJsonObject(verdict as unknown)) throw new TypeError();
+      const { outcome, code, errors, ruleIds } = verdict;
       if (
-        !isJsonObject(verdict as unknown) ||
-        typeof verdict.outcome !== 'string' ||
-        !OUTCOMES.has(verdict.outcome) ||
-        typeof verdict.code !== 'string' ||
-        !Array.isArray(verdict.ruleIds) ||
-        !Array.isArray(verdict.errors)
-      ) {
-        return deny('engine_error', ['The policy engine returned an invalid verdict.']);
-      }
-      if (verdict.errors.length > 0) return deny('evaluation_error', verdict.errors.map(String));
+        !OUTCOMES.has(outcome) ||
+        typeof code !== 'string' ||
+        !Array.isArray(ruleIds) ||
+        !Array.isArray(errors)
+      )
+        throw new TypeError();
+      const ids = [...ruleIds];
+      const reasons = [...errors];
+      if (
+        !ids.every((id) => typeof id === 'string') ||
+        !reasons.every((reason) => typeof reason === 'string')
+      )
+        throw new TypeError();
+      if (reasons.length) return deniedDecision(this.digest, 'evaluation_error', reasons);
       return {
-        id,
-        outcome: verdict.outcome as Outcome,
-        code: verdict.code,
-        reasons: reasonsFor(verdict.outcome as Outcome, verdict.code, request.tool),
-        ruleIds: [...verdict.ruleIds],
+        id: randomId(12),
+        outcome,
+        code,
+        reasons: reasonsFor(outcome, code, tool),
+        ruleIds: ids,
         digest: this.digest,
       };
-    } catch (error) {
-      // Fails closed: an engine that throws denies.
-      return deny('engine_error', [
-        error instanceof Error ? error.message : 'The policy engine failed.',
-      ]);
+    } catch {
+      return deniedDecision(this.digest, 'engine_error', ['The policy engine failed.']);
     }
   }
 
@@ -112,64 +107,60 @@ export class Policy {
    * is a problem, never silently rewritten.
    */
   recordable(request: DecisionRequest): Recordable {
+    const identity = { agent: '', tool: '' };
     const fail = (code: string, reason: string): Recordable => ({
-      request: {
-        agent: String(request?.agent ?? ''),
-        tool: String(request?.tool ?? ''),
-        inputs: {},
-      },
+      request: { ...identity, inputs: {} },
       problem: [code, reason],
     });
-    if (!isJsonObject(request as unknown))
-      return fail('invalid_request', 'The request must be an object.');
-    for (const key of ['agent', 'tool'] as const) {
-      const value = request[key];
-      if (typeof value !== 'string' || value === '' || value.length > MAX_NAME_CHARS) {
-        return fail('invalid_request', `${key} must be a non-empty string.`);
+    try {
+      if (!isJsonObject(request as unknown))
+        return fail('invalid_request', 'The request must be an object.');
+      for (const key of ['agent', 'tool'] as const) {
+        const value = request[key];
+        if (typeof value === 'string' && value.length <= MAX_NAME_CHARS) identity[key] = value;
       }
-    }
-    for (const key of ['onBehalfOf', 'runId', 'callId'] as const) {
-      const value = request[key];
-      if (value !== undefined && (typeof value !== 'string' || value.length > MAX_NAME_CHARS)) {
-        return fail('invalid_request', `${key} must be a string.`);
+      for (const key of ['agent', 'tool'] as const) {
+        if (!identity[key]) return fail('invalid_request', `${key} must be a non-empty string.`);
       }
-    }
-    if (!isJsonObject(request.inputs as unknown))
-      return fail('invalid_request', 'inputs must be an object.');
-    const declared = this.#declared(request.tool);
-    const inputs: Record<string, string | number> = {};
-    for (const [name, type] of Object.entries(declared)) {
-      const value = request.inputs[name];
-      if (value === undefined) continue;
-      if (type === 'int') {
-        if (typeof value !== 'number' || !Number.isSafeInteger(value))
-          return fail('invalid_input', `Input ${name} must be an integer.`);
-        inputs[name] = value;
-      } else {
-        if (typeof value !== 'string' || value.length > MAX_INPUT_CHARS) {
-          return fail(
-            'invalid_input',
-            `Input ${name} must be a string of at most ${MAX_INPUT_CHARS} characters.`,
-          );
+      const metadata: { onBehalfOf?: string; runId?: string; callId?: string } = {};
+      for (const key of ['onBehalfOf', 'runId', 'callId'] as const) {
+        const value = request[key];
+        if (value === undefined) continue;
+        if (typeof value !== 'string' || value.length > MAX_NAME_CHARS)
+          return fail('invalid_request', `${key} must be a string.`);
+        metadata[key] = value;
+      }
+      const raw = request.inputs;
+      if (!isJsonObject(raw as unknown))
+        return fail('invalid_request', 'inputs must be an object.');
+      const declared = this.#declared(identity.tool);
+      const inputs: Record<string, string | number> = {};
+      for (const [name, type] of Object.entries(declared)) {
+        const value = raw[name];
+        if (value === undefined) continue;
+        if (type === 'int') {
+          if (typeof value !== 'number' || !Number.isSafeInteger(value))
+            return fail('invalid_input', `Input ${name} must be an integer.`);
+          inputs[name] = value;
+        } else {
+          if (typeof value !== 'string' || value.length > MAX_INPUT_CHARS) {
+            return fail(
+              'invalid_input',
+              `Input ${name} must be a string of at most ${MAX_INPUT_CHARS} characters.`,
+            );
+          }
+          if (type === 'path') {
+            const path = canonicalPath(value);
+            if (path === undefined)
+              return fail('path_traversal', `Input ${name} is not a safe path.`);
+            inputs[name] = path;
+          } else inputs[name] = value;
         }
-        if (type === 'path') {
-          const path = canonicalPath(value);
-          if (path === undefined)
-            return fail('path_traversal', `Input ${name} is not a safe path.`);
-          inputs[name] = path;
-        } else inputs[name] = value;
       }
+      return { request: { ...identity, inputs, ...metadata } };
+    } catch {
+      return fail('invalid_request', 'The request could not be read.');
     }
-    return {
-      request: {
-        agent: request.agent,
-        tool: request.tool,
-        inputs,
-        ...(request.onBehalfOf === undefined ? {} : { onBehalfOf: request.onBehalfOf }),
-        ...(request.runId === undefined ? {} : { runId: request.runId }),
-        ...(request.callId === undefined ? {} : { callId: request.callId }),
-      },
-    };
   }
 
   /** The declared inputs for a tool: glob declarations merged, a literal tool name's last. */

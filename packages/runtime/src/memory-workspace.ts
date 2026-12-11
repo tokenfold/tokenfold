@@ -1,5 +1,6 @@
 import { requireInteger } from '@tokenfold/util';
 import { WorkspaceError } from './errors.ts';
+import { integerOptions } from './options.ts';
 import {
   type Entry,
   isWithin,
@@ -38,8 +39,9 @@ export class MemoryWorkspace implements Workspace {
   #counter = 0;
 
   constructor(options: MemoryWorkspaceOptions) {
-    this.maxFiles = requireInteger(options.maxFiles, 'maxFiles', { min: 1 });
-    this.maxBytes = requireInteger(options.maxBytes, 'maxBytes', { min: 1 });
+    const limit = integerOptions(options);
+    this.maxFiles = limit('maxFiles');
+    this.maxBytes = limit('maxBytes');
     const files = options.files;
     if (files !== undefined) {
       if (
@@ -102,10 +104,7 @@ export class MemoryWorkspace implements Workspace {
       throw new WorkspaceError('invalid_path', normal, 'Cannot write to the workspace root.');
     if (this.#isDir(normal))
       throw new WorkspaceError('not_a_file', normal, `${normal} is a directory.`);
-    for (let dir = parentPath(normal); dir !== ''; dir = parentPath(dir)) {
-      if (this.#files.has(dir))
-        throw new WorkspaceError('not_a_file', dir, `${dir} is a file, not a directory.`);
-    }
+    this.#checkParents(normal);
     const existing = this.#files.get(normal);
     if (expected === null && existing !== undefined)
       throw new WorkspaceError('conflict', normal, `${normal} already exists.`);
@@ -148,44 +147,43 @@ export class MemoryWorkspace implements Workspace {
     const dir = normalizePath(path);
     if (this.#files.has(dir))
       throw new WorkspaceError('not_a_file', dir, `${dir} is a file, not a directory.`);
-    if (dir !== '' && !this.#isDir(dir))
-      throw new WorkspaceError('not_found', dir, `${dir} does not exist.`);
-    const limit = requireInteger(options.limit ?? DEFAULT_LIST_LIMIT, 'limit', { min: 1 });
+    if (!this.#isDir(dir)) throw new WorkspaceError('not_found', dir, `${dir} does not exist.`);
+    const limit = integerOptions(options)('limit', DEFAULT_LIST_LIMIT);
     const entries = new Map<string, Entry>();
     const prefix = dir === '' ? '' : `${dir}/`;
-    for (const [file, { bytes }] of [...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    for (const file of [...this.#files.keys()].sort()) {
       if (!file.startsWith(prefix)) continue;
-      const rest = file.slice(prefix.length).split('/');
-      if (options.recursive) {
-        for (let i = 1; i < rest.length; i++) {
-          const sub = prefix + rest.slice(0, i).join('/');
-          if (!entries.has(sub)) entries.set(sub, { path: sub, type: 'dir' });
+      let start = prefix.length;
+      while (entries.size < limit) {
+        const slash = file.indexOf('/', start);
+        if (slash < 0) {
+          entries.set(file, {
+            path: file,
+            type: 'file',
+            size: this.#files.get(file)!.bytes.length,
+          });
+          break;
         }
-        entries.set(file, { path: file, type: 'file', size: bytes.length });
-      } else {
-        const child = prefix + rest[0]!;
-        if (!entries.has(child)) {
-          entries.set(
-            child,
-            rest.length === 1
-              ? { path: child, type: 'file', size: bytes.length }
-              : { path: child, type: 'dir' },
-          );
-        }
+        const child = file.slice(0, slash);
+        if (!entries.has(child)) entries.set(child, { path: child, type: 'dir' });
+        if (!options.recursive) break;
+        start = slash + 1;
       }
-      if (entries.size >= limit) break;
+      if (entries.size === limit) break;
     }
-    return [...entries.values()].slice(0, limit);
+    return [...entries.values()];
   }
 
-  async stat(path: string): Promise<Stat | null> {
+  async stat(path: string, signal?: AbortSignal): Promise<Stat | null> {
+    signal?.throwIfAborted();
     const normal = normalizePath(path);
     const file = this.#files.get(normal);
     if (file !== undefined) return { type: 'file', size: file.bytes.length, version: file.version };
-    return normal === '' || this.#isDir(normal) ? { type: 'dir', size: 0, version: '' } : null;
+    return this.#isDir(normal) ? { type: 'dir', size: 0, version: '' } : null;
   }
 
-  async remove(path: string): Promise<void> {
+  async remove(path: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const normal = normalizePath(path);
     const file = this.#files.get(normal);
     if (file !== undefined) {
@@ -197,7 +195,8 @@ export class MemoryWorkspace implements Workspace {
     for (const name of [...this.#files.keys()]) if (isWithin(name, normal)) this.#delete(name);
   }
 
-  async rename(from: string, to: string): Promise<void> {
+  async rename(from: string, to: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const source = normalizePath(from);
     const target = normalizePath(to);
     const file = this.#files.get(source);
@@ -206,14 +205,16 @@ export class MemoryWorkspace implements Workspace {
     if (source === target) return;
     if (this.#files.has(target) || this.#isDir(target))
       throw new WorkspaceError('exists', target, `${target} already exists.`);
-    if (target === '')
-      throw new WorkspaceError('invalid_path', target, 'Cannot rename to the workspace root.');
-    for (let dir = parentPath(target); dir !== ''; dir = parentPath(dir)) {
+    this.#checkParents(target);
+    this.#files.delete(source);
+    this.#files.set(target, { bytes: file.bytes, version: `v${++this.#counter}` });
+  }
+
+  #checkParents(path: string): void {
+    for (let dir = parentPath(path); dir !== ''; dir = parentPath(dir)) {
       if (this.#files.has(dir))
         throw new WorkspaceError('not_a_file', dir, `${dir} is a file, not a directory.`);
     }
-    this.#files.delete(source);
-    this.#files.set(target, { bytes: file.bytes, version: `v${++this.#counter}` });
   }
 
   #isDir(path: string): boolean {

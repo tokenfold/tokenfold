@@ -99,7 +99,9 @@ export class Meter {
     this.#maxAttributes = requireInteger(init.maxAttributes, 'limits.maxAttributesPerSpan', {
       min: 1,
     });
-    this.#enabled = init.enabled;
+    const { enabled } = init;
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean.');
+    this.#enabled = enabled;
     this.#signal = init.signal;
   }
 
@@ -159,13 +161,7 @@ export class Meter {
     if (typeof name !== 'string' || !/^[A-Za-z][\w./-]{0,254}$/.test(name)) {
       throw new TypeError(`Invalid metric name: ${String(name).slice(0, 64)}.`);
     }
-    const existing = this.#instruments.get(name);
-    if (existing !== undefined) {
-      if (existing.kind !== kind)
-        throw new TypeError(`Metric ${name} is already a ${existing.kind}.`);
-      return;
-    }
-    if (this.#instruments.size >= this.#maxInstruments) return;
+    if (!this.#canRegister(name, kind)) return;
     const { unit, description } = options;
     for (const value of [unit, description]) {
       if (value === undefined) continue;
@@ -191,7 +187,18 @@ export class Meter {
       }
       boundaries = Object.freeze(copy);
     }
-    this.#instruments.set(name, { kind, unit, description, boundaries });
+    if (this.#canRegister(name, kind))
+      this.#instruments.set(name, { kind, unit, description, boundaries });
+  }
+
+  #canRegister(name: string, kind: Kind): boolean {
+    const existing = this.#instruments.get(name);
+    if (existing !== undefined) {
+      if (existing.kind !== kind)
+        throw new TypeError(`Metric ${name} is already a ${existing.kind}.`);
+      return false;
+    }
+    return this.#instruments.size < this.#maxInstruments;
   }
 
   #record(name: string, value: number, attributes: Attributes | undefined): void {
@@ -208,16 +215,19 @@ export class Meter {
     const stored: StoredAttributes = {};
     storeAttributes(stored, attributes, this.#redactor, this.#maxAttributes);
     const key = `${name}\u0000${canonicalJson(stored as unknown as Json)}`;
+    const startMs =
+      !this.#series.has(key) && this.#series.size < this.maxSeries ? this.#clock.now() : undefined;
+    if (this.#signal?.aborted) return;
     let series = this.#series.get(key);
     if (series === undefined) {
-      if (this.#series.size >= this.maxSeries) {
+      if (startMs === undefined || this.#series.size >= this.maxSeries) {
         this.#dropped++;
         return;
       }
       series = {
         name,
         attributes: stored,
-        startMs: this.#clock.now(),
+        startMs,
         count: 0,
         sum: 0,
         min: Number.POSITIVE_INFINITY,

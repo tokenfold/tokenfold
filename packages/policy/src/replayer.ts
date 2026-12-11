@@ -14,12 +14,14 @@ export interface ReplayChange {
 
 export interface ReplayReport {
   readonly total: number;
+  /** Sequence numbers whose original inputs could not be replayed. */
+  readonly unreplayable?: readonly number[];
   readonly changed: readonly ReplayChange[];
 }
 
 /**
  * Re-decides logged requests under a candidate policy, to see what a change would do before it
- * ships. Uses the logged (declared-only, canonical) requests, so it sees what the original saw.
+ * ships. Evaluates the declared inputs retained in each record.
  */
 export class PolicyReplayer {
   readonly #candidate: Policy;
@@ -32,8 +34,19 @@ export class PolicyReplayer {
   replay(records: Iterable<DecisionRecord>): ReplayReport {
     let total = 0;
     const changed: ReplayChange[] = [];
+    const unreplayable: number[] = [];
     for (const record of records) {
       total++;
+      const valid =
+        record.requestValid ??
+        !(
+          record.decision.outcome === 'deny' &&
+          ['invalid_request', 'invalid_input', 'path_traversal'].includes(record.decision.code)
+        );
+      if (!valid) {
+        unreplayable.push(record.seq);
+        continue;
+      }
       const next = this.#candidate.decide(record.request);
       if (next.outcome !== record.decision.outcome) {
         changed.push({
@@ -46,6 +59,6 @@ export class PolicyReplayer {
         });
       }
     }
-    return { total, changed };
+    return unreplayable.length ? { total, changed, unreplayable } : { total, changed };
   }
 }

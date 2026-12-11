@@ -155,6 +155,43 @@ describe('QuickJsEngine', () => {
     });
   }
 
+  it('rechecks the deadline after an early timer wake during startup', async () => {
+    const clock = new ManualClock();
+    let sleeps = 0;
+    const result = await engine.run('return 7;', host(), {
+      deadline: 10_000,
+      signal: new AbortController().signal,
+      clock: {
+        now: () => clock.now(),
+        sleep: (ms, signal) => (++sleeps === 1 ? Promise.resolve() : clock.sleep(ms, signal)),
+      },
+    });
+    assert.equal(result, 7);
+    assert.equal(sleeps, 2);
+    assert.equal(clock.pending, 0);
+  });
+
+  it('aborts a cold load even when its clock has not settled the sleep', async () => {
+    const loading = Promise.withResolvers<WebAssembly.Module>();
+    const sleeping = Promise.withResolvers<void>();
+    const cold = new QuickJsEngine({ wasm: () => loading.promise });
+    const controller = new AbortController();
+    const pending = cold.run('return 7;', host(), {
+      deadline: 10_000,
+      signal: controller.signal,
+      clock: { now: () => 0, sleep: () => sleeping.promise },
+    });
+    controller.abort(new Error('caller cancelled'));
+    const fallback = setTimeout(() => loading.reject(new Error('late loader failure')), 50);
+    try {
+      await assert.rejects(pending, (error) => error === controller.signal.reason);
+    } finally {
+      clearTimeout(fallback);
+      loading.reject(new Error('loader stopped'));
+      sleeping.resolve();
+    }
+  });
+
   it('waits for a tool when the deadline exceeds the maximum timer delay', async () => {
     const h = host({ wait: () => new Promise((resolve) => setTimeout(() => resolve(42), 20)) });
     assert.equal(await run('return await tools.wait();', h, { ms: 3_000_000_000 }), 42);

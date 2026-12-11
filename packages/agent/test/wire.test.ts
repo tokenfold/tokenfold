@@ -24,6 +24,34 @@ describe('ReplayBuffer', () => {
     assert.throws(() => buffer.since('abc'), /position/);
   });
 
+  it('rejects future and noncanonical cursors at both replay entry points', async () => {
+    const buffer = new ReplayBuffer({ maxEvents: 3, maxBytes: 1000 });
+    buffer.push({ type: 'turn_start', turn: 1 });
+    buffer.close();
+    for (const cursor of ['', ' ', '01', '+1', '1.0', '0x1', '1e0', '2', '9007199254740992']) {
+      assert.throws(() => buffer.since(cursor), /position/);
+      await assert.rejects(buffer.subscribe(cursor).next(), /position/);
+    }
+    assert.deepEqual(buffer.since('0'), buffer.since());
+    assert.deepEqual(buffer.since('1'), []);
+  });
+
+  it('reports eviction during a paused subscription before delivering retained frames', async () => {
+    const buffer = new ReplayBuffer({ maxEvents: 2, maxBytes: 1000 });
+    for (const turn of [1, 2]) buffer.push({ type: 'turn_end', turn });
+    const stream = buffer.subscribe();
+    assert.equal((await stream.next()).value?.pos, '1');
+    for (const turn of [3, 4, 5]) buffer.push({ type: 'turn_end', turn });
+    buffer.close();
+    const remaining = [];
+    for await (const frame of stream) remaining.push([frame.pos, frame.event.type]);
+    assert.deepEqual(remaining, [
+      ['3', 'gap'],
+      ['4', 'turn_end'],
+      ['5', 'turn_end'],
+    ]);
+  });
+
   it('bounds by bytes and refuses pushes after close', () => {
     const buffer = new ReplayBuffer({ maxEvents: 100, maxBytes: 200 });
     for (let i = 0; i < 10; i++) buffer.push({ type: 'text', turn: 1, text: 'x'.repeat(50) });
@@ -42,6 +70,37 @@ describe('ReplayBuffer', () => {
       buffer.since('1').map((frame) => frame.pos),
       ['2'],
     );
+  });
+
+  it('preserves positions and closure when an event getter changes the buffer during push', () => {
+    for (const action of ['publish', 'close']) {
+      const buffer = new ReplayBuffer({ maxEvents: 3, maxBytes: 1000 });
+      assert.throws(
+        () =>
+          buffer.push({
+            type: 'text',
+            turn: 1,
+            get text() {
+              if (action === 'publish') buffer.push({ type: 'turn_end', turn: 1 });
+              else buffer.close();
+              return 'outer';
+            },
+          }),
+        TypeError,
+      );
+      if (action === 'publish') {
+        assert.equal(buffer.push({ type: 'turn_end', turn: 2 }).pos, '2');
+        assert.deepEqual(
+          buffer.since().map((f) => [f.pos, f.event.type]),
+          [
+            ['1', 'turn_end'],
+            ['2', 'turn_end'],
+          ],
+        );
+      } else {
+        assert.deepEqual(buffer.since(), []);
+      }
+    }
   });
 
   it('isolates retained frames from publishers and readers', () => {
@@ -232,6 +291,82 @@ describe('parseFrame', () => {
 });
 
 describe('SseCodec and WireObserver', () => {
+  it('requires frame positions that round-trip through SSE id fields', () => {
+    const codec = new SseCodec();
+    for (const pos of ['a\nb', 'a\rb', 'a\0b', 'x'.repeat(65), '\ud800']) {
+      const frame: Frame = { v: 1, pos, event: { type: 'gap' } };
+      assert.throws(() => parseFrame(frame), { code: 'invalid_frame' });
+      assert.throws(() => codec.encode(frame), { code: 'invalid_frame' });
+    }
+  });
+
+  it('checks SSE metadata when present and accepts data-only frames', async () => {
+    const codec = new SseCodec();
+    const frame: Frame = { v: 1, pos: 'run-1', event: { type: 'gap' } };
+    const data = `data: ${JSON.stringify(frame)}\n\n`;
+    for (const prefix of ['id: run-2\n', 'event: end\n']) {
+      const body = new Response(prefix + data).body!;
+      await assert.rejects(codec.decode(body).next(), { code: 'invalid_frame' });
+      assert.equal(body.locked, false);
+    }
+    const frames = [];
+    for await (const value of codec.decode(new Response(data).body!)) frames.push(value);
+    assert.deepEqual(frames, [frame]);
+  });
+
+  it('closes the frame iterator on response errors and preserves the original failure', async () => {
+    const failure = new Error('source failed');
+    for (const stage of ['read', 'encode']) {
+      let closed = 0;
+      const source: AsyncIterable<Frame> = {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              if (stage === 'read') throw failure;
+              return {
+                done: false,
+                value: {
+                  v: 1,
+                  pos: '1',
+                  event: { type: 'gap' },
+                  toJSON() {
+                    throw failure;
+                  },
+                },
+              };
+            },
+            async return() {
+              closed++;
+              throw new Error('cleanup failed');
+            },
+          };
+        },
+      };
+      await assert.rejects(new SseCodec().response(source).text(), (error) => error === failure);
+      assert.equal(closed, 1);
+    }
+  });
+
+  it('leaves the frame source unopened when the response options are invalid', async () => {
+    let opened = false;
+    const frames = {
+      [Symbol.asyncIterator]() {
+        opened = true;
+        return (async function* () {
+          yield* [] as Frame[];
+        })();
+      },
+    };
+    for (const status of [204, 205, 304])
+      assert.throws(() => new SseCodec().response(frames, { status }), TypeError);
+    assert.throws(
+      () => new SseCodec().response(frames, { headers: { 'bad header': 'x' } }),
+      TypeError,
+    );
+    await Promise.resolve();
+    assert.equal(opened, false);
+  });
+
   it('serves a run as SSE that a client decodes back into frames', async () => {
     const buffer = new ReplayBuffer({ maxEvents: 100, maxBytes: 100_000 });
     const wire = new WireObserver(buffer);

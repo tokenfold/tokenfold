@@ -60,6 +60,14 @@ export interface Ablation {
 
 const MAX_CASES = 10_000;
 
+function failureMessage(reason: unknown): string {
+  try {
+    return String(reason instanceof Error ? reason.message : reason);
+  } catch {
+    return 'Unprintable rejection reason.';
+  }
+}
+
 function validateTrial(trial: Trial): void {
   if (typeof trial?.output !== 'string' || !Array.isArray(trial.toolCalls))
     throw new EvalsError('invalid_trial', 'A subject must return { output, toolCalls }.');
@@ -259,7 +267,13 @@ export class EvalSuite<I extends Json = string> {
             (grade.detail !== undefined && typeof grade.detail !== 'string')
           )
             throw new EvalsError('invalid_score', 'The scorer returned an invalid grade.');
-          scores.push(grade);
+          scores.push({
+            name: grade.name,
+            score: grade.score,
+            passed: grade.passed,
+            graded: grade.graded,
+            ...(grade.detail === undefined ? {} : { detail: grade.detail }),
+          });
         } catch (error) {
           deadline.check();
           scores.push({
@@ -267,7 +281,7 @@ export class EvalSuite<I extends Json = string> {
             score: 0,
             passed: false,
             graded: 'rule',
-            detail: `The scorer failed: ${error instanceof Error ? error.message : String(error)}`,
+            detail: `The scorer failed: ${failureMessage(error)}`,
           });
         }
       }
@@ -279,7 +293,20 @@ export class EvalSuite<I extends Json = string> {
         passed: scores.every((s) => s.passed),
         score,
         scores,
-        ...(trial.usage === undefined ? {} : { usage: trial.usage }),
+        ...(trial.usage === undefined
+          ? {}
+          : {
+              usage: {
+                inputTokens: trial.usage.inputTokens,
+                outputTokens: trial.usage.outputTokens,
+                ...(trial.usage.cachedInputTokens === undefined
+                  ? {}
+                  : { cachedInputTokens: trial.usage.cachedInputTokens }),
+                ...(trial.usage.reasoningTokens === undefined
+                  ? {}
+                  : { reasoningTokens: trial.usage.reasoningTokens }),
+              },
+            }),
         ...(trial.costUsd === undefined ? {} : { costUsd: trial.costUsd }),
         ms: trial.ms ?? this.#clock.now() - started,
         toolCalls: trial.toolCalls.length,
@@ -287,13 +314,12 @@ export class EvalSuite<I extends Json = string> {
     } catch (error) {
       outer.throwIfAborted();
       const reason: unknown = signal.aborted ? signal.reason : error;
-      const message = reason instanceof Error ? reason.message : String(reason);
       return {
         ...base,
         passed: false,
         score: 0,
         scores: [],
-        error: message,
+        error: failureMessage(reason),
         ms: this.#clock.now() - started,
         toolCalls: 0,
       };

@@ -87,6 +87,9 @@ signal and the host refuses further calls. The script’s virtual start time is 
 operation seed in milliseconds since the Unix epoch. Replaying the same operation ID gives
 the script the same clock and random seed. The deadline uses the host clock.
 
+A tool with `traits.sequential` waits for earlier calls in the same script and finishes before
+later script calls can start. This also applies when the script submits calls concurrently.
+
 `ScriptEngine` is the interface a sandbox implements. `@tokenfold/quickjs` provides one.
 The `/testing` entry exports `FakeScriptEngine`, which runs registered test functions. The tool passes its deadline clock to the engine. Use `scriptEngineConformance` from the same entry point to check seeded replay, deadline handling and cancellation. The fake keeps
 its latest 1,000 runs by default. Set `maxRuns` to change that limit.
@@ -106,7 +109,11 @@ an explicit retry.
 
 `DurableAgent` runs each prompt as a step over a transcript (the harness `MemorySessionStore` fits).
 Persistent transcripts must implement `appendOnce(operationId, message, signal?)` by committing
-the message and the unique operation ID in the same transaction. Implement
+the message and the unique operation ID in the same transaction. Check the ID before changing
+the transcript. For a new user message, include an error result for each unanswered call from
+the preceding assistant turn before appending the user message. If any part fails, the transaction
+must leave both the messages and the ID untouched. Run `durableTranscriptConformance` from
+`@tokenfold/runtime/testing` against a fresh instance of your adapter. Implement
 the transcript’s `promptLock` across all workers sharing the store. Its `run(name, work, signal)`
 atomically reserves the name before any transcript writes and holds exclusive access until
 `work` settles. Persist the reserved name across crashes and between retries.
@@ -115,11 +122,15 @@ after the durable step records success, including on replay of a completed step.
 
 The in-memory store uses `MemoryPromptLock` from `@tokenfold/util`. An overlapping attempt
 receives `queue_full`. After a failed attempt, another name receives `prompt_pending`.
+A checkpoint that outlasts its signal reports `PendingCheckpointError` to the caller.
+This includes the initial prompt and any unknown-outcome tool results written during recovery.
+The transcript stays reserved until the write settles.
 Retry the original name to finish recovery, including after a timeout whose callback succeeded
-later. Prompt names must be unique within a transcript.
+later. Prompt names must be unique within a transcript. A caller that joins an in-flight step by name
+can cancel its own wait while the original prompt continues.
 
 - A completed prompt never runs again on replay.
-- The new message is appended exactly once.
+- The new message is copied at submission and appended exactly once, including across retries.
 - Every message is saved as it's produced, so a replay continues from what was saved.
 - After a crash, calls left unanswered run again only if their tool is `replaySafe`. Otherwise
   they're recorded as having an unknown outcome, so nothing with side effects runs twice silently.

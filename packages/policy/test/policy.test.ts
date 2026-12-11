@@ -214,6 +214,35 @@ describe('Policy decisions', () => {
     assert.equal(bogus.decide(req('x')).code, 'engine_error');
   });
 
+  it('uses the engine outcome it validated and rejects malformed rule IDs', async () => {
+    let reads = 0;
+    const policy = await Policy.create(doc([]), {
+      engine: {
+        evaluate: () => ({
+          get outcome() {
+            return ++reads === 1 ? ('deny' as const) : ('allow' as const);
+          },
+          code: 'forbidden',
+          ruleIds: ['x'],
+          errors: [],
+        }),
+      },
+    });
+    assert.equal(policy.decide(req('pay')).outcome, 'deny');
+    assert.equal(reads, 1);
+    const malformed = await Policy.create(doc([]), {
+      engine: {
+        evaluate: () => ({
+          outcome: 'allow',
+          code: 'permitted',
+          ruleIds: [null] as never,
+          errors: [],
+        }),
+      },
+    });
+    assert.equal(malformed.decide(req('pay')).code, 'engine_error');
+  });
+
   it('refuses invalid documents with a location', async () => {
     const cases: [unknown, RegExp][] = [
       [{ ...doc([]), schema: 'v0' }, /schema/],
@@ -269,6 +298,24 @@ describe('Policy decisions', () => {
 });
 
 describe('recordable inputs', () => {
+  it('uses the validated tool and audit identifiers without reading them again', async () => {
+    const policy = await Policy.create(doc([{ id: 'read', effect: 'permit', tools: ['fs_read'] }]));
+    let tools = 0;
+    let ids = 0;
+    const result = policy.recordable({
+      ...req('fs_read', { path: './docs/a' }),
+      get tool() {
+        return ++tools === 1 ? 'fs_read' : 'pay';
+      },
+      get callId() {
+        return String(++ids);
+      },
+    });
+    assert.deepEqual(result.request, req('fs_read', { path: 'docs/a' }, { callId: '1' }));
+    assert.equal(tools, 1);
+    assert.equal(ids, 1);
+  });
+
   it('keeps only declared inputs, typed and canonical', async () => {
     const policy = await Policy.create(doc([]));
     const { request, problem } = policy.recordable(
@@ -339,6 +386,70 @@ describe('DecisionLog', () => {
     finalCode: 'permitted',
   });
 
+  it('isolates committed decisions and the chain head from the sink’s working record', async () => {
+    const persisted: DecisionRecord[] = [];
+    const log = new DecisionLog({
+      async append(record) {
+        persisted.push(structuredClone(record));
+        Object.assign(record, { hash: GENESIS });
+      },
+    });
+    const first = await log.append(body(1));
+    assert.deepEqual(first, persisted[0]);
+    assert.equal(log.last?.hash, first.hash);
+    await log.append(body(2));
+    assert.deepEqual(await DecisionLog.verify(persisted), { ok: true, count: 2 });
+  });
+
+  it('stops before invoking the decision sink when cancelled during hashing', async () => {
+    const records: DecisionRecord[] = [];
+    const log = new DecisionLog({
+      async append(record) {
+        records.push(record);
+      },
+    });
+    const controller = new AbortController();
+    const pending = log.append(body(1), controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    await assert.rejects(pending, (e) => e === controller.signal.reason);
+    assert.deepEqual(records, []);
+    assert.equal(log.last, undefined);
+    assert.equal((await log.append(body(2))).seq, 1);
+  });
+
+  it('enforces capacity and cancellation when copying a decision invokes user code', async () => {
+    const record = await new DecisionLog(new MemoryDecisionSink()).append(body(1));
+    const sink = new MemoryDecisionSink(1);
+    const controller = new AbortController();
+    await assert.rejects(
+      sink.append(
+        {
+          ...record,
+          get seq() {
+            controller.abort();
+            return 2;
+          },
+        },
+        controller.signal,
+      ),
+      (e) => e === controller.signal.reason,
+    );
+    let nested: Promise<void> | undefined;
+    await assert.rejects(
+      sink.append({
+        ...record,
+        get seq() {
+          nested = sink.append(record);
+          return 2;
+        },
+      }),
+      { code: 'log_full' },
+    );
+    await nested;
+    assert.deepEqual(sink.records, [record]);
+  });
+
   it('chains records and detects tampering, removal and reordering', async () => {
     const sink = new MemoryDecisionSink();
     const log = new DecisionLog(sink);
@@ -355,6 +466,111 @@ describe('DecisionLog', () => {
     const removed = [sink.records[0]!, sink.records[2]!];
     assert.equal((await DecisionLog.verify(removed)).ok, false);
     assert.equal((await DecisionLog.verify([sink.records[1]!, sink.records[0]!])).ok, false);
+  });
+
+  it('isolates queued decisions, stored records and the chain head from callers', async () => {
+    const sink = new MemoryDecisionSink();
+    const log = new DecisionLog(sink);
+    const original = body(1);
+    const pending = log.append(original);
+    Reflect.set(original.request, 'tool', 'changed');
+    assert.equal((await pending).request.tool, 'fs_read');
+    Reflect.set(sink.records[0]!.request, 'tool', 'changed');
+    Reflect.set(log.last!, 'seq', 99);
+    assert.equal((await log.append(body(2))).seq, 2);
+    assert.deepEqual(await DecisionLog.verify(sink.records), { ok: true, count: 2 });
+  });
+
+  it('requires genesis or a matching trusted checkpoint for the first record', async () => {
+    const log = new DecisionLog(new MemoryDecisionSink());
+    const first = await log.append(body(1));
+    const second = await log.append(body(2));
+    const suffix = [second];
+    assert.deepEqual(await DecisionLog.verify(suffix), { ok: false, count: 1, brokenAt: 2 });
+    assert.deepEqual(await DecisionLog.verify(suffix, { last: first }), { ok: true, count: 1 });
+    assert.equal(
+      (await DecisionLog.verify(suffix, { last: { ...first, hash: GENESIS } })).ok,
+      false,
+    );
+    assert.equal((await DecisionLog.verify(suffix, { last: second })).ok, false);
+  });
+
+  it('checks a verified segment against an independent final checkpoint', async () => {
+    const log = new DecisionLog(new MemoryDecisionSink());
+    const first = await log.append(body(1));
+    const end = await log.append(body(2));
+    const extra = await log.append(body(3));
+    const options = { last: first, expectedHead: { seq: end.seq, hash: end.hash } };
+    assert.deepEqual(await DecisionLog.verify([], options), { ok: false, count: 0, brokenAt: 2 });
+    assert.deepEqual(await DecisionLog.verify([end], options), { ok: true, count: 1 });
+    assert.deepEqual(await DecisionLog.verify([end, extra], options), {
+      ok: false,
+      count: 2,
+      brokenAt: 3,
+    });
+    assert.deepEqual(
+      await DecisionLog.verify([end], { ...options, expectedHead: { seq: 2, hash: GENESIS } }),
+      { ok: false, count: 1, brokenAt: 2 },
+    );
+    assert.deepEqual(await DecisionLog.verify([], { last: end, expectedHead: end }), {
+      ok: true,
+      count: 0,
+    });
+    await assert.rejects(DecisionLog.verify([], { last: end, expectedHead: first }), RangeError);
+  });
+
+  it('pins an empty log and snapshots the expected head before reading streamed rows', async () => {
+    const genesis = { seq: 0, hash: GENESIS };
+    assert.deepEqual(await DecisionLog.verify([], { expectedHead: genesis }), {
+      ok: true,
+      count: 0,
+    });
+    const log = new DecisionLog(new MemoryDecisionSink());
+    const first = await log.append(body(1));
+    await assert.rejects(
+      DecisionLog.verify([], { expectedHead: { seq: 0, hash: first.hash } }),
+      TypeError,
+    );
+    assert.deepEqual(await DecisionLog.verify([first], { expectedHead: genesis }), {
+      ok: false,
+      count: 1,
+      brokenAt: 1,
+    });
+    const head = { seq: first.seq, hash: first.hash };
+    async function* rows() {
+      head.hash = GENESIS;
+      yield first;
+    }
+    assert.deepEqual(await DecisionLog.verify(rows(), { expectedHead: head }), {
+      ok: true,
+      count: 1,
+    });
+  });
+
+  it('validates recovered checkpoints and stops before sequence numbers lose precision', async () => {
+    const sink = new MemoryDecisionSink();
+    const last = { seq: 1, hash: 'invalid' as typeof GENESIS };
+    assert.throws(() => new DecisionLog(sink, { last }), TypeError);
+    await assert.rejects(DecisionLog.verify([], { last }), TypeError);
+    const log = new DecisionLog(sink, {
+      last: { seq: Number.MAX_SAFE_INTEGER - 1, hash: GENESIS },
+    });
+    const end = await log.append(body(1));
+    await assert.rejects(log.append(body(2)), { code: 'log_full' });
+    assert.equal(sink.records.length, 1);
+    assert.deepEqual(log.last, { seq: Number.MAX_SAFE_INTEGER, hash: end.hash });
+  });
+
+  it('verifies streamed records when a reader reuses its row object', async () => {
+    const log = new DecisionLog(new MemoryDecisionSink());
+    const first = await log.append(body(1));
+    const second = await log.append(body(2));
+    async function* rows() {
+      const row = { ...first };
+      yield row;
+      yield Object.assign(row, second);
+    }
+    assert.deepEqual(await DecisionLog.verify(rows()), { ok: true, count: 2 });
   });
 
   it('continues an existing chain and leaves the chain unchanged when the sink fails', async () => {
@@ -388,6 +604,62 @@ describe('Enforcer', () => {
     return { sink, enforcer };
   };
   const payment = req('pay', { amount: 10, currency: 'USD' });
+
+  it('records a denial when a declared input cannot be read', async () => {
+    const { enforcer, sink } = await setup();
+    const result = await enforcer.enforce(
+      req('fs_read', {
+        get path(): string {
+          throw new Error('private adapter detail');
+        },
+      }),
+    );
+    assert.equal(result.allowed, false);
+    assert.equal(result.code, 'invalid_request');
+    assert.equal(sink.records[0]?.requestValid, false);
+    assert.deepEqual(sink.records[0]?.request, req('fs_read'));
+    assert.equal(JSON.stringify(sink.records).includes('private adapter detail'), false);
+  });
+
+  it('evaluates shadow-only inputs without writing them to the active policy record', async () => {
+    const inputs = { pay: { review: 'int' as const } };
+    const shadow = await Policy.create(
+      doc(
+        [
+          {
+            id: 'review',
+            effect: 'escalate',
+            tools: ['pay'],
+            constraints: [{ id: 'flag', input: 'review', kind: 'min', value: 1 }],
+          },
+        ],
+        { inputs },
+      ),
+    );
+    const { enforcer, sink } = await setup({ shadow });
+    await enforcer.enforce(req('pay', { amount: 10, review: 1 }));
+    assert.equal(sink.records[0]?.shadow?.outcome, 'escalate');
+    assert.deepEqual(sink.records[0]?.request.inputs, { amount: 10 });
+  });
+
+  it('logs the inputs evaluated even if the source changes during enforcement', async () => {
+    const { enforcer, sink } = await setup();
+    let reads = 0;
+    const result = await enforcer.enforce(
+      req('fs_read', {
+        get path() {
+          return ++reads === 1 ? './docs/a' : 123;
+        },
+        get undeclared(): string {
+          throw new Error('unexpected input read');
+        },
+      }),
+    );
+    assert.equal(result.allowed, true);
+    assert.equal(reads, 1);
+    assert.equal(sink.records[0]?.requestValid, true);
+    assert.deepEqual(sink.records[0]?.request.inputs, { path: 'docs/a' });
+  });
 
   it('allows, denies and records every decision before returning', async () => {
     const { enforcer, sink } = await setup();
@@ -447,6 +719,77 @@ describe('Enforcer', () => {
     assert.equal(cancelled.sink.records.length, 1, 'the cancellation is still recorded');
   });
 
+  it('denies pre-cancelled calls before asking for or reusing an approval', async () => {
+    let calls = 0;
+    const { enforcer, sink } = await setup({
+      approver: {
+        approve: async () => {
+          calls++;
+          return { approved: true, approver: 'ada', reason: 'ok', at: 1, grant: { ttlMs: 60000 } };
+        },
+      },
+    });
+    const cancelled = { signal: AbortSignal.abort() };
+    assert.equal((await enforcer.enforce(payment, cancelled)).allowed, false);
+    assert.equal(calls, 0);
+    await enforcer.enforce(payment);
+    assert.equal((await enforcer.enforce(payment, cancelled)).allowed, false);
+    assert.equal((await enforcer.enforce(req('fs_read'), cancelled)).allowed, false);
+    assert.equal(calls, 1);
+    assert.deepEqual(
+      sink.records.map((r) => r.final),
+      ['deny', 'allow', 'deny', 'deny'],
+    );
+  });
+
+  it('denies malformed approval replies before recording or caching grants', async () => {
+    for (const change of [
+      { approver: null },
+      { at: NaN },
+      { reason: 4 },
+      { args: [] },
+      { grant: { once: 'yes' } },
+    ]) {
+      const { enforcer, sink } = await setup({
+        approver: {
+          approve: async () =>
+            ({
+              approved: true,
+              approver: 'ada',
+              reason: 'ok',
+              at: 1,
+              ...change,
+            }) as never,
+        },
+      });
+      const result = await enforcer.enforce(payment);
+      assert.deepEqual([result.allowed, result.code], [false, 'approval_error']);
+      assert.equal(sink.records[0]?.approval, undefined);
+    }
+  });
+
+  it('keeps approver mutations and private reply metadata out of audit records', async () => {
+    const args = { amount: 10 };
+    const { enforcer, sink } = await setup({
+      approver: {
+        approve: async (input) => {
+          Reflect.set(input.request, 'tool', 'changed');
+          Reflect.set(input.args as object, 'amount', 5);
+          return { approved: true, approver: 'ada', at: 1, reason: 'ok', privateNote: 'draft' };
+        },
+      },
+    });
+    assert.equal((await enforcer.enforce(payment, { args })).allowed, true);
+    assert.equal(args.amount, 10);
+    assert.equal(sink.records[0]?.request.tool, 'pay');
+    assert.deepEqual(sink.records[0]?.approval, {
+      approved: true,
+      approver: 'ada',
+      at: 1,
+      reason: 'ok',
+    });
+  });
+
   it('rechecks revocations after an approval wait', async () => {
     const revoked: string[] = [];
     const { enforcer } = await setup({
@@ -462,6 +805,112 @@ describe('Enforcer', () => {
     assert.deepEqual([result.allowed, result.code], [false, 'tool_revoked_during_approval']);
     assert.equal((await enforcer.enforce(req('fs_read', { path: 'a' }))).allowed, true);
     assert.equal((await enforcer.enforce(payment)).code, 'tool_revoked');
+  });
+
+  it('binds the grant to the caller identity before revocation checks run', async () => {
+    const principal = { subject: 'ada' };
+    const { enforcer } = await setup({
+      revoked: () => {
+        principal.subject = 'ben';
+        return {};
+      },
+      approver: {
+        approve: async () => ({
+          approved: true,
+          approver: 'reviewer',
+          at: 1,
+          reason: 'ok',
+          grant: { ttlMs: 60_000 },
+        }),
+      },
+    });
+    assert.equal((await enforcer.enforce(payment, { principal })).code, 'approved');
+    assert.equal(
+      (await enforcer.enforce(payment, { principal: { subject: 'ben' } })).code,
+      'approved',
+    );
+    assert.equal(
+      (await enforcer.enforce(payment, { principal: { subject: 'ada' } })).code,
+      'approval_granted_earlier',
+    );
+  });
+
+  it('sends the submitted arguments to the approver when a policy hook edits their source', async () => {
+    const args = { amount: 5 };
+    const { enforcer } = await setup({
+      revoked: () => {
+        args.amount = 1;
+        return {};
+      },
+      approver: {
+        approve: async (review) => ({
+          approved: (review.args as typeof args).amount === 5,
+          approver: 'reviewer',
+          at: 1,
+          reason: 'checked',
+        }),
+      },
+    });
+    assert.equal((await enforcer.enforce(payment, { args })).code, 'approved');
+  });
+
+  it('retains the configured audit log while an approval is pending', async () => {
+    const sink = new MemoryDecisionSink();
+    const replacement = new MemoryDecisionSink();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const options = {
+      policy: await Policy.create(policyDoc),
+      log: new DecisionLog(sink),
+      approver: {
+        approve: async () => {
+          entered.resolve();
+          await release.promise;
+          return { approved: true, approver: 'reviewer', at: 1, reason: 'ok' };
+        },
+      },
+    };
+    const enforcer = new Enforcer(options);
+    const pending = enforcer.enforce(payment);
+    await entered.promise;
+    options.log = new DecisionLog(replacement);
+    release.resolve();
+    await pending;
+    assert.equal(sink.records.length, 1);
+    assert.equal(replacement.records.length, 0);
+  });
+
+  it('refuses a cached grant when the revocation source returns an asynchronous result', async () => {
+    let invalid = false;
+    const { enforcer, sink } = await setup({
+      revoked: () => (invalid ? (Promise.resolve({ tools: ['pay'] }) as never) : {}),
+      approver: {
+        approve: async () => ({
+          approved: true,
+          approver: 'reviewer',
+          reason: 'ok',
+          at: 1,
+          grant: { ttlMs: 60_000 },
+        }),
+      },
+    });
+    assert.equal((await enforcer.enforce(payment)).code, 'approved');
+    invalid = true;
+    assert.equal((await enforcer.enforce(payment)).allowed, false);
+    assert.equal(sink.records[1]?.finalCode, 'revocation_check_failed');
+  });
+
+  it('logs a denial if the revocation result becomes unreadable during approval', async () => {
+    let checks = 0;
+    const { enforcer, sink } = await setup({
+      revoked: () => (++checks === 1 ? {} : { tools: [''] }),
+      approver: {
+        approve: async () => ({ approved: true, approver: 'reviewer', at: 1, reason: 'ok' }),
+      },
+    });
+    const result = await enforcer.enforce(payment);
+    assert.equal(result.allowed, false);
+    assert.equal(sink.records[0]?.finalCode, 'revocation_check_failed_during_approval');
   });
 
   it('remembers time-limited grants, not one-shot ones', async () => {
@@ -546,6 +995,26 @@ describe('Enforcer', () => {
 });
 
 describe('PolicyReplayer', () => {
+  it('reports discarded inputs separately for new and legacy decisions', async () => {
+    const policy = await Policy.create(doc([{ id: 'pay', effect: 'permit', tools: ['pay'] }]));
+    const sink = new MemoryDecisionSink();
+    const enforcer = new Enforcer({ policy, log: new DecisionLog(sink) });
+    await enforcer.enforce(req('pay', { amount: 'invalid' }));
+    await enforcer.enforce(req('pay', { amount: 1 }));
+    const replay = new PolicyReplayer(policy);
+    const report = replay.replay(sink.records);
+    assert.deepEqual(report.changed, []);
+    assert.deepEqual(report.unreplayable, [1]);
+    assert.equal(report.total, 2);
+    const [invalid, valid] = sink.records;
+    assert.equal(invalid?.requestValid, false);
+    assert.equal(valid?.requestValid, true);
+    const { requestValid: _marker, ...legacy } = invalid!;
+    assert.deepEqual(replay.replay([legacy]).unreplayable, [1]);
+    const customCode = { ...valid!, decision: { ...invalid!.decision } };
+    assert.equal(replay.replay([customCode]).changed.length, 1);
+  });
+
   it('lists the decisions a candidate policy would change', async () => {
     const sink = new MemoryDecisionSink();
     const enforcer = new Enforcer({
@@ -619,6 +1088,43 @@ describe('EnforcerToolPolicy', () => {
       signal(),
     );
     assert.deepEqual((rewritten as { rewrite: object }).rewrite, { amount: 1, currency: 'USD' });
+  });
+
+  it('keeps the submitted principal and approval arguments independent of a custom mapper', async () => {
+    const seen: unknown[] = [];
+    const policy = await Policy.create(doc([{ id: 'review', effect: 'escalate', tools: ['pay'] }]));
+    const enforcer = new Enforcer({
+      policy,
+      log: new DecisionLog(new MemoryDecisionSink()),
+      approver: {
+        approve: async (review) => {
+          seen.push(review.args);
+          return {
+            approved: true,
+            approver: 'reviewer',
+            at: 1,
+            reason: 'ok',
+            grant: { ttlMs: 60_000 },
+          };
+        },
+      },
+    });
+    const tools = new EnforcerToolPolicy(enforcer, {
+      agent: 'agent',
+      map: (call, who) => {
+        Reflect.set(who!, 'subject', 'mapped');
+        call.input.amount = 1;
+        return req('pay');
+      },
+    });
+    const call = { callId: 'one', name: 'pay', input: { amount: 5 } };
+    for (const subject of ['ada', 'ben', 'ada']) {
+      const who = { subject };
+      await tools.decide(call, who, signal());
+      assert.equal(who.subject, subject);
+      assert.equal(call.input.amount, 5);
+    }
+    assert.deepEqual(seen, [{ amount: 5 }, { amount: 5 }]);
   });
 
   for (const mapper of ['default', 'custom'] as const) {

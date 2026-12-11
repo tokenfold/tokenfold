@@ -134,11 +134,15 @@ refresh tokens. A redirect answer fails with `OAuthError` code `redirect`.
 ```ts
 import { MemoryTokenStore, OAuthProvider } from '@tokenfold/mcp/oauth';
 
-const auth = new OAuthProvider({ serverUrl, redirectUri: 'https://app.example.com/oauth/callback', store: new MemoryTokenStore() });
+const auth = new OAuthProvider({ serverUrl, storageScope: accountId, redirectUri: 'https://app.example.com/oauth/callback', store: new MemoryTokenStore() });
 const url = await auth.beginAuthorization();      // send the person here
 await auth.finishAuthorization(code, state);       // when the redirect comes back
 const transport = new StreamableHttpTransport({ url: serverUrl, auth });
 ```
+
+Supply a stable account identifier from your app as `storageScope`. Providers can share a
+`TokenStore` across accounts and MCP servers. Keep the same identifier across restarts. Users
+with records written before scoped storage must authorize again.
 
 Implement `TokenStore` over your own storage to keep tokens across restarts. Token errors carry the
 OAuth error code, never the server's description, which could echo input.

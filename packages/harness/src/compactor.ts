@@ -8,7 +8,7 @@ import {
   type ToolCallPart,
   type ToolMessage,
 } from '@tokenfold/ai';
-import { requireInteger, requireNumber, Semaphore, safeCall } from '@tokenfold/util';
+import { raceAbort, requireInteger, requireNumber, Semaphore, safeCall } from '@tokenfold/util';
 import { type Compaction, parseCompaction, type SessionStore } from './session-store.ts';
 import { Summarizer } from './summarizer.ts';
 import { CharTokenEstimator, type TokenEstimator } from './token-estimator.ts';
@@ -159,7 +159,8 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
 
   /** Compacts now, as a person asking for it (`/compact`), optionally focused. */
   async compactNow(signal: AbortSignal, focus?: string): Promise<boolean> {
-    const messages = await this.#store.read(signal);
+    signal.throwIfAborted();
+    const messages = await raceAbort(this.#store.read(signal), signal);
     await this.#load(messages, signal);
     signal.throwIfAborted();
     return this.#compact(messages, this.#estimate(this.render(messages)), signal, focus);
@@ -196,7 +197,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   async #load(messages: readonly Message[], signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (this.#loaded) return;
-    const stored = await this.#store.readCompaction(signal);
+    const stored = await raceAbort(this.#store.readCompaction(signal), signal);
     signal.throwIfAborted();
     if (this.#loaded) return;
     this.#compaction = stored === undefined ? undefined : parseCompaction(stored, messages);

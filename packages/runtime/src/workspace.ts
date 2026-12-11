@@ -1,4 +1,5 @@
 import { WorkspaceError } from './errors.ts';
+import { requireMethods } from './options.ts';
 
 export interface ReadOptions {
   /** Largest file read; a larger one fails with `too_large`. */
@@ -51,11 +52,24 @@ export interface Workspace {
     options?: WriteOptions,
   ): Promise<{ version: string }>;
   list(path: string, options?: ListOptions): Promise<Entry[]>;
-  stat(path: string): Promise<Stat | null>;
+  stat(path: string, signal?: AbortSignal): Promise<Stat | null>;
   /** Removes a file, or a directory and everything below it. Missing paths fail with `not_found`. */
-  remove(path: string): Promise<void>;
+  remove(path: string, signal?: AbortSignal): Promise<void>;
   /** Moves a file. The target must not exist. */
-  rename(from: string, to: string): Promise<void>;
+  rename(from: string, to: string, signal?: AbortSignal): Promise<void>;
+}
+
+export function requireWorkspace(workspace: Workspace): Workspace {
+  return requireMethods(
+    workspace,
+    'read',
+    'readBytes',
+    'write',
+    'list',
+    'stat',
+    'remove',
+    'rename',
+  );
 }
 
 const MAX_PATH = 1024;

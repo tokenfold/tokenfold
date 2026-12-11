@@ -15,11 +15,19 @@ export function wilsonInterval(passes: number, trials: number, z: number = Z95):
   ) {
     throw new RangeError('passes and trials must be integers with 0 <= passes <= trials.');
   }
+  if (!Number.isFinite(z) || z < 0) throw new RangeError('z must be finite and non-negative.');
   if (trials === 0) return [0, 1];
   const p = passes / trials;
-  const z2 = z * z;
-  const denominator = 1 + z2 / trials;
-  const centre = (p + z2 / (2 * trials)) / denominator;
-  const half = (z * Math.sqrt((p * (1 - p)) / trials + z2 / (4 * trials * trials))) / denominator;
-  return [Math.max(0, centre - half), Math.min(1, centre + half)];
+  if (z === 0) return [p, p];
+  const rootN = Math.sqrt(trials);
+  const norm = Math.hypot(rootN, z);
+  const sampleWeight = rootN / norm;
+  const zWeight = z / norm;
+  const centre = p * sampleWeight ** 2 + zWeight ** 2 / 2;
+  const half = zWeight * Math.hypot(sampleWeight * Math.sqrt(p * (1 - p)), zWeight / 2);
+  const upper = Math.min(1, Math.max(p, centre + half));
+  // The Wilson roots multiply to (p * sampleWeight)^2. Dividing avoids cancellation near zero.
+  const scaledRate = p * sampleWeight;
+  const lower = p === 0 ? 0 : (scaledRate / upper) * scaledRate;
+  return [Math.min(p, lower), upper];
 }

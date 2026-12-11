@@ -17,10 +17,21 @@ export class EvalDeadline {
     this.#ms = ms;
     this.#timeout = new EvalsError('eval_timeout', `Timed out after ${ms} ms.`);
     this.signal = AbortSignal.any([parent, this.#stop.signal]);
-    void clock.sleep(ms, this.signal).then(
-      () => this.#stop.abort(this.#timeout),
-      (error: unknown) => this.#stop.abort(error),
-    );
+    void this.#wait();
+  }
+
+  async #wait(): Promise<void> {
+    try {
+      let remaining = this.#ms;
+      do {
+        await this.#clock.sleep(remaining, this.signal);
+        if (this.signal.aborted) return;
+        remaining = this.#ms - (this.#clock.now() - this.started);
+      } while (remaining > 0);
+      this.#stop.abort(this.#timeout);
+    } catch (error) {
+      this.#stop.abort(error);
+    }
   }
 
   check(): void {

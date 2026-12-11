@@ -50,21 +50,23 @@ export class EnforcerToolPolicy {
       throw new TypeError('enforcer must be an Enforcer.');
     const agent = requireString(options.agent, 'agent', { maxLength: 256 });
     this.#enforcer = enforcer;
+    const map = options.map;
     this.#map =
-      options.map ??
-      ((call, principal) => {
-        const inputs: Record<string, string | number> = {};
-        for (const [key, value] of Object.entries(call.input)) {
-          if (typeof value === 'string' || typeof value === 'number') inputs[key] = value;
-        }
-        return {
-          agent,
-          tool: call.name,
-          inputs,
-          callId: call.callId,
-          ...(principal?.onBehalfOf === undefined ? {} : { onBehalfOf: principal.onBehalfOf }),
-        };
-      });
+      map === undefined
+        ? (call, principal) => {
+            const inputs: Record<string, string | number> = {};
+            for (const [key, value] of Object.entries(call.input)) {
+              if (typeof value === 'string' || typeof value === 'number') inputs[key] = value;
+            }
+            return {
+              agent,
+              tool: call.name,
+              inputs,
+              callId: call.callId,
+              ...(principal?.onBehalfOf === undefined ? {} : { onBehalfOf: principal.onBehalfOf }),
+            };
+          }
+        : (call, principal) => map(structuredClone(call), structuredClone(principal));
   }
 
   async decide(
@@ -72,9 +74,21 @@ export class EnforcerToolPolicy {
     principal: PolicyPrincipal | undefined,
     signal: AbortSignal,
   ): Promise<ToolPolicyDecision> {
-    const result = await this.#enforcer.enforce(this.#map(call, principal), {
-      args: call.input,
-      ...(principal === undefined ? {} : { principal }),
+    const who = principal === undefined ? undefined : structuredClone(principal);
+    if (who && principal) {
+      for (const field of ['subject', 'tenant', 'onBehalfOf'] as const) {
+        if (!Object.hasOwn(who, field)) {
+          const value = principal[field];
+          if (value !== undefined) Object.assign(who, { [field]: value });
+        }
+      }
+    }
+    const { name, callId, input } = call;
+    const args = structuredClone(input);
+    const mapped = this.#map({ name, callId, input: args }, who);
+    const result = await this.#enforcer.enforce(mapped, {
+      args,
+      ...(who === undefined ? {} : { principal: who }),
       signal,
     });
     const decisionId = result.decision.id;
@@ -84,7 +98,7 @@ export class EnforcerToolPolicy {
         reason:
           result.decision.outcome === 'deny'
             ? (result.decision.reasons[0] ?? 'Not allowed by policy.')
-            : denialText(result.code, call.name),
+            : denialText(result.code, name),
         reasonCode: result.code,
         decisionId,
       };

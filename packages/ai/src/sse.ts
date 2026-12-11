@@ -1,4 +1,4 @@
-import { readChunks, safeCall, TokenfoldError } from '@tokenfold/util';
+import { readChunks, requireInteger, safeCall, TokenfoldError } from '@tokenfold/util';
 
 /** One server-sent event. */
 export interface SseEvent {
@@ -24,10 +24,10 @@ export class SseDecoder {
   readonly #onActivity: ((info: { keepAlive: boolean }) => void) | undefined;
 
   constructor(options: SseDecoderOptions = {}) {
-    const max = options.maxEventBytes ?? 4 * 1024 * 1024;
-    if (!Number.isInteger(max) || max < 1)
-      throw new RangeError('maxEventBytes must be a positive integer.');
-    this.maxEventBytes = max;
+    this.maxEventBytes = requireInteger(options.maxEventBytes ?? 4 * 1024 * 1024, 'maxEventBytes', {
+      min: 1,
+      max: Number.POSITIVE_INFINITY,
+    });
     this.#onActivity = options.onActivity;
   }
 
@@ -39,23 +39,28 @@ export class SseDecoder {
     let size = 0;
     let event: string | undefined;
     let id: string | undefined;
-    const dispatch = (): SseEvent | undefined => {
-      if (data.length === 0) {
-        event = undefined;
-        return undefined;
-      }
-      const result: SseEvent = {
-        data: data.join('\n'),
-        ...(event === undefined ? {} : { event }),
-        ...(id === undefined ? {} : { id }),
-      };
-      data = [];
-      size = 0;
-      event = undefined;
-      return result;
+    const checkSize = (length: number): void => {
+      if (length > this.maxEventBytes) throw tooLarge(this.maxEventBytes);
+    };
+    const append = (part: string): void => {
+      checkSize(pending.length + part.length);
+      pending += part;
     };
     const field = (line: string): SseEvent | undefined => {
-      if (line === '') return dispatch();
+      if (line === '') {
+        const result =
+          data.length === 0
+            ? undefined
+            : {
+                data: data.join('\n'),
+                ...(event === undefined ? {} : { event }),
+                ...(id === undefined ? {} : { id }),
+              };
+        data = [];
+        size = 0;
+        event = undefined;
+        return result;
+      }
       if (line.startsWith(':')) {
         safeCall(this.#onActivity, [{ keepAlive: true }]);
         return undefined;
@@ -65,7 +70,7 @@ export class SseDecoder {
       const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
       if (name === 'data') {
         size += value.length + (data.length === 0 ? 0 : 1);
-        if (size > this.maxEventBytes) throw tooLarge(this.maxEventBytes);
+        checkSize(size);
         data.push(value);
       } else if (name === 'event') event = value;
       else if (name === 'id' && !value.includes('\0')) id = value;
@@ -73,33 +78,28 @@ export class SseDecoder {
     };
     for await (const chunk of readChunks(body, signal)) {
       safeCall(this.#onActivity, [{ keepAlive: false }]);
-      const offset = pending.length;
-      pending += decoder.decode(chunk, { stream: true });
-      let start = 0;
-      for (let i = offset; i < pending.length; i++) {
-        const c = pending[i];
-        if (afterCR) {
-          afterCR = false;
-          if (c === '\n') {
-            start = i + 1;
-            continue;
+      signal?.throwIfAborted();
+      for (let offset = 0; offset < chunk.length; offset += 16_384) {
+        const text = decoder.decode(chunk.subarray(offset, offset + 16_384), { stream: true });
+        let start = 0;
+        for (let i = 0; i < text.length; i++) {
+          const c = text[i];
+          const skip = afterCR && c === '\n';
+          afterCR = c === '\r';
+          if (!afterCR && c !== '\n') continue;
+          if (!skip) {
+            append(text.slice(start, i));
+            const result = field(pending);
+            pending = '';
+            if (result !== undefined) yield result;
+            signal?.throwIfAborted();
           }
+          start = i + 1;
         }
-        if (c !== '\r' && c !== '\n') continue;
-        if (i - start > this.maxEventBytes) throw tooLarge(this.maxEventBytes);
-        afterCR = c === '\r';
-        const result = field(pending.slice(start, i));
-        start = i + 1;
-        if (result !== undefined) {
-          signal?.throwIfAborted();
-          yield result;
-        }
+        append(text.slice(start));
       }
-      pending = pending.slice(start);
-      if (pending.length > this.maxEventBytes) throw tooLarge(this.maxEventBytes);
     }
-    if (pending.length + decoder.decode().length > this.maxEventBytes)
-      throw tooLarge(this.maxEventBytes);
+    append(decoder.decode());
   }
 }
 

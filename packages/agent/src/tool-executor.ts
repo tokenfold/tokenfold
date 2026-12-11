@@ -1,6 +1,7 @@
 import type { ImagePart, TextPart, ToolCallPart, ToolMessage } from '@tokenfold/ai';
 import { clip, isJsonObject, type JsonObject, Semaphore } from '@tokenfold/util';
 import { parseGateDecision } from './gate-decision.ts';
+import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import {
   type BudgetTracker,
   type EventDispatcher,
@@ -113,30 +114,35 @@ export class ToolExecutor {
         const prepared: Prepared[] = [];
         for (const call of calls) prepared.push(await this.#prepare(call, active));
         const pool = new Semaphore({ limit: this.#o.maxConcurrency });
-        const running = prepared.map((entry) => {
-          const ready = entry.kind === 'ready' && this.#stopping ? this.#notRun(entry.call) : entry;
-          const execution =
-            ready.kind === 'ready' ? pool.run(() => this.#execute(ready)) : undefined;
-          execution?.catch(() => undefined);
-          return { entry: ready, execution };
-        });
+        const queue = new AbortController();
+        const signal = AbortSignal.any([queue.signal, this.#o.signal]);
+        const running = prepared.map(
+          async (entry): Promise<{ entry: Prepared; execution?: Executed }> => {
+            if (entry.kind === 'done') return { entry };
+            return pool.run(async () => {
+              if (this.#stopping) return { entry: this.#notRun(entry.call) };
+              return { entry, execution: await this.#execute(entry) };
+            }, signal);
+          },
+        );
+        const drained = Promise.allSettled(running);
         try {
-          for (const { entry, execution } of running) await settle(entry, await execution);
+          for (const task of running) {
+            const { entry, execution } = await task;
+            await settle(entry, execution);
+          }
         } catch (error) {
-          await Promise.allSettled(running.map((r) => r.execution));
+          queue.abort(error);
+          await drained;
           throw error;
         }
       }
     } catch (error) {
-      if (this.#o.signal.aborted) await this.closeStopped(calls);
+      if (this.#o.signal.aborted && !(error instanceof PendingCheckpointError))
+        await this.closeStopped(calls);
       throw error;
     }
     return { stopped: this.#stopping, endRun: allEnd && !this.#stopping };
-  }
-
-  /** Whether a gate or tool asked the run to stop. */
-  get stopping(): boolean {
-    return this.#stopping;
   }
 
   /**
@@ -153,7 +159,8 @@ export class ToolExecutor {
         : 'Not run: the run was stopped before this call started.';
       try {
         await this.#save(call, { content: [{ type: 'text', text }], isError: true }, signal);
-      } catch {
+      } catch (error) {
+        if (error instanceof PendingCheckpointError) throw error;
         return;
       }
     }
@@ -162,31 +169,22 @@ export class ToolExecutor {
   /** Results for calls that will not run because no turn remains to read them. */
   async refuseAll(calls: readonly ToolCallPart[], text: string): Promise<void> {
     for (const call of calls) {
-      await this.#o.events.emit({
-        type: 'tool_start',
-        callId: call.id,
-        name: call.name,
-        input: call.arguments,
-      });
-      await this.#settle({
-        kind: 'done',
-        call,
-        blocked: true,
-        result: { content: [{ type: 'text', text }], isError: true },
-      });
+      await this.#start(call);
+      await this.#settle(this.#error(call, text, true));
     }
   }
 
+  #start(call: ToolCallPart): Promise<void> {
+    return this.#o.events.emit({
+      type: 'tool_start',
+      callId: call.id,
+      name: call.name,
+      input: call.arguments,
+    });
+  }
+
   #notRun(call: ToolCallPart): Prepared {
-    return {
-      kind: 'done',
-      call,
-      blocked: true,
-      result: {
-        content: [{ type: 'text', text: 'Not run: the run was stopped before this call.' }],
-        isError: true,
-      },
-    };
+    return this.#error(call, 'Not run: the run was stopped before this call.', true);
   }
 
   #error(
@@ -207,12 +205,7 @@ export class ToolExecutor {
   async #prepare(call: ToolCallPart, active: ReadonlySet<string> | undefined): Promise<Prepared> {
     const { signal, registry, gate, budget } = this.#o;
     signal.throwIfAborted();
-    await this.#o.events.emit({
-      type: 'tool_start',
-      callId: call.id,
-      name: call.name,
-      input: call.arguments,
-    });
+    await this.#start(call);
     if (this.#stopping) return this.#notRun(call);
     if (call.argumentsError !== undefined) return this.#error(call, call.argumentsError);
     const tool = registry.get(call.name);
@@ -229,12 +222,13 @@ export class ToolExecutor {
         `${tool.name} is not available in this turn. Load it first, then call it.`,
       );
     }
+    const parse = (args: JsonObject): JsonObject => {
+      const copy = structuredClone(args);
+      return tool.parse ? tool.parse(copy) : copy;
+    };
     let input: JsonObject;
     try {
-      // A copy, so a tool that edits its input never edits the recorded call.
-      input = tool.parse
-        ? tool.parse(structuredClone(call.arguments))
-        : structuredClone(call.arguments);
+      input = parse(call.arguments);
     } catch (error) {
       signal.throwIfAborted();
       return this.#error(call, failureText(error, 'Invalid tool input.'));
@@ -259,10 +253,7 @@ export class ToolExecutor {
       }
       if (decision.input !== undefined) {
         try {
-          const edited = tool.parse
-            ? tool.parse(structuredClone(decision.input))
-            : structuredClone(decision.input);
-          invocation = { ...invocation, input: edited };
+          invocation = { ...invocation, input: parse(decision.input) };
         } catch (error) {
           return this.#error(call, failureText(error, 'Invalid replacement input.'));
         }
@@ -344,7 +335,7 @@ export class ToolExecutor {
   }
 
   async #settle(prepared: Prepared, executed?: Executed): Promise<void> {
-    const result = prepared.kind === 'done' ? prepared.result : executed!.result;
+    const result = prepared.kind === 'done' ? this.#bounded(prepared.result) : executed!.result;
     const signal = this.#o.signal.aborted
       ? AbortSignal.timeout(Math.max(this.#o.stopGraceMs, 1000))
       : this.#o.signal;

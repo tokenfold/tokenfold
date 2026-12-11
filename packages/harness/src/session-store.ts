@@ -1,3 +1,4 @@
+import { Agent } from '@tokenfold/agent';
 import type { Message } from '@tokenfold/ai';
 import {
   isJsonObject,
@@ -6,6 +7,7 @@ import {
   requireString,
   TokenfoldError,
 } from '@tokenfold/util';
+import { interruptedResult } from './interrupted-result.ts';
 
 /**
  * A compaction of an append-only transcript. The transcript is never rewritten: a compaction
@@ -46,9 +48,12 @@ export class MemorySessionStore implements SessionStore {
 
   constructor(options: { messages?: readonly Message[]; maxMessages?: number } = {}) {
     this.maxMessages = requireInteger(options.maxMessages ?? 100_000, 'maxMessages', { min: 1 });
-    if ((options.messages?.length ?? 0) > this.maxMessages)
-      throw new RangeError('messages exceeds maxMessages.');
-    this.#messages = structuredClone([...(options.messages ?? [])]);
+    const messages = options.messages ?? [];
+    const count = messages.length;
+    if (count > this.maxMessages) throw new RangeError('messages exceeds maxMessages.');
+    const initial: Message[] = [];
+    for (let i = 0; i < count; i++) initial.push(messages[i]!);
+    this.#messages = structuredClone(initial);
   }
 
   async read(signal?: AbortSignal): Promise<readonly Message[]> {
@@ -57,26 +62,39 @@ export class MemorySessionStore implements SessionStore {
   }
 
   async append(message: Message, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    this.#append(message);
+    this.#append(message, signal);
   }
 
   async appendOnce(operationId: string, message: Message, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     requireString(operationId, 'operationId', { maxLength: 256 });
-    if (this.#operationIds.has(operationId)) return;
-    this.#append(message);
-    this.#operationIds.add(operationId);
+    this.#append(message, signal, operationId);
   }
 
-  #append(message: Message): void {
-    if (this.#messages.length >= this.maxMessages) {
+  #append(message: Message, signal?: AbortSignal, operationId?: string): void {
+    signal?.throwIfAborted();
+    if (operationId !== undefined && this.#operationIds.has(operationId)) return;
+    this.#checkSpace(1);
+    const saved = structuredClone(message);
+    signal?.throwIfAborted();
+    if (operationId !== undefined && this.#operationIds.has(operationId)) return;
+    const open =
+      operationId !== undefined && saved.role === 'user'
+        ? Agent.unresolvedCalls(this.#messages)
+        : [];
+    this.#checkSpace(open.length + 1);
+    for (const call of open) this.#messages.push(interruptedResult(call.id, false));
+    this.#messages.push(saved);
+    if (operationId !== undefined) this.#operationIds.add(operationId);
+  }
+
+  #checkSpace(count: number): void {
+    if (this.#messages.length + count > this.maxMessages) {
       throw new TokenfoldError(
         'session_full',
         `The session holds at most ${this.maxMessages} messages.`,
       );
     }
-    this.#messages.push(structuredClone(message));
   }
 
   async readCompaction(signal?: AbortSignal): Promise<Compaction | undefined> {
@@ -86,7 +104,9 @@ export class MemorySessionStore implements SessionStore {
 
   async writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    this.#compaction = compactionRecord(compaction);
+    const saved = compactionRecord(compaction);
+    signal?.throwIfAborted();
+    this.#compaction = saved;
   }
 }
 

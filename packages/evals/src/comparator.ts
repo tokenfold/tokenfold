@@ -1,24 +1,28 @@
-import type { CaseComparison, Comparison, Flag, SuiteReport, TrialResult } from './types.ts';
+import type { CaseComparison, Comparison, Flag, SuiteReport } from './types.ts';
 
 interface CaseTally {
   passes: number;
   trials: number;
   errors: number;
+  valid: boolean;
   rounds: Set<number>;
 }
 
-function tally(results: readonly TrialResult[]): Map<string, CaseTally> {
+function tally(report: SuiteReport): Map<string, CaseTally> {
   const byCase = new Map<string, CaseTally>();
-  for (const r of results) {
+  for (const r of report.results) {
     const t = byCase.get(r.caseId) ?? {
       passes: 0,
       trials: 0,
       errors: 0,
+      valid: true,
       rounds: new Set<number>(),
     };
     t.trials++;
     t.rounds.add(r.trial);
-    if (r.passed) t.passes++;
+    if (r.arm !== report.arm || r.suite !== report.suite || typeof r.passed !== 'boolean')
+      t.valid = false;
+    if (r.passed === true && r.error === undefined) t.passes++;
     if (r.error !== undefined) t.errors++;
     byCase.set(r.caseId, t);
   }
@@ -26,7 +30,7 @@ function tally(results: readonly TrialResult[]): Map<string, CaseTally> {
 }
 
 function completeRepeats(t: CaseTally, expected: number): boolean {
-  if (t.errors > 0 || t.trials !== expected || t.rounds.size !== t.trials) return false;
+  if (!t.valid || t.errors > 0 || t.trials !== expected || t.rounds.size !== t.trials) return false;
   for (const round of t.rounds) {
     if (!Number.isInteger(round) || round < 0 || round >= t.trials) return false;
   }
@@ -34,7 +38,7 @@ function completeRepeats(t: CaseTally, expected: number): boolean {
 }
 
 const rate = (t: CaseTally | undefined): number | null =>
-  t === undefined || t.trials === 0 ? null : t.passes / t.trials;
+  t === undefined || !t.valid || t.trials === 0 ? null : t.passes / t.trials;
 const flaky = (r: number | null): boolean => r !== null && r > 0 && r < 1;
 
 /**
@@ -51,8 +55,8 @@ export class Comparator {
     if (control.casesDigest !== treatment.casesDigest)
       blocked.push('the reports ran different cases');
     const sameCases = blocked.length === 0;
-    const c = tally(control.results);
-    const t = tally(treatment.results);
+    const c = tally(control);
+    const t = tally(treatment);
     for (const [report, tallies] of [
       [control, c],
       [treatment, t],
@@ -71,8 +75,8 @@ export class Comparator {
     const cases: CaseComparison[] = [];
     const newlyFailing: string[] = [];
     const newlyPassing: string[] = [];
-    let complete = 0;
-    let sum = 0;
+    let pairedTrials = 0;
+    let passDifference = 0;
     let controlAll = true;
     let treatmentAll = true;
     for (const id of ids) {
@@ -93,21 +97,21 @@ export class Comparator {
         blocked.push(`case ${id} is incomplete`);
       }
       if (flaky(cr) || flaky(tr)) flags.push('flaky');
-      const delta = incomplete || cr === null || tr === null ? null : tr - cr;
-      if (delta !== null) {
-        if (delta < 0) flags.push('negative');
-        complete++;
-        sum += delta;
+      let delta: number | null = null;
+      if (!incomplete && cr !== null && tr !== null) {
+        const difference = tt.passes - ct.passes;
+        delta = difference / ct.trials;
+        passDifference += difference;
+        pairedTrials += ct.trials;
+        if (difference < 0) flags.push('negative');
         if (cr !== 1) controlAll = false;
         if (tr !== 1) treatmentAll = false;
-      }
-      if (delta !== null && cr !== null && tr !== null) {
         if (cr > 0.5 && tr < 0.5) newlyFailing.push(id);
         if (cr < 0.5 && tr > 0.5) newlyPassing.push(id);
       }
       cases.push({ caseId: id, control: cr, treatment: tr, delta, flags });
     }
-    const lift = blocked.length > 0 || complete === 0 ? null : sum / complete;
+    const lift = blocked.length > 0 || pairedTrials === 0 ? null : passDifference / pairedTrials;
     const flags = new Set<Flag>();
     if (blocked.length > 0) flags.add('incomplete');
     if (lift !== null && lift === 0) flags.add('no-lift');

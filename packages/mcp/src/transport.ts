@@ -57,6 +57,7 @@ export interface StreamableHttpOptions {
   readonly maxMessageBytes?: number;
 }
 
+const SESSION_HEADER = 'mcp-session-id';
 const LOOPBACK: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
 const FORBIDDEN_HEADERS = /^(authorization|cookie|proxy-authorization|mcp-session-id)$/i;
 
@@ -125,9 +126,7 @@ export class StreamableHttpTransport implements McpTransport {
     const type = contentType(response);
     if (!response.ok) {
       // The modern revision sends JSON-RPC errors with a matching HTTP status: read those as replies.
-      const sessionLost = response.status === 404 && this.#sessionId !== undefined;
       if (
-        !sessionLost &&
         response.status !== 401 &&
         type.startsWith('application/json') &&
         response.body !== null
@@ -140,19 +139,16 @@ export class StreamableHttpTransport implements McpTransport {
       } else {
         cancelBody(response.body);
       }
-      throw this.#httpError(response);
+      throw httpError(response);
     }
-    const session = response.headers.get('mcp-session-id');
-    if (session !== null && /^[\x21-\x7e]{1,256}$/.test(session)) this.#sessionId = session;
     if (response.status === 202 || response.status === 204 || response.body === null) {
       cancelBody(response.body);
       return [];
     }
-    const stream = response.body;
     if (type.startsWith('text/event-stream'))
-      return this.#events(stream, options.signal, (message) => message);
-    if (type.startsWith('application/json')) return this.#json(stream, options.signal);
-    cancelBody(stream);
+      return this.#events(response.body, options.signal, (message) => message);
+    if (type.startsWith('application/json')) return this.#json(response.body, options.signal);
+    cancelBody(response.body);
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
@@ -167,7 +163,7 @@ export class StreamableHttpTransport implements McpTransport {
     }
     cancelBody(response.body);
     if (response.status === 405) return undefined;
-    if (!response.ok) throw this.#httpError(response);
+    if (!response.ok) throw httpError(response);
     if (response.body === null) return undefined;
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
@@ -180,7 +176,7 @@ export class StreamableHttpTransport implements McpTransport {
     try {
       const signal = AbortSignal.timeout(5000);
       const headers = await this.#requestHeaders({}, signal);
-      headers.set('mcp-session-id', session);
+      headers.set(SESSION_HEADER, session);
       const response = await this.#fetchChecked({ method: 'DELETE', headers, signal });
       cancelBody(response.body);
     } catch {
@@ -206,6 +202,16 @@ export class StreamableHttpTransport implements McpTransport {
         signal,
         body: body ?? null,
       });
+      const sentSession = headers.get(SESSION_HEADER) ?? undefined;
+      if (response.status === 404 && sentSession !== undefined) {
+        cancelBody(response.body);
+        if (this.#sessionId === sentSession) this.resetSession();
+        throw new McpHttpError(404, 'session_expired');
+      }
+      if (body !== undefined && response.ok && sentSession === this.#sessionId) {
+        const session = response.headers.get(SESSION_HEADER);
+        if (session !== null && /^[\x21-\x7e]{1,256}$/.test(session)) this.#sessionId = session;
+      }
       if (attempt > 0 || response.status !== 401 || !this.#auth?.onUnauthorized) return response;
       try {
         const refreshed = await raceAbort(
@@ -245,29 +251,11 @@ export class StreamableHttpTransport implements McpTransport {
     signal: AbortSignal,
   ): Promise<Headers> {
     const headers = new Headers({ ...this.#headers, ...extra });
-    if (this.#sessionId !== undefined) headers.set('mcp-session-id', this.#sessionId);
+    if (this.#sessionId !== undefined) headers.set(SESSION_HEADER, this.#sessionId);
     if (!this.#auth) return headers;
     const token = await raceAbort(Promise.resolve(this.#auth.token(signal)), signal);
     if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
     return headers;
-  }
-
-  #httpError(response: Response): McpHttpError {
-    const status = response.status;
-    const retryAfterMs = parseRetryAfter(response.headers);
-    if (status === 404 && this.#sessionId !== undefined) {
-      this.#sessionId = undefined;
-      return new McpHttpError(404, 'session_expired');
-    }
-    const code =
-      status === 401
-        ? 'unauthorized'
-        : status === 403
-          ? 'forbidden'
-          : status === 429
-            ? 'rate_limited'
-            : 'http_error';
-    return new McpHttpError(status, code, { retryAfterMs });
   }
 
   async #json(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<JsonRpcMessage[]> {
@@ -326,6 +314,20 @@ function checkMessageSize(value: string | number, max: number): void {
   ) {
     throw new McpProtocolError('the message is too large.');
   }
+}
+
+function httpError(response: Response): McpHttpError {
+  const status = response.status;
+  const retryAfterMs = parseRetryAfter(response.headers);
+  const code =
+    status === 401
+      ? 'unauthorized'
+      : status === 403
+        ? 'forbidden'
+        : status === 429
+          ? 'rate_limited'
+          : 'http_error';
+  return new McpHttpError(status, code, { retryAfterMs });
 }
 
 function cancelBody(body: ReadableStream<Uint8Array> | null): void {

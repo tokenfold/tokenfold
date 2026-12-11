@@ -55,7 +55,9 @@ pnpm install
 pnpm check       # lint, types, portability
 pnpm test        # Node
 pnpm test:bun    # Bun, if installed
-pnpm test:all    # Node 24, Node 26, Bun and Deno in Docker
-pnpm test:dist   # the packed packages on Node, workerd and Chrome
+pnpm test:workerd # portable conformance suites in the local Workers runtime
+pnpm test:all    # Node 24/26, Bun and Deno in Docker, plus workerd conformance
+pnpm exec playwright-core install firefox webkit  # once for the browser checks
+pnpm test:dist   # the packed packages on Node, workerd, Chrome, Firefox and WebKit
 pnpm test:dist:runtimes  # the packed packages on Node 24, Node 26, Bun and Deno in Docker
 ```

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { messageText } from '@tokenfold/ai';
+import { durableTranscriptConformance } from '@tokenfold/runtime/testing';
 import { ANSWER, Crash, Payments, RefundProcess, Storage, scriptedModel } from '../src/index.ts';
 
 const signal = (): AbortSignal => new AbortController().signal;
 
 describe('durable refund example', () => {
+  for (const test of durableTranscriptConformance(() => new Storage())) it(test.name, test.run);
+
   it('survives a crash after the refund without refunding twice', async () => {
     const model = scriptedModel();
     const payments = new Payments([{ id: 'A-1001', total: 120 }]);

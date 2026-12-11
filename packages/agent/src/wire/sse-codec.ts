@@ -11,7 +11,9 @@ export class SseCodec {
   }
 
   encode(frame: Frame): string {
-    return `id: ${frame.pos}\nevent: ${frame.event.type}\ndata: ${JSON.stringify(frame)}\n\n`;
+    const data = JSON.stringify(frame);
+    const { pos, event } = parseFrame(JSON.parse(data));
+    return `id: ${pos}\nevent: ${event.type}\ndata: ${data}\n\n`;
   }
 
   /** Frames from an SSE body, each validated with `parseFrame`. */
@@ -23,7 +25,13 @@ export class SseCodec {
       } catch (cause) {
         throw new TokenfoldError('invalid_frame', 'Invalid frame: not JSON.', { cause });
       }
-      yield parseFrame(value);
+      const frame = parseFrame(value);
+      if (
+        (event.id !== undefined && event.id !== frame.pos) ||
+        (event.event !== undefined && event.event !== frame.event.type)
+      )
+        throw new TokenfoldError('invalid_frame', 'SSE metadata does not match the frame.');
+      yield frame;
     }
   }
 
@@ -32,22 +40,36 @@ export class SseCodec {
    * so a reconnecting `EventSource` resumes where it left off.
    */
   response(frames: AsyncIterable<Frame>, init: ResponseInit = {}): Response {
+    if (init.status === 204 || init.status === 205 || init.status === 304)
+      throw new TypeError(`HTTP ${init.status} cannot carry an SSE body.`);
     const encoder = new TextEncoder();
-    const iterator = frames[Symbol.asyncIterator]();
-    const body = new ReadableStream<Uint8Array>({
-      pull: async (controller) => {
-        try {
-          const next = await iterator.next();
-          if (next.done) controller.close();
-          else controller.enqueue(encoder.encode(this.encode(next.value)));
-        } catch (error) {
-          controller.error(error);
-        }
+    let iterator: AsyncIterator<Frame> | undefined;
+    let closed = false;
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      await iterator?.return?.();
+    };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull: async (controller) => {
+          try {
+            iterator ??= frames[Symbol.asyncIterator]();
+            const next = await iterator.next();
+            if (closed) return;
+            if (next.done) {
+              closed = true;
+              controller.close();
+            } else controller.enqueue(encoder.encode(this.encode(next.value)));
+          } catch (error) {
+            controller.error(error);
+            await close().catch(() => undefined);
+          }
+        },
+        cancel: close,
       },
-      cancel: async () => {
-        await iterator.return?.();
-      },
-    });
+      { highWaterMark: 0 },
+    );
     const headers = new Headers(init.headers);
     headers.set('content-type', 'text/event-stream; charset=utf-8');
     headers.set('cache-control', 'no-cache, no-transform');

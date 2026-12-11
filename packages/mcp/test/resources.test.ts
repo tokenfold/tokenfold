@@ -502,6 +502,67 @@ describe('McpClient.listen on the GET stream (2025 revisions)', () => {
     await assert.rejects(server.client().listen({ resources: ['file:///a'] }), McpError);
   });
 
+  it('propagates a reconnect clock failure and releases the listener slot', async () => {
+    const server = new LegacyServer();
+    server.streams.push(503, 405);
+    const failure = new Error('timer unavailable');
+    await using client = server.client({
+      clock: {
+        now: () => 0,
+        sleep: async () => {
+          throw failure;
+        },
+      },
+    });
+    await assert.rejects(client.listen(), (error) => error === failure);
+    assert.equal(await client.listen(), 'unsupported');
+  });
+
+  it('can listen again after signal setup fails', async () => {
+    const server = new LegacyServer();
+    await using client = server.client();
+    await assert.rejects(
+      client.listen({
+        get signal(): AbortSignal {
+          throw new Error('signal unavailable');
+        },
+      }),
+      /signal unavailable/,
+    );
+    assert.equal(await client.listen(), 'unsupported');
+  });
+
+  it('starts newly registered callbacks on the next notification', async () => {
+    const server = new LegacyServer();
+    const pipe = new Pipe();
+    server.streams.push(pipe);
+    await using client = server.client();
+    const seen: string[] = [];
+    const first = client.onToolsChanged(() => {
+      first();
+      client.onToolsChanged(() => seen.push('new'));
+      seen.push('first');
+    });
+    const opened = Promise.withResolvers<void>();
+    const stop = new AbortController();
+    const listening = client.listen({ signal: stop.signal, onOpen: opened.resolve });
+    try {
+      await opened.promise;
+      pipe.send(note('notifications/tools/list_changed'));
+      pipe.send(note('notifications/tools/list_changed'));
+      let drained = false;
+      client.onPromptsChanged(() => {
+        drained = true;
+      });
+      pipe.send(note('notifications/prompts/list_changed'));
+      await until(() => drained, 'both notifications');
+      assert.deepEqual(seen, ['first', 'new']);
+    } finally {
+      stop.abort();
+      await listening;
+    }
+  });
+
   it('allows one listen at a time, and guards listeners that throw', async () => {
     const server = new LegacyServer();
     const pipe = new Pipe();

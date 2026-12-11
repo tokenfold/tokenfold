@@ -7,24 +7,19 @@ export interface SemaphoreOptions {
   maxWaiting?: number;
 }
 
-interface Waiter {
-  readonly start: () => void;
-}
-
 /** Limits how many async tasks run at once. Waiting tasks start in the order they arrived. */
 export class Semaphore {
   readonly limit: number;
   readonly maxWaiting: number;
   #running = 0;
-  #waiting: Waiter[] = [];
+  readonly #waiting = new Set<() => void>();
 
   constructor(options: SemaphoreOptions) {
     const { limit, maxWaiting = 10_000 } = options;
-    if (!Number.isInteger(limit) || limit < 1)
-      throw new RangeError('limit must be an integer of at least 1.');
-    if (!Number.isInteger(maxWaiting) || maxWaiting < 0) {
-      throw new RangeError('maxWaiting must be a non-negative integer.');
-    }
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new RangeError('limit must be a positive safe integer.');
+    if (!Number.isSafeInteger(maxWaiting) || maxWaiting < 0)
+      throw new RangeError('maxWaiting must be a non-negative safe integer.');
     this.limit = limit;
     this.maxWaiting = maxWaiting;
   }
@@ -36,7 +31,7 @@ export class Semaphore {
 
   /** Tasks waiting for a slot. */
   get waiting(): number {
-    return this.#waiting.length;
+    return this.#waiting.size;
   }
 
   /**
@@ -82,32 +77,33 @@ export class Semaphore {
   }
 
   #checkCapacity(): void {
-    if (this.#running >= this.limit && this.#waiting.length >= this.maxWaiting) {
+    if (this.#running >= this.limit && this.#waiting.size >= this.maxWaiting) {
       throw new TokenfoldError('queue_full', `More than ${this.maxWaiting} tasks are waiting.`);
     }
   }
 
-  #wait(signal: AbortSignal | undefined): Promise<void> {
+  async #wait(signal: AbortSignal | undefined): Promise<void> {
     this.#checkCapacity();
     const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const waiter: Waiter = {
-      start: () => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      },
-    };
     const onAbort = (): void => {
-      this.#waiting = this.#waiting.filter((w) => w !== waiter);
+      this.#waiting.delete(resolve);
       reject(signal?.reason);
     };
+    this.#waiting.add(resolve);
     signal?.addEventListener('abort', onAbort, { once: true });
-    this.#waiting.push(waiter);
-    return promise;
+    try {
+      await promise;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
 
   #release(): void {
-    const next = this.#waiting.shift();
-    if (next) next.start();
-    else this.#running--;
+    const next = this.#waiting.values().next();
+    if (next.done) this.#running--;
+    else {
+      this.#waiting.delete(next.value);
+      next.value();
+    }
   }
 }

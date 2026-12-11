@@ -1,6 +1,15 @@
-import { type Clock, Glob, type Json, requireInteger, SystemClock } from '@tokenfold/util';
+import {
+  type Clock,
+  canonicalJson,
+  Glob,
+  isJsonObject,
+  type Json,
+  raceAbort,
+  requireInteger,
+  SystemClock,
+} from '@tokenfold/util';
 import type { DecisionLog } from './decision-log.ts';
-import type { Policy } from './policy.ts';
+import { deniedDecision, type Policy } from './policy.ts';
 import type { PolicyPrincipal } from './tool-policy.ts';
 import type {
   ApprovalOutcome,
@@ -56,16 +65,20 @@ export interface Enforcement {
 export class Enforcer {
   readonly mode: 'enforce' | 'shadow';
   readonly approvalTimeoutMs: number;
-  readonly #o: EnforcerOptions;
+  readonly #policy: Policy;
+  readonly #log: DecisionLog;
+  readonly #approver: PolicyApprover | undefined;
+  readonly #shadow: Policy | undefined;
+  readonly #revocationSource: RevocationSource | undefined;
   readonly #clock: Clock;
   readonly #grants = new Map<string, number>();
   readonly #maxGrants: number;
 
   constructor(options: EnforcerOptions) {
-    if (typeof options?.policy?.decide !== 'function')
+    const { policy, log, approver, shadow, revoked } = options;
+    if (typeof policy?.decide !== 'function' || typeof policy.recordable !== 'function')
       throw new TypeError('policy must be a Policy.');
-    if (typeof options.log?.append !== 'function')
-      throw new TypeError('log must be a DecisionLog.');
+    if (typeof log?.append !== 'function') throw new TypeError('log must be a DecisionLog.');
     this.mode = options.mode ?? 'enforce';
     if (this.mode !== 'enforce' && this.mode !== 'shadow')
       throw new TypeError('mode must be enforce or shadow.');
@@ -75,7 +88,11 @@ export class Enforcer {
       { min: 1 },
     );
     this.#maxGrants = requireInteger(options.maxGrants ?? 1000, 'maxGrants', { min: 1 });
-    this.#o = options;
+    this.#policy = policy;
+    this.#log = log;
+    this.#approver = approver;
+    this.#shadow = shadow;
+    this.#revocationSource = revoked;
     this.#clock = options.clock ?? new SystemClock();
   }
 
@@ -83,11 +100,16 @@ export class Enforcer {
     request: DecisionRequest,
     options: { args?: Json; principal?: PolicyPrincipal; signal?: AbortSignal } = {},
   ): Promise<Enforcement> {
-    const { policy } = this.#o;
+    const policy = this.#policy;
+    const identity = grantIdentity(options.principal);
+    const args = structuredClone(options.args);
     const signal = options.signal ?? new AbortController().signal;
-    const decision = policy.decide(request);
-    const shadow = this.#o.shadow?.decide(request);
-    const recorded = policy.recordable(request).request;
+    const { request: recorded, problem } = policy.recordable(request);
+    const decision =
+      problem === undefined
+        ? policy.decide(recorded)
+        : deniedDecision(policy.digest, problem[0], [problem[1]]);
+    const shadow = this.#shadow?.decide(request);
     let allowed = decision.outcome === 'allow';
     let code = decision.code;
     let approval: ApprovalOutcome | undefined;
@@ -101,24 +123,27 @@ export class Enforcer {
       // Shadow mode observes; it never asks a person to approve a call it will allow anyway.
       allowed = false;
       code = 'approval_required';
-    } else if (decision.outcome === 'escalate') {
-      key = grantKey(recorded, options.principal);
-      ({ allowed, code, approval } = await this.#escalate(
-        decision,
-        recorded,
-        key,
-        options.args,
-        signal,
-      ));
+    } else if (decision.outcome === 'escalate' && !signal.aborted) {
+      key =
+        identity === undefined
+          ? undefined
+          : JSON.stringify([recorded.agent, recorded.tool, recorded.onBehalfOf, ...identity]);
+      ({ allowed, code, approval } = await this.#escalate(decision, recorded, key, args, signal));
     }
 
-    const final: FinalOutcome = this.mode === 'shadow' || allowed ? 'allow' : 'deny';
+    if (signal.aborted) {
+      allowed = false;
+      code = decision.outcome === 'escalate' ? 'approval_cancelled' : 'cancelled';
+    }
+    const final: FinalOutcome =
+      !signal.aborted && (this.mode === 'shadow' || allowed) ? 'allow' : 'deny';
     const finalCode = this.mode === 'shadow' ? `shadow:${code}` : code;
     const body: DecisionBody = {
       schema: 'tokenfold.decision.v1',
       ts: this.#clock.now(),
       mode: this.mode,
       request: recorded,
+      requestValid: problem === undefined,
       decision,
       final,
       finalCode,
@@ -134,7 +159,8 @@ export class Enforcer {
       ttl > 0
         ? body.ts + ttl
         : undefined;
-    const record = await this.#o.log.append(body, signal.aborted ? undefined : signal);
+    const record = await this.#log.append(body, signal.aborted ? undefined : signal);
+    if (final === 'allow') signal.throwIfAborted();
     if (key !== undefined && expiresAt !== undefined && expiresAt > this.#clock.now()) {
       if (!this.#grants.has(key) && this.#grants.size >= this.#maxGrants)
         this.#grants.delete(this.#grants.keys().next().value!);
@@ -163,18 +189,23 @@ export class Enforcer {
         this.#grants.delete(key);
       }
     }
-    const approver = this.#o.approver;
+    const approver = this.#approver;
     if (approver === undefined) return { allowed: false, code: 'approval_unavailable' };
     let approval: ApprovalOutcome;
     const timeout = AbortSignal.timeout(this.approvalTimeoutMs);
     try {
       const waiting = AbortSignal.any([signal, timeout]);
-      approval = await raceSignal(
-        approver.approve({ decision, request, ...(args === undefined ? {} : { args }) }, waiting),
-        waiting,
+      approval = structuredClone(
+        await raceAbort(
+          approver.approve(
+            { ...structuredClone({ decision, request }), ...(args === undefined ? {} : { args }) },
+            waiting,
+          ),
+          waiting,
+        ),
       );
-      if (typeof approval?.approved !== 'boolean')
-        return { allowed: false, code: 'approval_error' };
+      waiting.throwIfAborted();
+      if (!validApproval(approval)) return { allowed: false, code: 'approval_error' };
     } catch {
       if (signal.aborted) return { allowed: false, code: 'approval_cancelled' };
       // A timeout is a denial, and so is an approver that fails.
@@ -189,54 +220,87 @@ export class Enforcer {
   }
 
   #revoked(request: DecisionRequest): string | undefined {
-    const source = this.#o.revoked;
+    const source = this.#revocationSource;
     if (source === undefined) return undefined;
-    let current: ReturnType<RevocationSource>;
     try {
-      current = source();
+      const current = source();
+      if (!isJsonObject(current)) return 'revocation_check_failed';
+      if (typeof current.then === 'function') {
+        void Promise.resolve(current).catch(() => undefined);
+        return 'revocation_check_failed';
+      }
+      if (Object.prototype.toString.call(current) !== '[object Object]')
+        return 'revocation_check_failed';
+      for (const [key, value, code] of [
+        ['agents', request.agent, 'agent_revoked'],
+        ['tools', request.tool, 'tool_revoked'],
+      ] as const) {
+        const patterns = current[key];
+        if (patterns === undefined) continue;
+        if (!Array.isArray(patterns)) return 'revocation_check_failed';
+        for (const pattern of patterns) {
+          if (typeof pattern !== 'string') return 'revocation_check_failed';
+          if (new Glob(pattern).matches(value)) return code;
+        }
+      }
+      return undefined;
     } catch {
       return 'revocation_check_failed';
     }
-    if ((current.agents ?? []).some((g) => new Glob(g).matches(request.agent)))
-      return 'agent_revoked';
-    if ((current.tools ?? []).some((g) => new Glob(g).matches(request.tool))) return 'tool_revoked';
+  }
+}
+
+function grantIdentity(
+  principal: PolicyPrincipal | undefined,
+): readonly (string | undefined)[] | undefined {
+  try {
+    if (principal !== undefined && !isJsonObject(principal as unknown)) return undefined;
+    const identity = [principal?.subject, principal?.tenant, principal?.onBehalfOf];
+    return identity.every(
+      (value) => value === undefined || (typeof value === 'string' && value.length <= 256),
+    )
+      ? identity
+      : undefined;
+  } catch {
     return undefined;
   }
 }
 
-function grantKey(
-  request: DecisionRequest,
-  principal: PolicyPrincipal | undefined,
-): string | undefined {
-  const identity = [principal?.subject, principal?.tenant, principal?.onBehalfOf];
-  for (const value of identity) {
-    if (value !== undefined && (typeof value !== 'string' || value.length > 256)) return undefined;
-  }
-  return JSON.stringify([request.agent, request.tool, request.onBehalfOf, ...identity]);
-}
-
 function withoutArgs(approval: ApprovalOutcome): Omit<ApprovalOutcome, 'args'> {
-  const { args: _args, ...rest } = approval;
-  return rest;
+  const { approved, approver, reason, at, grant } = approval;
+  return {
+    approved,
+    approver,
+    reason,
+    at,
+    ...(grant === undefined
+      ? {}
+      : {
+          grant: {
+            ...(grant.once === undefined ? {} : { once: grant.once }),
+            ...(grant.ttlMs === undefined ? {} : { ttlMs: grant.ttlMs }),
+          },
+        }),
+  };
 }
 
-function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    work.catch(() => undefined);
-    return Promise.reject(signal.reason);
+function validApproval(approval: ApprovalOutcome): boolean {
+  if (
+    typeof approval?.approved !== 'boolean' ||
+    typeof approval.approver !== 'string' ||
+    typeof approval.reason !== 'string' ||
+    !Number.isFinite(approval.at)
+  )
+    return false;
+  const { args, grant } = approval;
+  if (args !== undefined) {
+    if (!isJsonObject(args)) return false;
+    canonicalJson(args);
   }
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
-  const onAbort = (): void => reject(signal.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  work.then(
-    (v) => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(v);
-    },
-    (e: unknown) => {
-      signal.removeEventListener('abort', onAbort);
-      reject(e);
-    },
+  return (
+    grant === undefined ||
+    (isJsonObject(grant) &&
+      (grant.once === undefined || typeof grant.once === 'boolean') &&
+      (grant.ttlMs === undefined || (Number.isSafeInteger(grant.ttlMs) && grant.ttlMs > 0)))
   );
-  return promise;
 }

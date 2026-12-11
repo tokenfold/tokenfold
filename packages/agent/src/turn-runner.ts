@@ -9,13 +9,14 @@ import {
   type ToolSpec,
   type Usage,
 } from '@tokenfold/ai';
+import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import {
   type BudgetTracker,
   type EventDispatcher,
   raceSignal,
   type Transcript,
 } from './support.ts';
-import type { ContextPreparer, OverflowRecovery } from './types.ts';
+import type { ContextPreparer, LimitKind, OverflowRecovery } from './types.ts';
 
 export interface TurnRunnerOptions {
   readonly model: Model;
@@ -45,12 +46,13 @@ export class TurnRunner {
     turn: number,
     system: string | undefined,
     tools: readonly ToolSpec[],
-  ): Promise<{ message: AssistantMessage; usage?: Usage } | undefined> {
+  ): Promise<{ message: AssistantMessage; usage?: Usage } | { limit: LimitKind }> {
     const { signal, transcript, events, budget } = this.#o;
     let visible: readonly Message[] = await this.#prepare();
     let recovered = false;
     while (true) {
-      if (budget.deadlineReached()) return undefined;
+      const limit = budget.runLimit();
+      if (limit !== undefined) return { limit };
       let streamed = false;
       let partial = '';
       let reported: Usage | undefined;
@@ -116,7 +118,8 @@ export class TurnRunner {
           };
           try {
             await transcript.save(interrupted, signal.aborted ? AbortSignal.timeout(1000) : signal);
-          } catch {
+          } catch (saveError) {
+            if (saveError instanceof PendingCheckpointError) throw saveError;
             // Keeping the partial reply is best effort; the original failure is what matters.
           }
         }
@@ -129,6 +132,8 @@ export class TurnRunner {
         ) {
           throw error;
         }
+        const recoveryLimit = budget.runLimit();
+        if (recoveryLimit !== undefined) return { limit: recoveryLimit };
         recovered = true;
         const smaller = await raceSignal(
           this.#o.overflow.recover(structuredClone(transcript.messages), signal),

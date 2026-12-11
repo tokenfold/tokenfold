@@ -49,11 +49,15 @@ function stringLists(row: JsonObject, fields: readonly string[]): boolean {
  */
 export async function discoverAuthorization(
   serverUrl: string | URL,
-  options: { fetch?: typeof fetch; signal?: AbortSignal; resourceMetadataUrl?: string | URL } = {},
+  options: {
+    fetch?: typeof fetch;
+    signal?: AbortSignal | undefined;
+    resourceMetadataUrl?: string | URL | undefined;
+  } = {},
 ): Promise<AuthorizationInfo> {
   const server = checkEndpoint(serverUrl, 'serverUrl');
   const get = options.fetch ?? ((input, init) => fetch(input, init));
-  const path = server.pathname === '/' ? '' : server.pathname.replace(/\/$/, '');
+  const path = server.pathname.replace(/\/$/, '');
   const resourceCandidates =
     options.resourceMetadataUrl !== undefined
       ? [checkEndpoint(options.resourceMetadataUrl, 'resourceMetadataUrl')]
@@ -92,7 +96,7 @@ async function discoverServerMetadata(
   signal: AbortSignal | undefined,
 ): Promise<AuthorizationServerMetadata> {
   const base = checkEndpoint(issuer, 'authorization server');
-  const path = base.pathname === '/' ? '' : base.pathname.replace(/\/$/, '');
+  const path = base.pathname.replace(/\/$/, '');
   const candidates = [
     new URL(`/.well-known/oauth-authorization-server${path}`, base.origin),
     new URL(`/.well-known/openid-configuration${path}`, base.origin),
@@ -137,12 +141,9 @@ async function discoverServerMetadata(
 
 /** The protected resource must be the MCP server or a path above it on the same origin. */
 function checkResource(server: URL, resource: string): void {
-  let configured: URL;
-  try {
-    configured = new URL(resource);
-  } catch {
+  const configured = URL.parse(resource);
+  if (!configured)
     throw new OAuthError('resource_mismatch', 'The protected resource is not a URL.');
-  }
   const withSlash = (p: string): string => (p.endsWith('/') ? p : `${p}/`);
   if (
     configured.origin !== server.origin ||
@@ -165,12 +166,10 @@ async function fetchJson(
     headers: { accept: 'application/json' },
     signal: signal ?? null,
   });
-  if ((response.status >= 400 && response.status < 500) || response.status === 502) {
-    void response.body?.cancel().catch(() => undefined);
-    return undefined;
-  }
   if (!response.ok) {
     void response.body?.cancel().catch(() => undefined);
+    if ((response.status >= 400 && response.status < 500) || response.status === 502)
+      return undefined;
     throw new OAuthError(
       'metadata_unavailable',
       `Authorization metadata answered HTTP ${response.status}.`,

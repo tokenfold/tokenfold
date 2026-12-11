@@ -2,16 +2,11 @@ import {
   Agent,
   type AgentOptions,
   type Checkpointer,
+  PendingCheckpointError,
   type RunResult,
   type ToolGate,
 } from '@tokenfold/agent';
-import {
-  type Message,
-  type ToolMessage,
-  toolCalls,
-  type UserMessage,
-  userMessage,
-} from '@tokenfold/ai';
+import { type Message, toolCalls, type UserMessage, userMessage } from '@tokenfold/ai';
 import {
   type Clock,
   type Json,
@@ -21,6 +16,7 @@ import {
   TokenfoldError,
 } from '@tokenfold/util';
 import type { Compactor } from './compactor.ts';
+import { interruptedResult } from './interrupted-result.ts';
 import {
   type Approver,
   GateChain,
@@ -237,22 +233,22 @@ export class Harness {
         ? controller.signal
         : AbortSignal.any([controller.signal, task.signal]);
     this.#steers.open();
-    const settle = (): void => {
-      // Idle before the caller hears back, so an awaited prompt can be followed by another at once.
-      this.#steers.close();
+    const release = (): void => {
       this.#active = undefined;
+      this.#drain();
     };
     this.#run(task.input, signal).then(
       (result) => {
-        settle();
+        this.#steers.close();
         task.resolve(result);
-        this.#drain();
+        release();
       },
       (error: unknown) => {
-        settle();
-        // A failed prompt leaves the conversation in a state later prompts should not build on blindly.
+        this.#steers.close();
         this.#rejectPending(error);
         task.reject(error);
+        if (error instanceof PendingCheckpointError) void error.settled.then(release, release);
+        else release();
       },
     );
   }
@@ -330,18 +326,6 @@ function toUser(input: Input): UserMessage {
   if (input?.role !== 'user' || !Array.isArray(input.content))
     throw new TypeError('A prompt must be text or a user message.');
   return input;
-}
-
-/** The result recorded for a call a lost run left unanswered: its outcome is unknown. */
-export function interruptedResult(callId: string, replaySafe: boolean): ToolMessage {
-  const text = [
-    "Interrupted: the previous run stopped before this call's result was recorded.",
-    'Its outcome is unknown; it may or may not have taken effect.',
-    replaySafe
-      ? 'Repeating it is safe if the result is still needed.'
-      : 'Check its effects before repeating it.',
-  ].join(' ');
-  return { role: 'tool', callId, isError: true, content: [{ type: 'text', text }] };
 }
 
 export { SystemPromptBuilder };

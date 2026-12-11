@@ -41,6 +41,22 @@ const scoreOf = (check: ConstructorParameters<typeof CheckScorer>[0], t: Trial, 
   );
 
 describe('wilsonInterval', () => {
+  it('includes exact endpoint rates and handles large finite confidence multipliers', () => {
+    assert.equal(wilsonInterval(10, 10)[1], 1);
+    assert.equal(wilsonInterval(0, 10)[0], 0);
+    const [lo, hi] = wilsonInterval(1, 2, 1e100);
+    assert.ok(lo > 0 && Math.abs(lo / 5e-201 - 1) < 1e-12);
+    assert.equal(hi, 1);
+    assert.deepEqual(wilsonInterval(1, 2, Number.MAX_VALUE), [0, 1]);
+    assert.deepEqual(wilsonInterval(1, 2, 0), [0.5, 0.5]);
+  });
+
+  it('rejects invalid confidence multipliers even for an empty sample', () => {
+    for (const z of [-1, NaN, Infinity]) {
+      for (const n of [0, 1]) assert.throws(() => wilsonInterval(0, n, z), RangeError);
+    }
+  });
+
   it('matches known values and stays within [0, 1]', () => {
     const [lo, hi] = wilsonInterval(8, 10);
     assert.equal(lo.toFixed(4), '0.4902');
@@ -410,6 +426,91 @@ describe('EvalSuite', () => {
     assert.ok(report.results.every((r) => typeof r.error === 'string'));
   });
 
+  it('rearms an early timer wake and cancels the remaining sleep after the trial', async () => {
+    const clock = new ManualClock();
+    let sleeps = 0;
+    const suite = new EvalSuite({
+      name: 'early wake',
+      cases: [{ id: 'one', input: 'x' }],
+      timeoutMs: 10,
+      clock: {
+        now: () => clock.now(),
+        sleep: (ms, signal) => (++sleeps === 1 ? Promise.resolve() : clock.sleep(ms, signal)),
+      },
+    });
+    const report = await suite.run(correct);
+    assert.equal(report.passRate, 1);
+    assert.equal(sleeps, 2);
+    assert.equal(clock.pending, 0);
+  });
+
+  it('records a synchronous timer failure and continues with the next case', async () => {
+    const clock = new ManualClock();
+    let first = true;
+    const called: string[] = [];
+    const suite = new EvalSuite({
+      name: 'timer failure',
+      cases: [
+        { id: 'one', input: 'x' },
+        { id: 'two', input: 'y' },
+      ],
+      concurrency: 1,
+      clock: {
+        now: () => clock.now(),
+        sleep: (ms, signal) => {
+          if (first) {
+            first = false;
+            throw new Error('timer unavailable');
+          }
+          return clock.sleep(ms, signal);
+        },
+      },
+    });
+    const report = await suite.run({
+      run: async (c) => {
+        called.push(c.id);
+        return trial('ok');
+      },
+    });
+    assert.equal(report.results[0]?.error, 'timer unavailable');
+    assert.equal(report.results[1]?.passed, true);
+    assert.deepEqual(called, ['two']);
+    assert.equal(clock.pending, 0);
+  });
+
+  it('isolates subject and scorer failures with unprintable rejection reasons', async () => {
+    const suite = new EvalSuite({
+      name: 'unprintable',
+      cases: [
+        { id: 'subject', input: 'x' },
+        { id: 'scorer', input: 'y' },
+      ],
+      scorers: [
+        {
+          name: 'broken',
+          score: async () => {
+            throw Object.create(null);
+          },
+        },
+        {
+          name: 'next',
+          score: async () => ({ name: 'next', passed: true, score: 1, graded: 'rule' }),
+        },
+      ],
+    });
+    const report = await suite.run({
+      run: async (c) => {
+        if (c.id === 'subject') throw Object.create(null);
+        return trial('ok');
+      },
+    });
+    assert.equal(typeof report.results[0]?.error, 'string');
+    assert.deepEqual(
+      report.results[1]?.scores.map((s) => s.passed),
+      [false, true],
+    );
+  });
+
   it('uses the suite clock for deadlines and skips scoring a late subject result', async () => {
     const clock = new ManualClock();
     let scored = false;
@@ -673,6 +774,44 @@ describe('Comparator', () => {
     }) as unknown as SuiteReport;
   const compare = new Comparator();
 
+  it('reports exactly zero lift when gains and losses balance across repeated cases', () => {
+    const c = report('c', [
+      ['a', false],
+      ['a', false],
+      ['a', false],
+      ['b', true],
+      ['b', true],
+      ['b', true],
+    ]);
+    const t = report('t', [
+      ['a', true],
+      ['a', false],
+      ['a', false],
+      ['b', false],
+      ['b', true],
+      ['b', true],
+    ]);
+    const diff = compare.compare(c, t);
+    assert.equal(diff.lift, 0);
+    assert.ok(diff.flags.includes('no-lift'));
+    assert.ok(!diff.flags.includes('negative'));
+    assert.deepEqual(
+      diff.cases.map((row) => row.delta),
+      [1 / 3, -1 / 3],
+    );
+  });
+
+  it('withholds lift for rows from a different arm or suite and nonboolean outcomes', () => {
+    const c = report('control', [['a', false]]);
+    const t = report('treatment', [['a', true]]);
+    for (const patch of [{ arm: 'control' }, { suite: 'another' }, { passed: 'false' as never }]) {
+      const diff = compare.compare(c, { ...t, results: [{ ...t.results[0]!, ...patch }] });
+      assert.equal(diff.lift, null);
+      assert.equal(diff.cases[0]?.delta, null);
+      assert.deepEqual(diff.newlyPassing, []);
+    }
+  });
+
   it('computes lift and flags flaky, negative and newly failing cases', () => {
     const c = compare.compare(
       report('control', [
@@ -770,6 +909,59 @@ describe('Comparator', () => {
 });
 
 describe('reporters', () => {
+  it('keeps each case on one Markdown row and displays its first three distinct notes', async () => {
+    const report = await new EvalSuite({
+      name: 'notes',
+      cases: [{ id: 'case\rname', input: 'x' }],
+      repeat: 5,
+      concurrency: 1,
+    }).run({
+      run: async () => {
+        throw new Error('failure');
+      },
+    });
+    const notes = ['same', 'same', 'second\rline', 'third', 'fourth'];
+    const results = report.results.map((r, i) => ({ ...r, error: notes[i]! }));
+    const md = new MarkdownReporter().render({ ...report, results });
+    assert.ok(md.includes('| case name | 0 | 5 | error: same; error: second line; error: third |'));
+    assert.ok(!md.includes('fourth'));
+  });
+
+  it('serializes the report fields when a subject or scorer has extra metadata', async () => {
+    const usage = {
+      inputTokens: 10,
+      outputTokens: 1,
+      cachedInputTokens: 3,
+      reasoningTokens: 0,
+      raw: 10n,
+    };
+    const grade = {
+      name: 'ok',
+      score: 1,
+      passed: true,
+      graded: 'rule' as const,
+      detail: 'matched',
+      raw: 1n,
+    };
+    const suite = new EvalSuite({
+      name: 'serialization',
+      cases: [{ id: 'a', input: 'x' }],
+      scorers: [{ name: 'ok', score: async () => grade }],
+    });
+    const r = await suite.run({ run: async () => trial('x', [], { usage }) });
+    const saved = JSON.parse(new JsonReporter().render(r)) as SuiteReport;
+    assert.equal(saved.passRate, 1);
+    assert.deepEqual(saved.results[0]?.usage, {
+      inputTokens: 10,
+      outputTokens: 1,
+      cachedInputTokens: 3,
+      reasoningTokens: 0,
+    });
+    assert.deepEqual(saved.results[0]?.scores, [
+      { name: 'ok', score: 1, passed: true, graded: 'rule', detail: 'matched' },
+    ]);
+  });
+
   it('render reports and comparisons', async () => {
     const r = await new EvalSuite({
       name: 'demo|suite',

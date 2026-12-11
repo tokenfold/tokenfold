@@ -237,17 +237,101 @@ describe('discoverAuthorization', () => {
 });
 
 describe('OAuthProvider', () => {
+  const namespace = JSON.stringify(['account-a', SERVER, 'http://localhost:8765/callback', null]);
+  const pendingKey = `${namespace}/pending`;
+  const tokensKey = `${namespace}/tokens`;
   const create = (
     fake: FakeAuth,
     extra: Partial<ConstructorParameters<typeof OAuthProvider>[0]> = {},
   ) =>
     new OAuthProvider({
+      storageScope: 'account-a',
       serverUrl: SERVER,
       redirectUri: 'http://localhost:8765/callback',
       store: new MemoryTokenStore(),
       fetch: fake.fetch,
       ...extra,
     });
+
+  it('isolates stored authorizations by account and MCP server', async () => {
+    const fake = new FakeAuth();
+    const store = new MemoryTokenStore();
+    const owner = create(fake, { store });
+    const state = (await owner.beginAuthorization()).searchParams.get('state')!;
+    for (const options of [{ storageScope: 'account-b' }, { serverUrl: `${SERVER}/other` }]) {
+      const other = create(fake, { store, ...options });
+      await assert.rejects(other.finishAuthorization('code', state), {
+        code: 'no_pending_authorization',
+      });
+    }
+    await owner.finishAuthorization('code', state);
+    for (const options of [{ storageScope: 'account-b' }, { serverUrl: `${SERVER}/other` }]) {
+      const other = create(fake, { store, ...options });
+      assert.equal(await other.token(), undefined);
+      await other.signOut();
+    }
+    assert.equal(await create(fake, { store }).token(), 'access-1');
+  });
+
+  it('requires fresh authorization after an issuer change', async () => {
+    const fake = new FakeAuth();
+    const store = new MemoryTokenStore();
+    const owner = create(fake, { store });
+    const state = (await owner.beginAuthorization()).searchParams.get('state')!;
+    await owner.finishAuthorization('code', state);
+    const pending = (await owner.beginAuthorization()).searchParams.get('state')!;
+    const issuer = 'https://replacement.example';
+    const posts: string[] = [];
+    const resumed = create(fake, {
+      store,
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        if (init?.method === 'POST') posts.push(url.href);
+        if (url.origin === issuer) {
+          if (url.pathname === '/register') return Response.json({ client_id: 'replacement' });
+          return Response.json({
+            issuer,
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            registration_endpoint: `${issuer}/register`,
+          });
+        }
+        return Response.json({ resource: SERVER, authorization_servers: [issuer] });
+      },
+    });
+    assert.equal(await resumed.onUnauthorized(new Response()), false);
+    assert.equal(await resumed.token(), undefined);
+    await assert.rejects(resumed.finishAuthorization('code', pending), OAuthError);
+    assert.deepEqual(posts, []);
+    assert.equal((await resumed.beginAuthorization()).searchParams.get('client_id'), 'replacement');
+    assert.deepEqual(posts, [`${issuer}/register`]);
+  });
+
+  it('resumes a grant discovered through a challenge after a restart', async () => {
+    const fake = new FakeAuth();
+    const metadata = 'https://mcp.example/metadata';
+    const store = new MemoryTokenStore();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url === metadata) return Response.json({ resource: SERVER, authorization_servers: [AS] });
+      if (url.startsWith('https://mcp.example/')) return new Response(null, { status: 404 });
+      return fake.fetch(input, init);
+    };
+    const start = create(fake, { store, fetch });
+    const response = new Response(null, {
+      headers: { 'www-authenticate': `Bearer resource_metadata="${metadata}"` },
+    });
+    assert.equal(await start.onUnauthorized(response), false);
+    const state = (await start.beginAuthorization()).searchParams.get('state')!;
+    await create(fake, { store, fetch }).finishAuthorization('code', state);
+    assert.equal(await create(fake, { store, fetch }).token(), 'access-1');
+  });
+
+  it('ignores unscoped records from earlier releases', async () => {
+    const store = new MemoryTokenStore();
+    await store.set('tokens', JSON.stringify({ access_token: 'legacy' }));
+    assert.equal(await create(new FakeAuth(), { store }).token(), undefined);
+  });
 
   it('registers, authorizes with PKCE, and exchanges the code', async () => {
     const fake = new FakeAuth();
@@ -327,7 +411,7 @@ describe('OAuthProvider', () => {
     const provider = create(fake, { store });
     const url = await provider.beginAuthorization();
     const state = url.searchParams.get('state')!;
-    const valid = JSON.parse((await store.get('pending'))!);
+    const valid = JSON.parse((await store.get(pendingKey))!);
     for (const record of [
       'broken JSON',
       'null',
@@ -335,7 +419,7 @@ describe('OAuthProvider', () => {
       JSON.stringify({ ...valid, verifier: '' }),
       JSON.stringify({ ...valid, state: 1 }),
     ]) {
-      await store.set('pending', record);
+      await store.set(pendingKey, record);
       await assert.rejects(provider.finishAuthorization('code', state), OAuthError);
     }
     assert.equal(fake.tokens, 0);
@@ -364,7 +448,7 @@ describe('OAuthProvider', () => {
         code: 'authorization_expired',
       });
       assert.equal(fake.tokens, 0);
-      assert.equal(await store.get('pending'), undefined);
+      assert.equal(await store.get(pendingKey), undefined);
     }
   });
 
@@ -385,7 +469,7 @@ describe('OAuthProvider', () => {
       code: 'authorization_expired',
     });
     assert.equal(fake.tokens, 0);
-    assert.equal(await store.get('pending'), undefined);
+    assert.equal(await store.get(pendingKey), undefined);
   });
 
   it('refreshes an expiring token and keeps the server description out of errors', async () => {
@@ -436,8 +520,13 @@ describe('OAuthProvider', () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     await store.set(
-      'tokens',
-      JSON.stringify({ access_token: 'old', refresh_token: 'old-refresh', expires_at: 0 }),
+      tokensKey,
+      JSON.stringify({
+        issuer: AS,
+        access_token: 'old',
+        refresh_token: 'old-refresh',
+        expires_at: 0,
+      }),
     );
     const provider = create(fake, {
       store,
@@ -462,7 +551,10 @@ describe('OAuthProvider', () => {
     const fake = new FakeAuth();
     const clock = new ManualClock(0);
     const store = new MemoryTokenStore();
-    await store.set('tokens', JSON.stringify({ access_token: 'sample', expires_at: 10_000 }));
+    await store.set(
+      tokensKey,
+      JSON.stringify({ issuer: AS, access_token: 'sample', expires_at: 10_000 }),
+    );
     const provider = create(fake, { clock, store });
     assert.equal(await provider.token(), 'sample');
     clock.advance(10_000);
@@ -472,8 +564,12 @@ describe('OAuthProvider', () => {
   it('preserves stored credentials after a transient or cancelled refresh', async () => {
     const fake = new FakeAuth();
     const store = new MemoryTokenStore();
-    const original = JSON.stringify({ access_token: 'sample', refresh_token: 'sample-refresh' });
-    await store.set('tokens', original);
+    const original = JSON.stringify({
+      issuer: AS,
+      access_token: 'sample',
+      refresh_token: 'sample-refresh',
+    });
+    await store.set(tokensKey, original);
     const provider = create(fake, {
       store,
       fetch: async (url, init) =>
@@ -485,7 +581,7 @@ describe('OAuthProvider', () => {
       (e) => e === reason,
     );
     assert.equal(await provider.onUnauthorized(new Response()), false);
-    assert.equal(await store.get('tokens'), original);
+    assert.equal(await store.get(tokensKey), original);
   });
 
   it('rejects invalid token lifetimes without persisting a non-expiring token', async () => {
@@ -509,11 +605,12 @@ describe('OAuthProvider', () => {
   it('releases an active refresh on cancellation and discards the late response', async () => {
     const store = new MemoryTokenStore();
     const stored = JSON.stringify({
+      issuer: AS,
       access_token: 'sample',
       refresh_token: 'sample-refresh',
       expires_at: 0,
     });
-    await store.set('tokens', stored);
+    await store.set(tokensKey, stored);
     const fake = new FakeAuth();
     const entered = Promise.withResolvers<void>();
     const response = Promise.withResolvers<Response>();
@@ -557,14 +654,17 @@ describe('OAuthProvider', () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(cancelled, true);
-    assert.equal(await store.get('tokens'), stored);
+    assert.equal(await store.get(tokensKey), stored);
   });
 
   it('refuses a stored token with malformed expiry metadata', async () => {
     const store = new MemoryTokenStore();
     const provider = create(new FakeAuth(), { store });
     for (const expires_at of [null, 'bad']) {
-      await store.set('tokens', JSON.stringify({ access_token: 'sample', expires_at }));
+      await store.set(
+        tokensKey,
+        JSON.stringify({ issuer: AS, access_token: 'sample', expires_at }),
+      );
       assert.equal(await provider.token(), undefined);
     }
   });
@@ -579,8 +679,8 @@ describe('OAuthProvider', () => {
         String(input) === `${AS}/token` ? Response.json(reply) : fake.fetch(input, init),
     });
     const state = (await provider.beginAuthorization()).searchParams.get('state')!;
-    const original = JSON.stringify({ access_token: 'original' });
-    await store.set('tokens', original);
+    const original = JSON.stringify({ issuer: AS, access_token: 'original' });
+    await store.set(tokensKey, original);
     for (const fields of [
       { access_token: '' },
       { access_token: 'two words' },
@@ -593,7 +693,7 @@ describe('OAuthProvider', () => {
     ]) {
       reply = { access_token: 'new', ...fields };
       await assert.rejects(provider.finishAuthorization('code', state), { code: 'token_error' });
-      assert.equal(await store.get('tokens'), original);
+      assert.equal(await store.get(tokensKey), original);
     }
     reply = { access_token: 'new', token_type: 'bEaReR' };
     await provider.finishAuthorization('code', state);
@@ -621,7 +721,10 @@ describe('OAuthProvider', () => {
     const store = new MemoryTokenStore();
     const provider = create(new FakeAuth(), { store });
     for (const fields of [{ access_token: 'two words' }, { refresh_token: '' }, { scope: 3 }]) {
-      await store.set('tokens', JSON.stringify({ access_token: 'original', ...fields }));
+      await store.set(
+        tokensKey,
+        JSON.stringify({ issuer: AS, access_token: 'original', ...fields }),
+      );
       assert.equal(await provider.token(), undefined);
     }
   });
@@ -660,9 +763,13 @@ describe('OAuthProvider', () => {
 
   it('validates its options', () => {
     const store = new MemoryTokenStore();
+    for (const storageScope of ['', 'x'.repeat(257)]) {
+      assert.throws(() => create(new FakeAuth(), { store, storageScope }), /storageScope/);
+    }
     assert.throws(
       () =>
         new OAuthProvider({
+          storageScope: 'account-a',
           serverUrl: 'http://remote.example',
           redirectUri: 'http://localhost/cb',
           store,
@@ -670,17 +777,29 @@ describe('OAuthProvider', () => {
       /HTTPS/,
     );
     assert.throws(
-      () => new OAuthProvider({ serverUrl: SERVER, redirectUri: 'not a url', store }),
+      () =>
+        new OAuthProvider({
+          storageScope: 'account-a',
+          serverUrl: SERVER,
+          redirectUri: 'not a url',
+          store,
+        }),
       /redirectUri/,
     );
     assert.throws(
       () =>
-        new OAuthProvider({ serverUrl: SERVER, redirectUri: 'https://app.example/cb#x', store }),
+        new OAuthProvider({
+          storageScope: 'account-a',
+          serverUrl: SERVER,
+          redirectUri: 'https://app.example/cb#x',
+          store,
+        }),
       /fragment/,
     );
     assert.throws(
       () =>
         new OAuthProvider({
+          storageScope: 'account-a',
           serverUrl: SERVER,
           redirectUri: 'https://app.example/cb',
           store,

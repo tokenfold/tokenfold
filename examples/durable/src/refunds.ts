@@ -12,7 +12,7 @@
 // database. In production the same code runs on any engine that implements `DurableStep`.
 
 import { Agent, FunctionTool, type Tool } from '@tokenfold/agent';
-import { type Message, type Model, userMessage } from '@tokenfold/ai';
+import { type Message, type Model, type ToolMessage, userMessage } from '@tokenfold/ai';
 import {
   DurableAgent,
   type DurableRunSummary,
@@ -87,16 +87,28 @@ export class Storage implements DurableTranscript {
   async appendOnce(operationId: string, message: Message, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     if (this.#operationIds.has(operationId)) return;
-    this.#append(message);
+    const open = message.role === 'user' ? Agent.unresolvedCalls(this.messages) : [];
+    const results = open.map(
+      (call): ToolMessage => ({
+        role: 'tool',
+        callId: call.id,
+        isError: true,
+        content: [
+          { type: 'text', text: 'The previous call was interrupted. Its outcome is unknown.' },
+        ],
+      }),
+    );
+    this.#append(message, results);
     this.#operationIds.add(operationId);
   }
 
-  #append(message: Message): void {
-    if (this.#crashBefore?.(message)) {
+  #append(message: Message, results: readonly ToolMessage[] = []): void {
+    const batch = [...results, structuredClone(message)];
+    if (batch.some((entry) => this.#crashBefore?.(entry))) {
       this.#crashBefore = undefined;
       throw new Crash('The process died before this message was saved.');
     }
-    this.messages.push(structuredClone(message));
+    for (const entry of batch) this.messages.push(entry);
   }
 }
 

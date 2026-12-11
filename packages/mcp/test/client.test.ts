@@ -360,6 +360,80 @@ describe('McpClient against a legacy server', () => {
     assert.equal(server.received.at(-1)?.headers.get('mcp-session-id'), 'session-2');
   });
 
+  it('requires a new handshake after the one allowed retry also expires', async () => {
+    const server = new FakeLegacyServer();
+    let remaining = 2;
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: (input, init) => {
+        if (
+          typeof init?.body === 'string' &&
+          JSON.parse(init.body).method === 'tools/list' &&
+          remaining > 0
+        ) {
+          remaining--;
+          server.expireNext = true;
+        }
+        return server.fetch(input, init);
+      },
+    });
+    await using client = new McpClient({ transport, era: 'legacy' });
+    await assert.rejects(
+      client.listTools(),
+      (error) => error instanceof McpHttpError && error.code === 'session_expired',
+    );
+    assert.equal(client.hello, undefined);
+    await client.listTools();
+    assert.equal(server.received.at(-1)?.headers.get('mcp-session-id'), 'session-2');
+  });
+
+  for (const lateStatus of [200, 404]) {
+    it(`keeps the replacement session after a delayed HTTP ${lateStatus} from the old session`, async () => {
+      const server = new FakeLegacyServer();
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let hold = true;
+      const transport = new StreamableHttpTransport({
+        url: URL_,
+        fetch: async (input, init) => {
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+          if (hold && body.method === 'tools/list') {
+            hold = false;
+            started.resolve();
+            await release.promise;
+            return lateStatus === 404
+              ? new Response(null, { status: 404 })
+              : Response.json(
+                  { jsonrpc: '2.0', id: body.id, result: { tools: [] } },
+                  {
+                    headers: { 'mcp-session-id': 'session-1' },
+                  },
+                );
+          }
+          return server.fetch(input, init);
+        },
+      });
+      await using client = new McpClient({ transport, era: 'legacy' });
+      const delayed = client.listTools();
+      try {
+        await started.promise;
+        server.expireNext = true;
+        await client.listTools();
+      } finally {
+        release.resolve();
+      }
+      await delayed;
+      await client.listTools();
+      assert.equal(server.received.at(-1)?.headers.get('mcp-session-id'), 'session-2');
+      assert.equal(
+        server.received.filter(
+          ({ body }) => body && 'method' in body && body.method === 'initialize',
+        ).length,
+        2,
+      );
+    });
+  }
+
   it('delivers progress and list changes, and answers server pings', async () => {
     const server = new FakeLegacyServer();
     const client = new McpClient({

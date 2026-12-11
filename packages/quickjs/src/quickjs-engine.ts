@@ -2,7 +2,7 @@
 // engines of felix (the VM bridge) and pi (the seeded clock and randomness); see the README.
 
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from '@tokenfold/runtime';
-import { type Json, requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
+import { type Json, raceAbort, requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
 import { type JSValueHandle, QuickJS } from 'quickjs-wasi';
 
 /** A script's own failure, as `Name: message (line L:C)`. */
@@ -175,9 +175,14 @@ export class QuickJsEngine implements ScriptEngine {
       if (expired()) throw new ScriptError('The script ran past its deadline.');
     };
     checkActive();
-    const ended = hostClock.sleep(Math.max(0, remaining), signal).then(() => {
-      throw new ScriptError('The script ran past its deadline.');
-    });
+    const ended = (async (): Promise<never> => {
+      let delay = remaining;
+      while (true) {
+        await raceAbort(hostClock.sleep(delay, signal), signal);
+        checkActive();
+        delay = Math.max(0, deadline - hostClock.now());
+      }
+    })();
     let closed = false;
     let vm: QuickJS | undefined;
     try {

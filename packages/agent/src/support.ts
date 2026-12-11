@@ -1,5 +1,6 @@
 import type { Message, Usage } from '@tokenfold/ai';
 import type { Clock } from '@tokenfold/util';
+import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import type { AgentEvent, AgentObserver, Checkpointer, LimitKind, RunLimits } from './types.ts';
 
 /** Delivers events to every observer in order. An observer that throws or rejects is ignored. */
@@ -73,15 +74,11 @@ export class BudgetTracker {
     };
   }
 
-  deadlineReached(extraMs = 0): boolean {
-    const { deadlineMs } = this.limits;
-    return deadlineMs !== undefined && this.#clock.now() - this.#startedAt + extraMs >= deadlineMs;
-  }
-
   /** A budget that ends the run, if one is spent. */
   runLimit(): LimitKind | undefined {
-    if (this.deadlineReached()) return 'deadline';
-    const { maxInputTokens, maxOutputTokens } = this.limits;
+    const { deadlineMs, maxInputTokens, maxOutputTokens } = this.limits;
+    if (deadlineMs !== undefined && this.#clock.now() - this.#startedAt >= deadlineMs)
+      return 'deadline';
     if (maxInputTokens !== undefined && this.#input >= maxInputTokens) return 'inputTokens';
     if (maxOutputTokens !== undefined && this.#output >= maxOutputTokens) return 'outputTokens';
     return undefined;
@@ -112,7 +109,7 @@ export class Transcript {
     events: EventDispatcher,
     signal: AbortSignal,
   ) {
-    this.messages = [...messages];
+    this.messages = structuredClone([...messages]);
     this.#checkpointer = checkpointer;
     this.#events = events;
     this.#signal = signal;
@@ -120,11 +117,18 @@ export class Transcript {
 
   /** Saves, then records and announces. `signal` defaults to the run's; close-out after a stop passes its own. */
   async save(message: Message, signal: AbortSignal = this.#signal): Promise<void> {
-    await this.#checkpointer.save(message, signal);
+    signal.throwIfAborted();
+    const write = this.#checkpointer.save(message, signal);
+    await awaitCheckpoint(write, signal);
     this.messages.push(message);
     this.added.push(message);
     await this.#events.emit({ type: 'message', message });
   }
+}
+
+/** Waits for an in-flight write. On cancellation, a still-pending write raises PendingCheckpointError. */
+export function awaitCheckpoint(write: Promise<void>, signal: AbortSignal): Promise<void> {
+  return settleAfterStop(write, signal, 0, () => new PendingCheckpointError(write, signal.reason));
 }
 
 const LIMIT_TEXT: Readonly<Record<LimitKind, string>> = {
@@ -141,9 +145,8 @@ export function limitText(limit: LimitKind): string {
 
 /** What a tool or parser threw, as text for the model. */
 export function failureText(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim() !== '') return error.message;
-  if (typeof error === 'string' && error.trim() !== '') return error;
-  return fallback;
+  const text = error instanceof Error ? error.message : error;
+  return typeof text === 'string' && text.trim() !== '' ? text : fallback;
 }
 
 /** Resolves with `work`, or rejects with the signal's reason if it aborts first. */
@@ -159,27 +162,17 @@ export function settleAfterStop<T>(
   work: Promise<T>,
   signal: AbortSignal,
   graceMs: number,
+  stopReason: () => unknown = () => signal.reason,
 ): Promise<T> {
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const stopped = Promise.withResolvers<never>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const onStop = (): void => {
-    timer = setTimeout(() => reject(signal.reason), graceMs);
-  };
-  const cleanup = (): void => {
-    if (timer !== undefined) clearTimeout(timer);
-    signal.removeEventListener('abort', onStop);
+    timer = setTimeout(() => stopped.reject(stopReason()), graceMs);
   };
   if (signal.aborted) onStop();
   else signal.addEventListener('abort', onStop, { once: true });
-  work.then(
-    (value) => {
-      cleanup();
-      resolve(value);
-    },
-    (error: unknown) => {
-      cleanup();
-      reject(error);
-    },
-  );
-  return promise;
+  return Promise.race([work, stopped.promise]).finally(() => {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onStop);
+  });
 }

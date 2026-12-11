@@ -126,6 +126,35 @@ describe('Tracer and Span', () => {
     assert.doesNotMatch(JSON.stringify(request), /secret detail/);
   });
 
+  it('records only the status fields supplied at setStatus time', () => {
+    const { tracer } = setup();
+    const span = tracer.startSpan({ name: 'saved' });
+    const status = { code: 'error' as const, diagnostic: 'local only' };
+    span.setStatus(status).end();
+    Object.assign(status, { message: 'late addition' });
+    assert.deepEqual(tracer.take().spans[0]?.status, { code: 'error' });
+  });
+
+  it('preserves the callback outcome when ending its span fails', async () => {
+    const errors: unknown[] = [];
+    const clock = new ManualClock();
+    const { tracer } = setup({ clock, onError: (error) => errors.push(error) });
+    const clockError = new Error('unavailable');
+    clock.now = () => {
+      throw clockError;
+    };
+    const options = { name: 'operation', startMs: T0 };
+    assert.equal(await tracer.startActiveSpan(options, () => 42), 42);
+    const failure = new Error('application failure');
+    await assert.rejects(
+      tracer.startActiveSpan(options, () => {
+        throw failure;
+      }),
+      (e) => e === failure,
+    );
+    assert.deepEqual(errors, [clockError, clockError, clockError]);
+  });
+
   it('runs a function inside a span, ending it either way', async () => {
     const { tracer, sink } = setup();
     assert.equal(
@@ -436,6 +465,24 @@ describe('Redactor', () => {
     }
   });
 
+  it('rejects non-boolean settings before they can enable telemetry or content capture', () => {
+    for (const setting of ['false', 1, null]) {
+      assert.throws(() => new Redactor({ content: setting as never }), TypeError);
+      assert.throws(() => new Tracer({ enabled: setting as never }), TypeError);
+      assert.throws(
+        () =>
+          new Meter({
+            clock: new ManualClock(),
+            redactor,
+            maxAttributes: 1,
+            maxSeries: 1,
+            enabled: setting as never,
+          }),
+        TypeError,
+      );
+    }
+  });
+
   it('drops content unless allowed, clips strings, and refuses invalid values', () => {
     assert.equal(redactor.redact('gen_ai.input.messages', '[...]'), undefined);
     assert.equal(new Redactor({ content: true }).redact('gen_ai.input.messages', '[...]'), '[...]');
@@ -554,6 +601,61 @@ describe('Meter', () => {
       [['first', 3]],
     );
     assert.equal(batch.droppedMetrics, 2);
+  });
+
+  it('keeps the first registered instrument when reading options registers another', () => {
+    const { tracer } = setup({ limits: { maxMetricInstruments: 1 } });
+    const { meter } = tracer;
+    meter
+      .histogram('latency', {
+        get boundaries() {
+          meter.counter('requests').add(2);
+          return [1];
+        },
+      })
+      .record(1);
+    const batch = tracer.take();
+    assert.deepEqual(
+      batch.metrics.map(({ name, sum }) => [name, sum]),
+      [['requests', 2]],
+    );
+    assert.equal(batch.droppedMetrics, 1);
+  });
+
+  it('preserves the instrument kind when an option getter registers the same name', () => {
+    const { tracer } = setup();
+    const { meter } = tracer;
+    assert.throws(
+      () =>
+        meter.histogram('requests', {
+          get unit() {
+            meter.counter('requests').add(2);
+            return 'ms';
+          },
+        }),
+      /already a counter/,
+    );
+    assert.equal(tracer.take().metrics[0]?.kind, 'counter');
+  });
+
+  it('retains measurements recorded by the clock while a series is being created', () => {
+    for (const innerRoute of ['home', 'away']) {
+      const clock = new ManualClock();
+      const { tracer } = setup({ clock, limits: { maxMetricSeries: 1 } });
+      const requests = tracer.meter.counter('requests');
+      clock.now = () => {
+        clock.now = () => T0;
+        requests.add(2, { route: innerRoute });
+        return T0;
+      };
+      requests.add(3, { route: 'home' });
+      const batch = tracer.take();
+      assert.deepEqual(
+        batch.metrics.map(({ attributes, sum }) => [attributes.route, sum]),
+        [[innerRoute, innerRoute === 'home' ? 5 : 2]],
+      );
+      assert.equal(batch.droppedMetrics, innerRoute === 'home' ? 0 : 1);
+    }
   });
 
   it('validates and snapshots bounded instrument options at registration', () => {
@@ -786,6 +888,42 @@ describe('OTLP', () => {
     );
   });
 
+  it('scopes OTLP credentials and appends signal paths before query parameters', async () => {
+    const requests: { url: string; headers: Headers }[] = [];
+    const sink = otlpSinkFromEnv(
+      {
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'https://traces.example/collector/?tenant=one',
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'https://metrics.example/custom',
+        OTEL_EXPORTER_OTLP_HEADERS: 'X-Tenant=default,shared=yes',
+        OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-tenant=tracing,trace-key=one',
+        OTEL_EXPORTER_OTLP_METRICS_HEADERS: 'metric-key=two',
+      },
+      'service',
+      {
+        fetch: async (url, init) => {
+          requests.push({ url: String(url), headers: new Headers(init?.headers) });
+          return new Response(null);
+        },
+      },
+    )!;
+    await sink.export(sampleBatch());
+    const [traces, metrics] = requests;
+    assert.equal(traces?.url, 'https://traces.example/collector/v1/traces?tenant=one');
+    assert.equal(metrics?.url, 'https://metrics.example/custom');
+    assert.deepEqual(Object.fromEntries(traces.headers), {
+      'content-type': 'application/json',
+      shared: 'yes',
+      'trace-key': 'one',
+      'x-tenant': 'tracing',
+    });
+    assert.deepEqual(Object.fromEntries(metrics.headers), {
+      'content-type': 'application/json',
+      shared: 'yes',
+      'metric-key': 'two',
+      'x-tenant': 'default',
+    });
+  });
+
   it('reads configuration from a passed environment object', () => {
     const env = {
       OTEL_EXPORTER_OTLP_ENDPOINT: 'https://otel.example/',
@@ -990,6 +1128,39 @@ describe('sinks', () => {
     ]);
     await assert.rejects(tee.export(sampleBatch()), (e) => e === failure);
     assert.equal(memory.batches.length, 1);
+  });
+
+  it('isolates sibling exports and caller-owned records when a sink edits a batch then fails', async () => {
+    const failure = new Error('offline');
+    const editingSink: Sink = {
+      async export(batch) {
+        batch.spans[0]!.attributes.route = 'changed';
+        throw failure;
+      },
+    };
+    const memory = new MemorySink();
+    const tee = new TeeSink([editingSink, memory]);
+    const batch = sampleBatch();
+    const original = structuredClone(batch);
+    await assert.rejects(tee.export(batch), (error) => error === failure);
+    assert.deepEqual(batch, original);
+    assert.deepEqual(memory.batches[0], original);
+
+    memory.clear();
+    const tracer = new Tracer({ sinks: [editingSink, memory] });
+    tracer.startSpan({ name: 'read', attributes: { route: 'original' } }).end();
+    await tracer.flush();
+    assert.equal(memory.spans[0]?.attributes.route, 'original');
+  });
+
+  it('waits for an asynchronous console writer before finishing export', async () => {
+    const written = Promise.withResolvers<void>();
+    const sink = new ConsoleSink(() => written.promise);
+    const outcome = sink.export(sampleBatch());
+    const failure = new Error('write failed');
+    void written.promise.catch(() => {});
+    written.reject(failure);
+    await assert.rejects(outcome, (error) => error === failure);
   });
 
   it('keeps memory sink history independent of caller-owned batches and returned records', async () => {

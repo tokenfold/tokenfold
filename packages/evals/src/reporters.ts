@@ -6,7 +6,7 @@ export interface Reporter {
 }
 
 const pct = (n: number | null): string => (n === null ? '–' : `${(n * 100).toFixed(1)}%`);
-const cell = (text: string): string => text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+const cell = (text: string): string => text.replace(/\|/g, '\\|').replace(/\r\n|[\r\n]/g, ' ');
 
 function isReport(value: SuiteReport | Comparison): value is SuiteReport {
   return (value as SuiteReport).schema === 'tokenfold.evals.report.v1';
@@ -32,14 +32,18 @@ export class MarkdownReporter implements Reporter {
       const row = byCase.get(result.caseId) ?? { passed: 0, trials: 0, notes: new Set<string>() };
       row.trials++;
       if (result.passed) row.passed++;
-      if (result.error !== undefined) row.notes.add(`error: ${result.error}`);
-      for (const s of result.scores)
-        if (!s.passed) row.notes.add(`${s.name}${s.detail ? `: ${s.detail}` : ''}`);
+      if (row.notes.size < 3) {
+        if (result.error !== undefined) row.notes.add(`error: ${result.error}`);
+        for (const s of result.scores) {
+          if (row.notes.size === 3) break;
+          if (!s.passed) row.notes.add(`${s.name}${s.detail ? `: ${s.detail}` : ''}`);
+        }
+      }
       byCase.set(result.caseId, row);
     }
     for (const [id, row] of byCase) {
       lines.push(
-        `| ${cell(id)} | ${row.passed} | ${row.trials} | ${cell([...row.notes].slice(0, 3).join('; '))} |`,
+        `| ${cell(id)} | ${row.passed} | ${row.trials} | ${cell([...row.notes].join('; '))} |`,
       );
     }
     return `${lines.join('\n')}\n`;

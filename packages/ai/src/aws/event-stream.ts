@@ -2,8 +2,10 @@
 
 import { readChunks, TokenfoldError } from '@tokenfold/util';
 
+type HeaderValue = string | number | boolean | bigint | Uint8Array;
+
 export interface EventStreamMessage {
-  readonly headers: Readonly<Record<string, string | number | boolean>>;
+  readonly headers: Readonly<Record<string, HeaderValue>>;
   readonly payload: Uint8Array;
 }
 
@@ -87,10 +89,17 @@ export class EventStreamDecoder {
   }
 }
 
-function readHeaders(bytes: Uint8Array): Record<string, string | number | boolean> {
+function readHeaders(bytes: Uint8Array): Record<string, HeaderValue> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const decoder = new TextDecoder();
-  const headers: Record<string, string | number | boolean> = {};
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const decodeText = (value: Uint8Array): string => {
+    try {
+      return decoder.decode(value);
+    } catch {
+      throw invalid('invalid UTF-8 header');
+    }
+  };
+  const headers: Record<string, HeaderValue> = Object.create(null);
   let at = 0;
   const need = (n: number): void => {
     if (at + n > bytes.length) throw invalid('truncated headers');
@@ -100,7 +109,9 @@ function readHeaders(bytes: Uint8Array): Record<string, string | number | boolea
     const nameLength = view.getUint8(at);
     at += 1;
     need(nameLength + 1);
-    const name = decoder.decode(bytes.subarray(at, at + nameLength));
+    if (nameLength === 0) throw invalid('empty header name');
+    const name = decodeText(bytes.subarray(at, at + nameLength));
+    if (Object.hasOwn(headers, name)) throw invalid('duplicate header name');
     at += nameLength;
     const type = view.getUint8(at);
     at += 1;
@@ -125,11 +136,14 @@ function readHeaders(bytes: Uint8Array): Record<string, string | number | boolea
         at += 4;
         break;
       case 5:
-      case 8:
+      case 8: {
         need(8);
-        headers[name] = Number(view.getBigInt64(at));
+        const value = view.getBigInt64(at);
+        const numeric = Number(value);
+        headers[name] = Number.isSafeInteger(numeric) ? numeric : value;
         at += 8;
         break;
+      }
       case 6:
       case 7: {
         need(2);
@@ -137,14 +151,25 @@ function readHeaders(bytes: Uint8Array): Record<string, string | number | boolea
         at += 2;
         need(length);
         const value = bytes.subarray(at, at + length);
-        headers[name] = type === 7 ? decoder.decode(value) : length;
+        headers[name] = type === 7 ? decodeText(value) : value.slice();
         at += length;
         break;
       }
-      case 9:
+      case 9: {
         need(16);
+        const hex = Array.from(bytes.subarray(at, at + 16), (byte) =>
+          byte.toString(16).padStart(2, '0'),
+        ).join('');
+        headers[name] = [
+          hex.slice(0, 8),
+          hex.slice(8, 12),
+          hex.slice(12, 16),
+          hex.slice(16, 20),
+          hex.slice(20),
+        ].join('-');
         at += 16;
         break;
+      }
       default:
         throw invalid('unknown header type');
     }
@@ -158,21 +183,29 @@ export function encodeEventStreamMessage(
   payload: Uint8Array,
 ): Uint8Array {
   const encoder = new TextEncoder();
-  const parts: number[] = [];
+  const parts: Uint8Array[] = [];
+  let headersLength = 0;
   for (const [name, value] of Object.entries(headers)) {
     const n = encoder.encode(name);
     const v = encoder.encode(value);
-    parts.push(n.length, ...n, 7, v.length >> 8, v.length & 0xff, ...v);
+    if (n.length === 0 || n.length > 255 || v.length > 65535)
+      throw new RangeError('Event stream header length is outside the encodable range.');
+    parts.push(Uint8Array.of(n.length), n, Uint8Array.of(7, v.length >> 8, v.length & 0xff), v);
+    headersLength += 4 + n.length + v.length;
   }
-  const head = Uint8Array.from(parts);
-  const total = 12 + head.length + payload.length + 4;
+  const total = 16 + headersLength + payload.length;
+  if (total > 0xffffffff) throw new RangeError('Event stream frame exceeds the encodable length.');
   const frame = new Uint8Array(total);
   const view = new DataView(frame.buffer);
   view.setUint32(0, total);
-  view.setUint32(4, head.length);
+  view.setUint32(4, headersLength);
   view.setUint32(8, crc32(frame.subarray(0, 8)));
-  frame.set(head, 12);
-  frame.set(payload, 12 + head.length);
+  let offset = 12;
+  for (const part of parts) {
+    frame.set(part, offset);
+    offset += part.length;
+  }
+  frame.set(payload, offset);
   view.setUint32(total - 4, crc32(frame.subarray(0, total - 4)));
   return frame;
 }

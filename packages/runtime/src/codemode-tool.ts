@@ -13,11 +13,13 @@ import {
   clip,
   isJsonObject,
   type Json,
-  requireInteger,
+  type JsonObject,
+  raceAbort,
   Semaphore,
   SystemClock,
   safeCall,
 } from '@tokenfold/util';
+import { integerOptions, requireMethods } from './options.ts';
 import type { ScriptEngine, ScriptHost } from './script-engine.ts';
 import { renderToolDeclarations } from './tool-declarations.ts';
 
@@ -72,10 +74,9 @@ export class CodemodeTool extends BaseTool<Input> {
     super({
       name,
       description: [
-        'Run a JavaScript async function body that calls tools, to do several steps in one turn.',
-        'Use `await tools.<name>(input)` or `await call(name, input)`; print(value) adds to the output; the return value is reported.',
-        'A tool error rejects its promise. The script has no other I/O.',
-        'Available tools:',
+        'Run a JavaScript async function body.',
+        'Await tools.<name>(input) or call(name, input). Use print(value) for output or return a value.',
+        'Tool errors reject. Tools are the only I/O.',
         renderToolDeclarations(callable),
       ].join('\n'),
       input: s.object({
@@ -87,36 +88,17 @@ export class CodemodeTool extends BaseTool<Input> {
         timeout_seconds: s.optional(s.integer({ minimum: 1 })),
       }),
     });
-    if (typeof options.engine?.run !== 'function')
-      throw new TypeError('engine must be a ScriptEngine.');
-    this.#engine = options.engine;
+    this.#engine = requireMethods(options.engine, 'run');
     this.#registry = new ToolRegistry(callable);
-    if (options.gate === undefined) {
-      throw new TypeError(
-        "gate is required: pass the agent's ToolGate, or null to run script calls ungated on purpose.",
-      );
-    }
-    if (options.gate !== null && typeof options.gate.check !== 'function') {
-      throw new TypeError('gate must be a ToolGate or null.');
-    }
-    this.#gate = options.gate;
-    this.#maxCalls = requireInteger(options.maxCalls ?? 50, 'maxCalls', { min: 1 });
-    this.#maxParallel = requireInteger(options.maxParallel ?? 4, 'maxParallel', {
-      min: 1,
-      max: 64,
-    });
-    this.#maxOutputChars = requireInteger(options.maxOutputChars ?? 20_000, 'maxOutputChars', {
-      min: 100,
-    });
-    this.#maxTimeoutSeconds = requireInteger(
-      options.maxTimeoutSeconds ?? 300,
-      'maxTimeoutSeconds',
-      { min: 1 },
-    );
-    this.#timeoutSeconds = requireInteger(options.timeoutSeconds ?? 30, 'timeoutSeconds', {
-      min: 1,
-      max: this.#maxTimeoutSeconds,
-    });
+    const { gate } = options;
+    if (gate === undefined) throw new TypeError('gate is required. Pass a ToolGate or null.');
+    this.#gate = gate === null ? null : requireMethods(gate, 'check');
+    const limit = integerOptions(options);
+    this.#maxCalls = limit('maxCalls', 50);
+    this.#maxParallel = limit('maxParallel', 4, 1, 64);
+    this.#maxOutputChars = limit('maxOutputChars', 20_000, 100);
+    this.#maxTimeoutSeconds = limit('maxTimeoutSeconds', 300);
+    this.#timeoutSeconds = limit('timeoutSeconds', 30, 1, this.#maxTimeoutSeconds);
     this.#clock = options.clock ?? new SystemClock();
   }
 
@@ -137,6 +119,8 @@ export class CodemodeTool extends BaseTool<Input> {
       active.throwIfAborted();
     };
     const pool = new Semaphore({ limit: this.#maxParallel, maxWaiting: this.#maxCalls });
+    let drained: Promise<void> = Promise.resolve();
+    let lastSequential = drained;
     const printed: string[] = [];
     let printedChars = 0;
     let cut = false;
@@ -170,10 +154,14 @@ export class CodemodeTool extends BaseTool<Input> {
           return Promise.reject(new Error(`This script may call at most ${this.#maxCalls} tools.`));
         const index = calls;
         const active = AbortSignal.any([signal, callSignal, stopped.signal]);
-        return pool.run(
-          () => this.#call(name, args, index, ctx, active, stop, checkActive),
-          active,
+        const sequential = this.#registry.get(name)?.traits?.sequential;
+        const ready = sequential ? drained : lastSequential;
+        const task = raceAbort(ready, active).then(() =>
+          pool.run(() => this.#call(name, args, index, ctx, active, stop, checkActive), active),
         );
+        drained = Promise.allSettled([drained, task]).then(() => undefined);
+        if (sequential) lastSequential = drained;
+        return task;
       },
     };
     let returned: Json;
@@ -234,7 +222,11 @@ export class CodemodeTool extends BaseTool<Input> {
         `Unknown tool: ${name}. Available: ${this.#registry.names.join(', ') || 'none'}.`,
       );
     if (!isJsonObject(args)) throw new Error(`${name} takes an object as input.`);
-    let input = tool.parse ? tool.parse(structuredClone(args)) : structuredClone(args);
+    const parse = (value: JsonObject): JsonObject => {
+      const copy = structuredClone(value);
+      return tool.parse ? tool.parse(copy) : copy;
+    };
+    let input = parse(args);
     const callId = `${ctx.callId}.${index}`;
     if (this.#gate !== null) {
       let decision: Awaited<ReturnType<ToolGate['check']>>;
@@ -253,10 +245,7 @@ export class CodemodeTool extends BaseTool<Input> {
         if (decision.stop === true) stop();
         throw new Error(decision.reason);
       }
-      if (decision.input !== undefined)
-        input = tool.parse
-          ? tool.parse(structuredClone(decision.input))
-          : structuredClone(decision.input);
+      if (decision.input !== undefined) input = parse(decision.input);
     }
     checkActive(signal);
     const output = await tool.execute(input, {
@@ -271,21 +260,18 @@ export class CodemodeTool extends BaseTool<Input> {
         if (!signal.aborted) stop();
       },
     });
-    const result: ToolResult =
-      typeof output === 'string' ? { content: [{ type: 'text', text: output }] } : output;
-    const text = result.content
+    if (typeof output === 'string') return output;
+    const text = output.content
       .map((part) => (part.type === 'text' ? part.text : `[image ${part.mimeType}]`))
       .join('');
-    if (result.isError === true) throw new Error(text || `${name} failed.`);
-    return result.structured ?? text;
+    if (output.isError === true) throw new Error(text || `${name} failed.`);
+    return output.structured ?? text;
   }
 
-  #report(printed: readonly string[], cut: boolean, tail: string): string {
-    return (
-      [...printed, ...(cut ? [`[Output cut at ${this.#maxOutputChars} characters.]`] : []), tail]
-        .filter((line) => line !== '')
-        .join('\n') || '(no output)'
-    );
+  #report(printed: string[], cut: boolean, tail: string): string {
+    if (cut) printed.push(`[Output cut at ${this.#maxOutputChars} characters.]`);
+    if (tail) printed.push(tail);
+    return printed.join('\n') || '(no output)';
   }
 }
 

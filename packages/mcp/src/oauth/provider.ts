@@ -3,8 +3,8 @@ import {
   type Clock,
   isJsonObject,
   type JsonObject,
+  requireString,
   Semaphore,
-  SystemClock,
 } from '@tokenfold/util';
 import type { AuthProvider } from '../auth.ts';
 import { checkEndpoint, isRedirect } from '../transport.ts';
@@ -56,6 +56,8 @@ export interface OAuthProviderOptions {
   readonly clientName?: string;
   /** Scopes to ask for. Defaults to what the server advertises. */
   readonly scope?: string;
+  /** Stable account identifier within the store, supplied by the application. */
+  readonly storageScope: string;
   readonly store: TokenStore;
   readonly fetch?: typeof fetch;
   readonly clock?: Clock;
@@ -104,23 +106,24 @@ const EXPIRY_MARGIN_MS = 60 * 1000;
  * The host owns the redirect (a browser route, a deep link), so this works on every runtime.
  */
 export class OAuthProvider implements AuthProvider {
-  readonly serverUrl: URL;
+  readonly #server: string;
+  readonly #namespace: string;
+
+  get serverUrl(): URL {
+    return new URL(this.#server);
+  }
   readonly redirectUri: string;
   readonly #o: OAuthProviderOptions;
   readonly #fetch: typeof fetch;
-  readonly #clock: Clock;
+  readonly #clock: Pick<Clock, 'now'>;
   readonly #operations = new Semaphore({ limit: 1 });
   #info: AuthorizationInfo | undefined;
   #resourceMetadata: string | undefined;
 
   constructor(options: OAuthProviderOptions) {
-    this.serverUrl = checkEndpoint(options.serverUrl, 'serverUrl');
-    let redirect: URL;
-    try {
-      redirect = new URL(options.redirectUri);
-    } catch {
-      throw new TypeError('redirectUri is not a URL.');
-    }
+    this.#server = checkEndpoint(options.serverUrl, 'serverUrl').href;
+    const redirect = URL.parse(options.redirectUri);
+    if (!redirect) throw new TypeError('redirectUri is not a URL.');
     if (redirect.hash !== '') throw new TypeError('redirectUri may not have a fragment.');
     this.redirectUri = redirect.href;
     if (options.clientMetadataUrl !== undefined)
@@ -131,15 +134,21 @@ export class OAuthProvider implements AuthProvider {
       typeof options.store.delete !== 'function'
     )
       throw new TypeError('store must be a TokenStore.');
+    this.#namespace = JSON.stringify([
+      requireString(options.storageScope, 'storageScope', { maxLength: 256 }),
+      this.#server,
+      this.redirectUri,
+      options.clientMetadataUrl ?? null,
+    ]);
     this.#o = { ...options };
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
-    this.#clock = options.clock ?? new SystemClock();
+    this.#clock = options.clock ?? Date;
   }
 
   /** The access token, refreshed first when it is about to expire. `undefined` before authorization. */
   async token(signal?: AbortSignal): Promise<string | undefined> {
     return this.#operations.run(async () => {
-      const tokens = await this.#tokens();
+      const tokens = await this.#tokens(signal);
       signal?.throwIfAborted();
       if (tokens === undefined) return undefined;
       if (
@@ -162,20 +171,16 @@ export class OAuthProvider implements AuthProvider {
   async onUnauthorized(response: Response, signal?: AbortSignal): Promise<boolean> {
     return this.#operations.run(async () => {
       const challenge = parseChallenge(response.headers.get('www-authenticate'));
-      if (
-        challenge.resourceMetadata !== undefined &&
-        challenge.resourceMetadata !== this.#resourceMetadata
-      ) {
-        this.#resourceMetadata = challenge.resourceMetadata;
-        this.#info = undefined;
-      }
-      const tokens = await this.#tokens();
-      signal?.throwIfAborted();
-      if (tokens?.refresh_token === undefined) {
-        await this.#o.store.delete('tokens');
-        return false;
-      }
+      this.#resourceMetadata = challenge.resourceMetadata ?? this.#resourceMetadata;
+      this.#info = undefined;
       try {
+        const tokens = await this.#tokens(signal);
+        signal?.throwIfAborted();
+        if (tokens === undefined) return false;
+        if (tokens.refresh_token === undefined) {
+          await this.#o.store.delete(this.#key('tokens'));
+          return false;
+        }
         await this.#refresh(tokens, signal);
         return true;
       } catch {
@@ -212,7 +217,7 @@ export class OAuthProvider implements AuthProvider {
         createdAt: this.#clock.now(),
       };
       signal?.throwIfAborted();
-      await this.#o.store.set('pending', JSON.stringify(pending));
+      await this.#save('pending', pending, info);
       const url = new URL(info.metadata.authorization_endpoint);
       const params = url.searchParams;
       params.set('response_type', 'code');
@@ -250,7 +255,12 @@ export class OAuthProvider implements AuthProvider {
       await this.#checkAge(pending.createdAt);
       if (typeof code !== 'string' || code === '' || code.length > 4096)
         throw new OAuthError('invalid_code', 'The authorization code is invalid.');
-      const info = await this.#discover(signal);
+      const info = await this.#discover(signal, pending);
+      if (pending.issuer !== info.authorizationServer)
+        throw new OAuthError(
+          'issuer_changed',
+          'The authorization server changed. Start authorization again.',
+        );
       const client = await this.#client(info, signal);
       signal?.throwIfAborted();
       await this.#checkAge(pending.createdAt);
@@ -261,41 +271,44 @@ export class OAuthProvider implements AuthProvider {
         redirect_uri: pending.redirectUri,
       });
       await this.#tokenRequest(info, client, params, undefined, signal);
-      await this.#o.store.delete('pending');
+      await this.#o.store.delete(this.#key('pending'));
     }, signal);
   }
 
   /** Forgets the tokens (sign out). The client registration is kept. */
   async signOut(): Promise<void> {
     return this.#operations.run(async () => {
-      await this.#o.store.delete('tokens');
-      await this.#o.store.delete('pending');
+      await this.#o.store.delete(this.#key('tokens'));
+      await this.#o.store.delete(this.#key('pending'));
     });
   }
 
-  async #discover(signal?: AbortSignal): Promise<AuthorizationInfo> {
-    if (this.#info !== undefined) return this.#info;
-    this.#info = await discoverAuthorization(this.serverUrl, {
+  async #discover(signal?: AbortSignal, stored?: JsonObject): Promise<AuthorizationInfo> {
+    if (!this.#info && typeof stored?.resourceMetadata === 'string')
+      this.#resourceMetadata ??= stored.resourceMetadata;
+    this.#info ??= await discoverAuthorization(this.#server, {
       fetch: this.#fetch,
-      ...(signal === undefined ? {} : { signal }),
-      ...(this.#resourceMetadata === undefined
-        ? {}
-        : { resourceMetadataUrl: this.#resourceMetadata }),
+      signal,
+      resourceMetadataUrl: this.#resourceMetadata,
     });
     return this.#info;
   }
 
-  async #tokens(): Promise<Tokens | undefined> {
+  async #tokens(signal?: AbortSignal): Promise<Tokens | undefined> {
     const value = await this.#stored('tokens');
-    return hasTokens(value) && (value.expires_at === undefined || Number.isFinite(value.expires_at))
-      ? value
-      : undefined;
+    if (!hasTokens(value) || (value.expires_at !== undefined && !Number.isFinite(value.expires_at)))
+      return undefined;
+    const info = await this.#discover(signal, value);
+    signal?.throwIfAborted();
+    if (value.issuer === info.authorizationServer) return value;
+    await this.#o.store.delete(this.#key('tokens'));
+    return undefined;
   }
 
   async #checkAge(createdAt: number): Promise<void> {
     const age = this.#clock.now() - createdAt;
     if (!(age >= 0 && age < PENDING_TTL_MS)) {
-      await this.#o.store.delete('pending');
+      await this.#o.store.delete(this.#key('pending'));
       throw new OAuthError(
         'authorization_expired',
         'The authorization took too long; start again.',
@@ -303,8 +316,23 @@ export class OAuthProvider implements AuthProvider {
     }
   }
 
+  #key(record: string): string {
+    return `${this.#namespace}/${record}`;
+  }
+
+  #save(key: string, value: Client | Tokens | Pending, info: AuthorizationInfo): Promise<void> {
+    return this.#o.store.set(
+      this.#key(key),
+      JSON.stringify({
+        ...value,
+        issuer: info.authorizationServer,
+        resourceMetadata: this.#resourceMetadata,
+      }),
+    );
+  }
+
   async #stored(key: string): Promise<JsonObject | undefined> {
-    const raw = await this.#o.store.get(key);
+    const raw = await this.#o.store.get(this.#key(key));
     const value = raw === undefined ? undefined : parseJson(raw);
     return isJsonObject(value) ? value : undefined;
   }
@@ -316,7 +344,7 @@ export class OAuthProvider implements AuthProvider {
     }
     const stored = await this.#stored('client');
     if (
-      stored &&
+      stored?.issuer === info.authorizationServer &&
       typeof stored.client_id === 'string' &&
       (stored.client_secret === undefined || typeof stored.client_secret === 'string')
     )
@@ -357,7 +385,7 @@ export class OAuthProvider implements AuthProvider {
       ...(typeof value.client_secret === 'string' ? { client_secret: value.client_secret } : {}),
     };
     signal?.throwIfAborted();
-    await this.#o.store.set('client', JSON.stringify(client));
+    await this.#save('client', client, info);
     return client;
   }
 
@@ -386,7 +414,7 @@ export class OAuthProvider implements AuthProvider {
       (methods.length === 0 || methods.includes('client_secret_basic'))
     ) {
       const pair = `${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`;
-      authorization = `Basic ${base64Encode(new TextEncoder().encode(pair))}`;
+      authorization = `Basic ${btoa(pair)}`;
     } else {
       params.set('client_id', client.client_id);
       if (client.client_secret !== undefined) params.set('client_secret', client.client_secret);
@@ -418,7 +446,7 @@ export class OAuthProvider implements AuthProvider {
         response.status === 400 &&
         value.error === 'invalid_grant'
       )
-        await this.#o.store.delete('tokens');
+        await this.#o.store.delete(this.#key('tokens'));
       // The error code is the server's standard vocabulary; its description could echo input, so it is left out.
       throw new OAuthError('token_error', `The token request failed: ${value.error}.`);
     }
@@ -440,7 +468,7 @@ export class OAuthProvider implements AuthProvider {
       expires_at: expiresAt,
       scope: value.scope,
     };
-    await this.#o.store.set('tokens', JSON.stringify(tokens));
+    await this.#save('tokens', tokens, info);
     return tokens;
   }
 
@@ -451,7 +479,6 @@ export class OAuthProvider implements AuthProvider {
     signal?: AbortSignal,
     authorization?: string,
   ): Promise<Response> {
-    checkEndpoint(url, 'OAuth endpoint');
     const headers: Record<string, string> = {
       'content-type': contentType,
       accept: 'application/json',

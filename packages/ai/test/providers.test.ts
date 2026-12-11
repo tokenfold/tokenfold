@@ -8,6 +8,7 @@ import {
   complete,
   type Message,
   type ModelEvent,
+  type ModelRequest,
   ProviderError,
   RateLimitError,
   userMessage,
@@ -494,6 +495,130 @@ describe('GeminiModel', () => {
     assert.equal(refusal.message.stopReason, 'refusal');
   });
 
+  it('encodes tool choice and generation settings for each request', async () => {
+    const choices: readonly [ModelRequest['toolChoice'], JsonObject | undefined][] = [
+      [undefined, undefined],
+      ['auto', { mode: 'VALIDATED' }],
+      ['none', { mode: 'NONE' }],
+      ['required', { mode: 'ANY' }],
+      [{ name: 'read' }, { mode: 'ANY', allowedFunctionNames: ['read'] }],
+    ];
+    for (const [choice, expected] of choices) {
+      const { model, sent } = create(() => sseResponse(geminiReply), {
+        strictTools: new StrictSchemaTransform(),
+        info: { reasoning: false },
+      });
+      const tool = {
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: {} },
+      };
+      await collect(
+        model.stream({
+          messages: [],
+          system: 'instructions',
+          maxOutputTokens: 25,
+          temperature: 0,
+          tools: [choice === 'auto' ? { ...tool, strict: 'require' } : tool],
+          ...(choice === undefined ? {} : { toolChoice: choice }),
+          signal: signal(),
+        }),
+      );
+      const body = sent[0]!.body;
+      assert.deepEqual(body.toolConfig, expected && { functionCallingConfig: expected });
+      assert.deepEqual(body.generationConfig, { maxOutputTokens: 25, temperature: 0 });
+      assert.deepEqual(body.systemInstruction, { parts: [{ text: 'instructions' }] });
+      assert.ok(Array.isArray(body.tools));
+    }
+  });
+
+  it('places images in the tool response on Gemini 3 and after the results on 2.5', async () => {
+    const image = { type: 'image', mimeType: 'image/png', data: 'AQ==' } as const;
+    const inline = { inlineData: { mimeType: image.mimeType, data: image.data } };
+    for (const id of ['gemini-3-pro', 'gemini-2.5-flash']) {
+      const { model, sent } = create(() => sseResponse(geminiReply), { model: id });
+      await collect(
+        model.stream({
+          messages: [
+            { role: 'user', content: [image] },
+            {
+              role: 'assistant',
+              content: [{ type: 'tool_call', id: 'gcall_local', name: 'read', arguments: {} }],
+            },
+            { role: 'tool', callId: 'gcall_local', isError: true, content: [image] },
+            userMessage('retry'),
+          ],
+          signal: signal(),
+        }),
+      );
+      const nested = id === 'gemini-3-pro';
+      assert.deepEqual(sent[0]!.body.contents, [
+        { role: 'user', parts: [inline] },
+        { role: 'model', parts: [{ functionCall: { name: 'read', args: {} } }] },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'read',
+                response: { error: '' },
+                ...(nested ? { parts: [inline] } : {}),
+              },
+            },
+            ...(nested ? [] : [{ text: 'Images returned by the tool calls above:' }, inline]),
+            { text: 'retry' },
+          ],
+        },
+      ]);
+    }
+  });
+
+  it('handles output limits, filtered candidates and minimal usage', async () => {
+    for (const [reason, expected] of [
+      ['CONTINUATION', 'length'],
+      ['MAX_TOKENS', 'length'],
+      ['SAFETY', 'refusal'],
+      ['STOP', 'stop'],
+    ]) {
+      const parts =
+        expected === 'length' ? [{ functionCall: { name: 'read' }, thoughtSignature: 'sig' }] : [];
+      const { model } = create(() =>
+        sseResponse([
+          {
+            candidates: [{ content: { parts }, finishReason: reason }],
+            usageMetadata: { promptTokenCount: 7 },
+          },
+        ]),
+      );
+      const done = doneOf(await collect(model.stream({ messages: [], signal: signal() })));
+      assert.equal(done.message.stopReason, expected);
+      assert.deepEqual(done.usage, { inputTokens: 7, outputTokens: 0 });
+      assert.equal(done.message.replay, undefined);
+      if (expected === 'length') {
+        const call = done.message.content[0];
+        assert.ok(call?.type === 'tool_call' && call.argumentsError?.includes('cut off'));
+        assert.deepEqual(call.arguments, {});
+      }
+    }
+  });
+
+  it('classifies invalid, incomplete and malformed replies', async () => {
+    const replies: readonly [unknown, string, boolean][] = [
+      [null, 'invalid_response', false],
+      [{ candidates: [] }, 'incomplete', true],
+      [{ candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL' }] }, 'malformed_call', true],
+      [{ error: { code: 413 } }, 'context_overflow', false],
+      [{ error: { status: 'OTHER' } }, 'stream_error', false],
+    ];
+    for (const [reply, code, retryable] of replies) {
+      const { model } = create(() => sseResponse([reply]));
+      await assert.rejects(
+        collect(model.stream({ messages: [], signal: signal() })),
+        (e: unknown) => e instanceof ProviderError && e.code === code && e.retryable === retryable,
+      );
+    }
+  });
+
   it('maps thinking levels and converts schemas', () => {
     assert.deepEqual(thinkingConfig('gemini-3-pro', 'off'), {
       thinkingLevel: 'low',
@@ -719,6 +844,202 @@ describe('BedrockModel', () => {
     );
   });
 
+  it('maps reasoning effort and tool choice for OpenAI models on Bedrock', async () => {
+    const cases: readonly [
+      string,
+      ModelRequest['reasoning'],
+      JsonObject | undefined,
+      NonNullable<ModelRequest['toolChoice']>,
+      JsonObject | undefined,
+    ][] = [
+      ['openai.gpt-oss-120b', 'off', { reasoning_effort: 'low' }, 'auto', { auto: {} }],
+      ['openai.gpt-oss-120b', 'max', { reasoning_effort: 'high' }, 'required', { any: {} }],
+      [
+        'openai.gpt-5',
+        'xhigh',
+        { reasoning: { effort: 'xhigh' } },
+        { name: 'read' },
+        { tool: { name: 'read' } },
+      ],
+      ['openai.gpt-5', 'off', { reasoning: { effort: 'low' } }, 'none', undefined],
+      ['amazon.nova', undefined, undefined, 'auto', { auto: {} }],
+    ];
+    const tool = { name: 'read', description: 'Read a file', parameters: { type: 'object' } };
+    for (const [id, reasoning, fields, toolChoice, choice] of cases) {
+      const fake = fakeFetch(() =>
+        eventStreamResponse([eventFrame('messageStop', { stopReason: 'end_turn' })]),
+      );
+      const bedrock = new BedrockModel({
+        model: id,
+        region: 'us-east-1',
+        apiKey: 'k',
+        fetch: fake.fetch,
+      });
+      await collect(
+        bedrock.stream({
+          messages: [userMessage('read')],
+          tools: [tool],
+          toolChoice,
+          ...(reasoning === undefined ? {} : { reasoning }),
+          maxOutputTokens: 512,
+          temperature: 0,
+          system: 'instructions',
+          signal: signal(),
+        }),
+      );
+      const body = fake.sent[0]!.body;
+      assert.deepEqual(body.inferenceConfig, { maxTokens: 512, temperature: 0 });
+      assert.deepEqual(body.system, [{ text: 'instructions' }]);
+      assert.deepEqual(body.additionalModelRequestFields, fields);
+      assert.deepEqual(body.toolConfig, {
+        tools: [
+          {
+            toolSpec: {
+              name: tool.name,
+              description: tool.description,
+              inputSchema: { json: tool.parameters },
+            },
+          },
+        ],
+        ...(choice === undefined ? {} : { toolChoice: choice }),
+      });
+    }
+  });
+
+  it('reassembles redacted reasoning and reports separate cache lifetimes', async () => {
+    const frames = [
+      ...['AQ==', 'AgM='].map((redactedContent) =>
+        eventFrame('contentBlockDelta', {
+          contentBlockIndex: 0,
+          delta: { reasoningContent: { redactedContent } },
+        }),
+      ),
+      eventFrame('metadata', {
+        usage: {
+          inputTokens: 4,
+          cacheWriteInputTokens: 12,
+          cacheDetails: [
+            { ttl: '5m', inputTokens: 4 },
+            { ttl: '1h', inputTokens: 8 },
+          ],
+        },
+      }),
+      eventFrame('messageStop', { stopReason: 'content_filtered' }),
+    ];
+    const fake = fakeFetch(() => eventStreamResponse(frames));
+    const bedrock = new BedrockModel({
+      model,
+      region: 'us-east-1',
+      apiKey: 'k',
+      fetch: fake.fetch,
+      cacheRetention: 'long',
+    });
+    const first = doneOf(await collect(bedrock.stream({ messages: [], signal: signal() })));
+    assert.equal(first.message.stopReason, 'refusal');
+    assert.deepEqual(first.message.content, [{ type: 'reasoning', text: '', redacted: 'AQID' }]);
+    assert.deepEqual(first.usage, {
+      inputTokens: 16,
+      outputTokens: 0,
+      cacheWriteTokens: 4,
+      cacheWriteLongTokens: 8,
+    });
+    const image = { type: 'image', mimeType: 'image/jpeg', data: 'AA==' } as const;
+    await collect(
+      bedrock.stream({
+        messages: [
+          { role: 'user', content: [] },
+          first.message,
+          { role: 'tool', callId: 'read1', content: [image], isError: true },
+          userMessage('continue'),
+        ],
+        signal: signal(),
+      }),
+    );
+    assert.deepEqual(fake.sent[1]!.body.messages, [
+      { role: 'user', content: [{ text: '<empty>' }] },
+      { role: 'assistant', content: [{ reasoningContent: { redactedContent: 'AQID' } }] },
+      {
+        role: 'user',
+        content: [
+          { toolResult: { toolUseId: 'read1', status: 'error', content: [{ text: '<empty>' }] } },
+          { image: { format: 'jpeg', source: { bytes: 'AA==' } } },
+          { text: 'continue' },
+          { cachePoint: { type: 'default', ttl: '1h' } },
+        ],
+      },
+    ]);
+  });
+
+  it('rejects mixed content block kinds and unstarted tool inputs', async () => {
+    const start = eventFrame('contentBlockStart', {
+      contentBlockIndex: 0,
+      start: { toolUse: { name: 'read', toolUseId: '1' } },
+    });
+    const delta = (part: JsonObject) =>
+      eventFrame('contentBlockDelta', { contentBlockIndex: 0, delta: part });
+    for (const frames of [
+      [start, delta({ text: 'wrong kind' })],
+      [start, delta({ reasoningContent: { text: 'wrong kind' } })],
+      [delta({ toolUse: { input: '{}' } })],
+    ]) {
+      const bedrock = new BedrockModel({
+        model,
+        region: 'us-east-1',
+        apiKey: 'k',
+        fetch: fakeFetch(() => eventStreamResponse(frames)).fetch,
+      });
+      await assert.rejects(
+        collect(bedrock.stream({ messages: [], signal: signal() })),
+        (e: unknown) => e instanceof ProviderError && e.code === 'invalid_response',
+      );
+    }
+  });
+
+  it('marks truncated tool calls and classifies provider exceptions', async () => {
+    const reply = (frames: Uint8Array[]) =>
+      collect(
+        new BedrockModel({
+          model,
+          region: 'us-east-1',
+          apiKey: 'k',
+          fetch: fakeFetch(() => eventStreamResponse(frames)).fetch,
+        }).stream({ messages: [], signal: signal() }),
+      );
+    const truncated = doneOf(
+      await reply([
+        eventFrame('contentBlockStart', {
+          contentBlockIndex: 0,
+          start: { toolUse: { name: 'read', toolUseId: '1' } },
+        }),
+        eventFrame('messageStop', { stopReason: 'max_tokens' }),
+      ]),
+    );
+    assert.equal(truncated.message.stopReason, 'length');
+    const call = truncated.message.content[0];
+    assert.ok(call?.type === 'tool_call' && call.argumentsError?.includes('cut off'));
+    assert.deepEqual(call.arguments, {});
+    await assert.rejects(
+      reply([eventFrame('messageStop', { stopReason: 'model_context_window_exceeded' })]),
+      ContextOverflowError,
+    );
+    for (const [kind, retryable] of [
+      ['InternalServerException', true],
+      ['ValidationException', false],
+    ] as const) {
+      const exception = encodeEventStreamMessage(
+        { ':message-type': 'exception', ':exception-type': kind },
+        encoder.encode('{"message":"private diagnostic"}'),
+      );
+      await assert.rejects(
+        reply([exception]),
+        (e: unknown) =>
+          e instanceof ProviderError &&
+          e.retryable === retryable &&
+          !e.message.includes('private diagnostic'),
+      );
+    }
+  });
+
   it('validates its options', () => {
     assert.throws(() => new BedrockModel({ model, credentials }), /region/);
     assert.throws(() => new BedrockModel({ model, region: 'us-east-1' }), /exactly one/);
@@ -766,6 +1087,96 @@ describe('SigV4Signer', () => {
 });
 
 describe('EventStreamDecoder', () => {
+  function headerFrame(headers: number[]): Uint8Array<ArrayBuffer> {
+    const frame = new Uint8Array(16 + headers.length);
+    const view = new DataView(frame.buffer);
+    view.setUint32(0, frame.length);
+    view.setUint32(4, headers.length);
+    view.setUint32(8, crc32(frame.subarray(0, 8)));
+    frame.set(headers, 12);
+    view.setUint32(frame.length - 4, crc32(frame.subarray(0, -4)));
+    return frame;
+  }
+
+  it('preserves binary, UUID and full-width integer headers', async () => {
+    const frame = headerFrame([
+      1,
+      97,
+      6,
+      0,
+      3,
+      0,
+      128,
+      255,
+      1,
+      98,
+      9,
+      ...Array.from({ length: 16 }, (_, i) => i),
+      1,
+      99,
+      5,
+      0x7f,
+      ...Array<number>(7).fill(255),
+      1,
+      100,
+      8,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      42,
+    ]);
+    const frames = new EventStreamDecoder().decode(new Response(frame).body!);
+    const first = await frames.next();
+    assert.ok(!first.done);
+    assert.deepEqual(
+      { ...first.value.headers },
+      {
+        a: Uint8Array.of(0, 128, 255),
+        b: '00010203-0405-0607-0809-0a0b0c0d0e0f',
+        c: 9223372036854775807n,
+        d: 42,
+      },
+    );
+    await frames.return(undefined);
+  });
+
+  it('rejects empty, duplicate and invalid UTF-8 headers before yielding the frame', async () => {
+    for (const headers of [
+      [0, 0],
+      [1, 97, 0, 1, 97, 1],
+      [1, 255, 0],
+      [1, 97, 7, 0, 1, 255],
+    ]) {
+      const body = new Response(headerFrame(headers)).body!;
+      await assert.rejects(new EventStreamDecoder().decode(body).next(), {
+        code: 'invalid_event_stream',
+      });
+      assert.equal(body.locked, false);
+    }
+  });
+
+  it('round-trips literal header names and rejects unrepresentable UTF-8 lengths', async () => {
+    const payload = new Uint8Array();
+    const headers = { ['__proto__']: '\ufeffvalue', ['界'.repeat(85)]: 'ok' };
+    const frame = encodeEventStreamMessage(headers, payload);
+    const frames = new EventStreamDecoder().decode(eventStreamResponse([frame]).body!);
+    const first = await frames.next();
+    assert.ok(!first.done);
+    assert.deepEqual({ ...first.value.headers }, headers);
+    await frames.return(undefined);
+    const invalidHeaders: Record<string, string>[] = [
+      { '': 'bad' },
+      { ['界'.repeat(86)]: 'bad' },
+      { x: '界'.repeat(21846) },
+    ];
+    for (const bad of invalidHeaders)
+      assert.throws(() => encodeEventStreamMessage(bad, payload), RangeError);
+  });
+
   it('honors cancellation between frames delivered in one read', async () => {
     const frame = eventFrame('a', { n: 1 });
     const combined = new Uint8Array(frame.length * 2);

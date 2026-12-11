@@ -58,7 +58,9 @@ export class Redactor {
   readonly #deny: ReadonlySet<string>;
 
   constructor(options: RedactorOptions = {}) {
-    this.content = options.content ?? false;
+    const { content = false } = options;
+    if (typeof content !== 'boolean') throw new TypeError('content must be a boolean.');
+    this.content = content;
     this.maxChars = requireInteger(options.maxChars ?? 4096, 'maxChars', { min: 16 });
     this.maxArrayItems = requireInteger(options.maxArrayItems ?? 128, 'maxArrayItems', { min: 1 });
     this.#deny = new Set((options.denyKeys ?? []).map((k) => k.toLowerCase()));

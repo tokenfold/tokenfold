@@ -13,16 +13,23 @@ export class MemoryCheckpointer implements Checkpointer {
 
   async save(message: Message, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
+    this.#checkCapacity();
+    const saved = structuredClone(message);
+    signal.throwIfAborted();
+    this.#checkCapacity();
+    this.#messages.push(saved);
+  }
+
+  #checkCapacity(): void {
     if (this.#messages.length >= this.maxMessages) {
       throw new TokenfoldError(
         'checkpoint_full',
         `MemoryCheckpointer holds at most ${this.maxMessages} messages.`,
       );
     }
-    this.#messages.push(structuredClone(message));
   }
 
   get messages(): readonly Message[] {
-    return this.#messages;
+    return structuredClone(this.#messages);
   }
 }

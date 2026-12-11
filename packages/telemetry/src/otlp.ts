@@ -196,6 +196,8 @@ export interface OtlpSinkOptions {
   readonly metricsEndpoint?: string;
   /** Request headers, such as an API key for a hosted backend. */
   readonly headers?: Readonly<Record<string, string>>;
+  readonly tracesHeaders?: Readonly<Record<string, string>>;
+  readonly metricsHeaders?: Readonly<Record<string, string>>;
   /** Resource attributes on every export, at least `service.name`. */
   readonly resource: StoredAttributes;
   readonly scope?: { name: string; version?: string };
@@ -231,6 +233,30 @@ function checkUrl(value: string, name: string): string {
   return url.href;
 }
 
+function signalUrl(base: string, path: string): string {
+  const url = new URL(base);
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/${path}`;
+  return url.href;
+}
+
+function requestHeaders(
+  shared?: Readonly<Record<string, string>>,
+  overrides?: Readonly<Record<string, string>>,
+): Headers {
+  const headers = new Headers({ 'content-type': 'application/json' });
+  for (const group of [shared, overrides]) {
+    for (const [name, value] of Object.entries(group ?? {})) {
+      try {
+        if (typeof value !== 'string' || /[\r\n]/.test(value)) throw new TypeError();
+        headers.set(name, value);
+      } catch {
+        throw new TypeError('Invalid header in OTLP configuration.');
+      }
+    }
+  }
+  return headers;
+}
+
 /**
  * Sends batches to an OpenTelemetry collector or backend as OTLP/HTTP JSON. Large span batches are
  * split; each request has a timeout and one retry after a network error, 429 or 5xx. A failure is
@@ -240,7 +266,7 @@ export class OtlpSink implements Sink {
   readonly tracesUrl: string | undefined;
   readonly metricsUrl: string | undefined;
   readonly #encoder: OtlpEncoder;
-  readonly #headers: Readonly<Record<string, string>>;
+  readonly #headers: Readonly<Record<'traces' | 'metrics', Headers>>;
   readonly #fetch: typeof fetch;
   readonly #timeoutMs: number;
   readonly #perRequest: number;
@@ -250,12 +276,11 @@ export class OtlpSink implements Sink {
 
   constructor(options: OtlpSinkOptions) {
     const base =
-      options.endpoint === undefined
-        ? undefined
-        : checkUrl(options.endpoint, 'endpoint').replace(/\/+$/, '');
-    const traces = options.tracesEndpoint ?? (base === undefined ? undefined : `${base}/v1/traces`);
+      options.endpoint === undefined ? undefined : checkUrl(options.endpoint, 'endpoint');
+    const traces =
+      options.tracesEndpoint ?? (base === undefined ? undefined : signalUrl(base, 'v1/traces'));
     const metrics =
-      options.metricsEndpoint ?? (base === undefined ? undefined : `${base}/v1/metrics`);
+      options.metricsEndpoint ?? (base === undefined ? undefined : signalUrl(base, 'v1/metrics'));
     this.tracesUrl =
       options.traces === false || traces === undefined
         ? undefined
@@ -270,11 +295,10 @@ export class OtlpSink implements Sink {
     if (typeof options.resource?.['service.name'] !== 'string')
       throw new TypeError("resource needs a 'service.name'.");
     this.#encoder = new OtlpEncoder(options.resource, options.scope);
-    for (const [name, value] of Object.entries(options.headers ?? {})) {
-      if (typeof value !== 'string' || /[\r\n]/.test(value) || /[\r\n:]/.test(name))
-        throw new TypeError(`Invalid header ${name}.`);
-    }
-    this.#headers = { ...options.headers };
+    this.#headers = {
+      traces: requestHeaders(options.headers, options.tracesHeaders),
+      metrics: requestHeaders(options.headers, options.metricsHeaders),
+    };
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
     this.#timeoutMs = requireInteger(options.timeoutMs ?? 10_000, 'timeoutMs', { min: 1 });
     this.#perRequest = requireInteger(options.maxSpansPerRequest ?? 512, 'maxSpansPerRequest', {
@@ -328,7 +352,7 @@ export class OtlpSink implements Sink {
         const requestSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
         const request = this.#fetch(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', ...this.#headers },
+          headers: new Headers(this.#headers[kind]),
           body: text,
           signal: requestSignal,
         }).then((response) => {
@@ -382,7 +406,7 @@ export function otlpResource(env: Env, service: string): Record<string, string> 
 /**
  * An `OtlpSink` from the standard OpenTelemetry variables: `OTEL_EXPORTER_OTLP_ENDPOINT`,
  * `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`,
- * `OTEL_EXPORTER_OTLP_HEADERS` (plus `…_TRACES_HEADERS` and `…_METRICS_HEADERS`, merged into it),
+ * `OTEL_EXPORTER_OTLP_HEADERS` (plus `…_TRACES_HEADERS` and `…_METRICS_HEADERS`, applied per signal),
  * `OTEL_TRACES_EXPORTER=none` and `OTEL_METRICS_EXPORTER=none`. `undefined` when nothing is
  * configured. Pass the environment in (`process.env`, a Worker's `env`): this package never reads
  * it itself.
@@ -392,25 +416,33 @@ export function otlpSinkFromEnv(
   service: string,
   options: Pick<OtlpSinkOptions, 'fetch' | 'timeoutMs' | 'clock'> = {},
 ): OtlpSink | undefined {
-  const base = env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim().replace(/\/+$/, '');
+  const base = env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
   const pick = (signal: 'TRACES' | 'METRICS', path: string): string | undefined => {
     if (env[`OTEL_${signal}_EXPORTER`]?.trim() === 'none') return undefined;
     return (
-      env[`OTEL_EXPORTER_OTLP_${signal}_ENDPOINT`]?.trim() || (base ? `${base}/${path}` : undefined)
+      env[`OTEL_EXPORTER_OTLP_${signal}_ENDPOINT`]?.trim() ||
+      (base ? signalUrl(checkUrl(base, 'endpoint'), path) : undefined)
     );
   };
   const traces = pick('TRACES', 'v1/traces');
   const metrics = pick('METRICS', 'v1/metrics');
   if (traces === undefined && metrics === undefined) return undefined;
-  const headers: Record<string, string> = {};
-  parsePairs(env.OTEL_EXPORTER_OTLP_HEADERS, headers);
-  parsePairs(env.OTEL_EXPORTER_OTLP_TRACES_HEADERS, headers);
-  parsePairs(env.OTEL_EXPORTER_OTLP_METRICS_HEADERS, headers);
+  const readHeaders = (text: string | undefined): Record<string, string> => {
+    const headers: Record<string, string> = Object.create(null);
+    parsePairs(text, headers);
+    return headers;
+  };
   return new OtlpSink({
     ...options,
     ...(traces === undefined ? { traces: false } : { tracesEndpoint: traces }),
     ...(metrics === undefined ? { metrics: false } : { metricsEndpoint: metrics }),
-    headers,
+    headers: readHeaders(env.OTEL_EXPORTER_OTLP_HEADERS),
+    ...(traces === undefined
+      ? {}
+      : { tracesHeaders: readHeaders(env.OTEL_EXPORTER_OTLP_TRACES_HEADERS) }),
+    ...(metrics === undefined
+      ? {}
+      : { metricsHeaders: readHeaders(env.OTEL_EXPORTER_OTLP_METRICS_HEADERS) }),
     resource: otlpResource(env, service),
   });
 }
