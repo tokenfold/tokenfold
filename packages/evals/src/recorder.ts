@@ -54,7 +54,7 @@ export function trialFromMessages(
         });
       }
     }
-    if (text !== '') output = text;
+    output = text;
   }
   return {
     output,

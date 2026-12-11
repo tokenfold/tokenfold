@@ -1265,3 +1265,106 @@ describe('fail-closed defaults', () => {
     }
   });
 });
+
+it('discards remote RPC messages and data from errors', async () => {
+  const transport = new StreamableHttpTransport({
+    url: URL_,
+    fetch: async (_, init) => {
+      const { id } = JSON.parse(String(init?.body));
+      return Response.json({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32603, message: 'private marker', data: { detail: 'private marker' } },
+      });
+    },
+  });
+  await assert.rejects(
+    new McpClient({ transport, era: 'modern' }).connect(),
+    (e) =>
+      e instanceof McpError &&
+      e.rpcCode === -32603 &&
+      !e.message.includes('private marker') &&
+      e.data === undefined,
+  );
+});
+
+it('releases the handshake after a stalled send or reply iterator times out', async () => {
+  for (const stage of ['send', 'reply']) {
+    const release = Promise.withResolvers<void>();
+    let attempts = 0;
+    const client = new McpClient({
+      era: 'modern',
+      requestTimeoutMs: 15,
+      transport: {
+        sessionId: undefined,
+        resetSession() {},
+        async close() {},
+        async send(message) {
+          const reply = {
+            jsonrpc: '2.0' as const,
+            id: 'id' in message ? (message.id ?? 0) : 0,
+            result: { supportedVersions: ['2026-07-28'] },
+          };
+          if (++attempts === 1) {
+            if (stage === 'send') await release.promise;
+            else
+              return (async function* () {
+                await release.promise;
+                yield reply;
+              })();
+          }
+          return [reply];
+        },
+      },
+    });
+    const timeout = assert.rejects(client.connect(), McpTimeoutError);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        timeout.then(() => 'timeout'),
+        new Promise((r) => {
+          watchdog = setTimeout(() => r('stalled'), 500);
+        }),
+      ]);
+      assert.equal(outcome, 'timeout', stage);
+      assert.equal((await client.connect()).era, 'modern');
+    } finally {
+      clearTimeout(watchdog);
+      release.resolve();
+      await client.close();
+    }
+  }
+});
+
+it('applies a call deadline while waiting for its first connection', async () => {
+  const release = Promise.withResolvers<void>();
+  let invoked = false;
+  const client = new McpClient({
+    era: 'modern',
+    transport: {
+      sessionId: undefined,
+      resetSession() {},
+      async close() {},
+      async send(request) {
+        if ('method' in request && request.method === 'server/discover') await release.promise;
+        else invoked = true;
+        return [
+          {
+            jsonrpc: '2.0',
+            id: 'id' in request ? (request.id ?? 0) : 0,
+            result: { supportedVersions: ['2026-07-28'] },
+          },
+        ];
+      },
+    },
+  });
+  const watchdog = setTimeout(() => release.resolve(), 300);
+  try {
+    await assert.rejects(client.callTool('echo', {}, { timeoutMs: 10 }), McpTimeoutError);
+    assert.equal(invoked, false);
+  } finally {
+    clearTimeout(watchdog);
+    release.resolve();
+    await client.close();
+  }
+});

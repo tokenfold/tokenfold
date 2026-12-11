@@ -1,7 +1,7 @@
 // OpenTelemetry GenAI semantic conventions over structural types: anything shaped like a
 // `@tokenfold/ai` model or `@tokenfold/agent` observer works, without importing either package.
 
-import { clip } from '@tokenfold/util';
+import { clip, requireInteger } from '@tokenfold/util';
 import type { Counter, Histogram } from './meter.ts';
 import type { Span } from './span.ts';
 import type { Tracer } from './tracer.ts';
@@ -137,8 +137,13 @@ export class TracedModel<M extends ModelLike> {
 
   async *stream(request: RequestOf<M>): AsyncGenerator<EventOf<M>> {
     const r = (request ?? {}) as ModelRequestLike;
-    const parent =
-      typeof this.#options.parent === 'function' ? this.#options.parent() : this.#options.parent;
+    let parent: Span | SpanContext | undefined;
+    try {
+      parent =
+        typeof this.#options.parent === 'function' ? this.#options.parent() : this.#options.parent;
+    } catch {
+      // The parent context is optional even when its source fails.
+    }
     const base = {
       [GenAI.OPERATION]: 'chat',
       [GenAI.PROVIDER]: this.provider,
@@ -157,18 +162,21 @@ export class TracedModel<M extends ModelLike> {
     });
     const started = performance.now();
     let errorType: string | undefined;
+    let reported: UsageLike | undefined;
     try {
       for await (const event of this.#inner.stream(request as never) as AsyncIterable<EventOf<M>>) {
         const e = event as ModelEventLike;
+        if (e.type === 'usage' && e.usage !== undefined) reported = { ...e.usage };
         if (e.type === 'done') {
           if (e.message?.stopReason !== undefined)
             span.setAttribute(GenAI.RESPONSE_FINISH_REASONS, [e.message.stopReason]);
           if (e.message?.model !== undefined)
             span.setAttribute(GenAI.RESPONSE_MODEL, e.message.model);
-          if (e.usage !== undefined) {
-            span.setAttributes(usageAttributes(e.usage));
-            this.#tokens.record(e.usage.inputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'input' });
-            this.#tokens.record(e.usage.outputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'output' });
+          const usage = e.usage ?? reported;
+          if (usage !== undefined) {
+            span.setAttributes(usageAttributes(usage));
+            this.#tokens.record(usage.inputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'input' });
+            this.#tokens.record(usage.outputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'output' });
           }
         }
         yield event;
@@ -242,7 +250,7 @@ export class AgentTracer {
   constructor(tracer: Tracer, options: AgentTracerOptions = {}) {
     this.#tracer = tracer;
     this.#options = options;
-    this.#maxOpen = options.maxOpenTools ?? 256;
+    this.#maxOpen = requireInteger(options.maxOpenTools ?? 256, 'maxOpenTools');
     this.#toolCalls = tracer.meter.counter('gen_ai.agent.tool_calls', { unit: '{call}' });
   }
 

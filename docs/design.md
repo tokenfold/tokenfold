@@ -301,7 +301,8 @@ Built. Changes from the earlier sketch, made while building:
 - `Compactor` takes `summarizer: Model | Summarizer`, plus `overheadTokens` and `onEvent`. It adds
   `compactNow(signal, focus)`.
 - `SessionStore` methods take an optional signal.
-- `GateChain` runs the policy before the agent's own gate.
+- `GateChain` runs the policy before the agent's own gate. Successful chains return the last
+  decision ID supplied by an allowing gate. A denial carries the denying gate’s decision.
 - `GrantCache.grant(tool, ttlMs, principal?)` and `has(tool, principal?)` scope timed approvals
   by tool, subject, tenant and delegated principal. Omitting the principal selects anonymous grants.
   Identity fields longer than 256 characters require fresh approval.
@@ -374,6 +375,8 @@ Changes from the earlier sketch, made while building:
 
 ### `@tokenfold/skills`
 
+The `/testing` entry exports `skillSourceConformance` for source adapters.
+
 Built. Depends only on `util`, and signs with WebCrypto Ed25519 (checked on Node, Bun and Deno).
 About 2,150 source lines against a 1,000-line budget: the YAML-subset frontmatter parser takes
 about 370 of them. It is kept, because it refuses anchors, aliases, tags and merge keys, which a
@@ -442,6 +445,8 @@ What a run does:
 - **Reports:** each one has schema `tokenfold.evals.report.v1`. It carries `casesDigest` (sha256 of
   the cases as canonical JSON), the pass rate and its Wilson 95% interval, and results sorted by
   case and trial.
+- **Model judgments:** `ModelJudge` accepts a text reply with an omitted stop reason or with
+  `stopReason: 'stop'`. An interrupted reply or another stop reason fails the judgment.
 - **Trials:** a trial that throws or times out is recorded as failed with its error, and the suite
   carries on. Aborting the run's signal stops the whole run.
 - **Ablation:** the arms alternate which goes first on each repeat.
@@ -533,6 +538,9 @@ export class MemorySink, ConsoleSink, TeeSink implements Sink; formatTraceparent
 ```
 
 ### `@tokenfold/mcp`
+
+The `/testing` entry exports `mcpTransportConformance` for transport adapters.
+JSON-RPC failures expose the numeric `rpcCode`. Server-provided error messages and data are discarded.
 
 Built. A fetch-only client speaking both MCP eras: the 2026-07-28 revision through
 `server/discover`, and 2025-11-25 and 2025-06-18 through `initialize` with a session. Also MCP tools

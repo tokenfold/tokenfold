@@ -60,6 +60,19 @@ it('stops a gate chain on denial and preserves unmodified calls on allowance', a
   assert.throws(() => new ToolRulesPolicy({ otherwise: 'unknown' as 'allow' }), TypeError);
 });
 
+it('preserves the last supplied allow decision ID through rewrites and later gates', async () => {
+  const chain = new GateChain([
+    { check: async () => ({ allow: true, decisionId: 'first' }) },
+    { check: async () => ({ allow: true, decisionId: 'last', input: { edited: true } }) },
+    { check: async () => ({ allow: true }) },
+  ]);
+  assert.deepEqual(await chain.check(call, signal), {
+    allow: true,
+    decisionId: 'last',
+    input: { edited: true },
+  });
+});
+
 it('applies steering backpressure, acknowledges a batch and rejects undelivered messages on close', async () => {
   const queue = new SteerQueue({ maxQueued: 2, mode: 'all' });
   const message = { role: 'user', content: [{ type: 'text', text: 'hello' }] } as const;

@@ -7,6 +7,7 @@ import {
   SystemClock,
 } from '@tokenfold/util';
 import { EvalDeadline } from './deadline.ts';
+import { EvalsError } from './errors.ts';
 import type { EvalCase, Judge, Score, Scorer, Trial } from './types.ts';
 
 /** The regions a judge prompt opens. */
@@ -46,7 +47,7 @@ export function judgeSystem(scale: 'verdict' | 'score'): string {
 
 const VERDICT = /^[\s*_#>"'`]*(PASS|FAIL)\b[\s*_:.,;\-–—]*([\s\S]*)$/i;
 const SCORED =
-  /^[\s*_#>"'`]*SCORE\b\**\s*[:=]?\s*\**\s*(\d{1,3})(?:\s*\/\s*100)?\b\**[\s*_:.,;\-–—]*([\s\S]*)$/i;
+  /^[\s*_#>"'`]*SCORE\b\**\s*[:=]?\s*\**\s*(\d{1,3})(?:\s*\/\s*100)?\**(?!\s*[/%])(?=$|\s|[.,-](?!\d)|[:;–—])[\s_:.,;–—-]*([\s\S]*)$/i;
 
 function reason(text: string): string {
   return clip(text.trim().replace(/\s+/g, ' '), MAX_REASON) || 'No reason given.';
@@ -165,6 +166,8 @@ export interface ModelLike {
   }): AsyncIterable<{
     readonly type: string;
     readonly message?: {
+      readonly stopReason?: string;
+      readonly interrupted?: boolean;
       readonly content: readonly { readonly type: string; readonly text?: string }[];
     };
   }>;
@@ -202,10 +205,19 @@ export class ModelJudge implements Judge {
           throw new TypeError('The judge model ended without a reply.');
         }
         const event = next.value;
-        if (event.type === 'done' && event.message !== undefined)
-          return event.message.content
-            .map((p) => (p.type === 'text' ? (p.text ?? '') : ''))
-            .join('');
+        if (event.type === 'done' && event.message !== undefined) {
+          const { content, stopReason, interrupted } = event.message;
+          if (
+            interrupted ||
+            (stopReason !== undefined && stopReason !== 'stop') ||
+            content.some((part) => part.type === 'tool_call')
+          )
+            throw new EvalsError(
+              'incomplete_judgment',
+              'The judge model did not finish a text reply.',
+            );
+          return content.map((p) => (p.type === 'text' ? (p.text ?? '') : '')).join('');
+        }
       }
     } finally {
       if (!finished && events.return) {

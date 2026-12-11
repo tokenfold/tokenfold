@@ -1,4 +1,4 @@
-import { type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
+import { type AssistantMessage, type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
 import { requireInteger, requireOneOf, SystemClock, TokenfoldError } from '@tokenfold/util';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import { BudgetTracker, EventDispatcher, limitText, raceSignal, Transcript } from './support.ts';
@@ -31,8 +31,9 @@ export class Agent {
 
   constructor(options: AgentOptions) {
     if (typeof options?.model?.stream !== 'function') throw new TypeError('model must be a Model.');
-    const limits = options.limits;
-    if (typeof limits !== 'object' || limits === null) throw new TypeError('limits is required.');
+    if (typeof options.limits !== 'object' || options.limits === null)
+      throw new TypeError('limits is required.');
+    const limits = { ...options.limits };
     requireInteger(limits.maxTurns, 'limits.maxTurns', { min: 1, max: 10_000 });
     for (const key of [
       'maxToolCalls',
@@ -56,7 +57,7 @@ export class Agent {
     ) {
       throw new TypeError('finalTurnNote must be non-empty text.');
     }
-    this.#o = options;
+    this.#o = { ...options, limits };
     this.#registry = new ToolRegistry(options.tools ?? []);
   }
 
@@ -181,15 +182,18 @@ export class Agent {
         const system = final
           ? [systemPrompt, o.finalTurnNote].filter(Boolean).join('\n\n')
           : systemPrompt;
-        const active = o.selector?.active(transcript.messages, this.#registry.list());
+        const active = o.selector?.active(
+          structuredClone(transcript.messages),
+          this.#registry.list(),
+        );
         const completion = await runner.run(turn, system, this.#registry.specs(active));
         if ('limit' in completion) return await finish('limit', completion.limit);
+        if (completion.usage !== undefined) budget.add(completion.usage);
+        const calls = checkedCalls(completion.message);
         await transcript.save(completion.message);
         if (completion.usage !== undefined) {
-          budget.add(completion.usage);
           await events.emit({ type: 'usage', turn, usage: completion.usage });
         }
-        const calls = toolCalls(completion.message);
         if (calls.length === 0) {
           await events.emit({ type: 'turn_end', turn });
           return await finish('complete');
@@ -238,10 +242,17 @@ export class Agent {
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index]!;
       if (message.role === 'assistant')
-        return toolCalls(message).filter((call) => !answered.has(call.id));
+        return checkedCalls(message).filter((call) => !answered.has(call.id));
       if (message.role !== 'tool') break;
       answered.add(message.callId);
     }
     return [];
   }
+}
+
+function checkedCalls(message: AssistantMessage): ToolCallPart[] {
+  const calls = toolCalls(message);
+  if (calls.length > 1 && new Set(calls.map((call) => call.id)).size !== calls.length)
+    throw new TokenfoldError('invalid_message', 'Duplicate tool call ID in batch.');
+  return calls;
 }

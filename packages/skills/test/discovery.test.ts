@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { skillSourceConformance } from '@tokenfold/skills/testing';
 import { type Digest, sha256 } from '@tokenfold/util';
 import {
   BundleBuilder,
@@ -20,6 +21,28 @@ function skillMd(name: string, description: string, body = 'Do the thing.'): str
 }
 
 describe('skill source and discovery boundaries', () => {
+  it('keeps valid skills when a listed file disappears before loading', async () => {
+    const source = new MemorySkillSource({ 'skills/good.md': skillMd('good', 'Available') });
+    const loader = new SkillLoader({
+      source: {
+        async *list(prefix) {
+          yield* source.list(prefix);
+          yield 'skills/missing.md';
+        },
+        read: source.read.bind(source),
+      },
+    });
+    const result = await SkillRegistry.discover(loader, ['skills']);
+    assert.deepEqual(
+      result.registry.list().map((s) => s.name),
+      ['good'],
+    );
+    assert.deepEqual(
+      result.diagnostics.map((d) => [d.code, d.path]),
+      [['not_found', 'skills/missing.md']],
+    );
+  });
+
   it('registers the skill metadata and file map that were validated', async () => {
     const digest = await sha256('skill');
     const files = new Map([['SKILL.md', digest]]);
@@ -430,3 +453,6 @@ describe('SkillPromotion', () => {
     assert.throws(() => new SkillPromotion({ maxRegression: -0.1 }), RangeError);
   });
 });
+
+for (const check of skillSourceConformance((files) => new MemorySkillSource(files)))
+  it(check.name, check.run);

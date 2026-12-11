@@ -306,6 +306,7 @@ export class GateChain implements ToolGate {
     signal.throwIfAborted();
     let current = structuredClone(call);
     let rewritten = false;
+    let decisionId: string | undefined;
     for (const gate of this.#gates) {
       const verdict = await raceAbort(
         Promise.resolve(gate.check(structuredClone(current), signal)),
@@ -314,11 +315,16 @@ export class GateChain implements ToolGate {
       signal.throwIfAborted();
       const decision = parseGateDecision(verdict);
       if (!decision.allow) return decision;
+      decisionId = decision.decisionId ?? decisionId;
       if (decision.input !== undefined) {
         current = { ...current, input: decision.input };
         rewritten = true;
       }
     }
-    return rewritten ? { allow: true, input: current.input } : { allow: true };
+    return {
+      allow: true,
+      ...(rewritten ? { input: current.input } : {}),
+      ...(decisionId === undefined ? {} : { decisionId }),
+    };
   }
 }

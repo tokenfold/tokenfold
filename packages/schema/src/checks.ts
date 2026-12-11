@@ -286,15 +286,9 @@ export function numberCheck(
   return leaf(mode === 2 ? 10 : 11, new Bounds(min, max, xmin, xmax), check);
 }
 
-/**
- * Whether `v` is a multiple of `d`, exactly for decimals: 0.0075 / 0.0001 is 74.99999999999999 in
- * floating point, so a quotient that is not an integer is rechecked in exact decimal arithmetic.
- */
 export function isMultiple(v: number, d: number): boolean {
-  if (d <= 0) return false;
-  const q = v / d;
-  if (Number.isInteger(q)) return true;
-  if (!Number.isFinite(q)) return v % d === 0;
+  if (!Number.isFinite(v) || !Number.isFinite(d) || d <= 0) return false;
+  if (Number.isSafeInteger(v) && Number.isSafeInteger(d)) return v % d === 0;
   const [vc, ve] = decimal(v);
   const [dc, de] = decimal(d);
   return ve >= de

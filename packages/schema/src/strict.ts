@@ -151,6 +151,13 @@ export class StrictSchemaTransform {
       )
         delete node[key];
     }
+    const literal = node.const;
+    if (literal !== undefined && (literal === null || typeof literal !== 'object')) {
+      if (node.enum !== undefined && (!Array.isArray(node.enum) || !node.enum.includes(literal)))
+        throw new StrictSchemaError(`${where}: const is excluded by enum`);
+      node.enum = [literal];
+      delete node.const;
+    }
     if (node.type === undefined && node.anyOf === undefined && node.enum === undefined) {
       throw new StrictSchemaError(`${where}: a schema without a type`);
     }
@@ -179,9 +186,13 @@ export class StrictSchemaTransform {
       throw new StrictSchemaError(`${where}: an object open to other properties`);
     }
     const properties = isNode(node.properties) ? node.properties : {};
-    const required = new Set(
-      Array.isArray(node.required) ? node.required.filter((k) => typeof k === 'string') : [],
-    );
+    if (node.required !== undefined && !Array.isArray(node.required))
+      throw new StrictSchemaError(`${where}: required must be an array`);
+    const required = new Set(node.required ?? []);
+    for (const key of required) {
+      if (typeof key !== 'string' || !Object.hasOwn(properties, key))
+        throw new StrictSchemaError(`${where}: required property has no declared schema`);
+    }
     const strictProperties = Object.fromEntries(
       Object.entries(properties).map(([key, property]) => {
         const converted = this.#node(property, `${where}.${key}`, resolver, seen);

@@ -512,3 +512,49 @@ describe('jsonEqual', () => {
     assert.equal(jsonEqual([1, 2], [2, 1]), false);
   });
 });
+
+it('refuses to close a strict object over an undeclared required property', () => {
+  const schema = s.object({ child: s.unsafe({ type: 'object', required: ['name'] }) });
+  assert.throws(() => new StrictSchemaTransform().toStrict(schema), StrictSchemaError);
+});
+
+it('supports primitive literals in strict tool properties and preserves sibling constraints', () => {
+  const strict = new StrictSchemaTransform();
+  for (const value of ['read', 2, false, null]) {
+    const schema = s.object({ mode: s.literal(value) });
+    const validator = compiler.compile(strict.toStrict(schema));
+    assert.ok(validator.is({ mode: value }));
+    assert.equal(validator.is({ mode: 'other' }), false);
+  }
+  const schema = s.object({ mode: s.unsafe({ const: 'read', enum: ['write'] }) });
+  assert.throws(() => strict.toStrict(schema), StrictSchemaError);
+});
+
+it('rejects malformed assertions at their schema pointer', () => {
+  for (const [key, value] of Object.entries({
+    required: 'name',
+    maxLength: -1,
+    multipleOf: 0,
+    properties: [],
+    uniqueItems: 'yes',
+  })) {
+    const schema = { properties: { child: { [key]: value } } };
+    assert.throws(
+      () => compiler.compile(schema),
+      (err: unknown) => err instanceof SchemaError && err.at === `/properties/child/${key}`,
+    );
+  }
+});
+
+it('checks decimal multiples across rounded, overflowing and underflowing quotients', () => {
+  assert.equal(compiler.compile({ multipleOf: 3 }).is(1e17), false);
+  assert.equal(compiler.compile({ multipleOf: 3 }).is(3e17), true);
+  assert.equal(compiler.compile({ multipleOf: 1e300 }).is(1e-300), false);
+  assert.ok(compiler.compile({ multipleOf: 1e-300 }).is(1e300));
+});
+
+it('ignores keywords belonging only to another draft when inspecting schema shapes', () => {
+  const draft7 = new SchemaCompiler({ draft: '7' });
+  assert.ok(draft7.compile({ type: 'string', prefixItems: [123], unevaluatedItems: 0 }).is('ok'));
+  assert.ok(compiler.compile({ type: 'string', additionalItems: 'annotation' }).is('ok'));
+});

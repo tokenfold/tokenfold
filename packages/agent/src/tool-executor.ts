@@ -1,4 +1,4 @@
-import type { ImagePart, TextPart, ToolCallPart, ToolMessage } from '@tokenfold/ai';
+import type { TextPart, ToolCallPart, ToolMessage } from '@tokenfold/ai';
 import { clip, isJsonObject, type JsonObject, Semaphore } from '@tokenfold/util';
 import { parseGateDecision } from './gate-decision.ts';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
@@ -393,9 +393,17 @@ function normalize(output: ToolResult | string): ToolResult {
   if (!isJsonObject(output as unknown) || !Array.isArray(output.content)) {
     throw new TypeError('A tool must return text or { content: [...] }.');
   }
-  for (const part of output.content as readonly (TextPart | ImagePart)[]) {
-    if (part.type !== 'text' && part.type !== 'image')
-      throw new TypeError('Tool content parts must be text or image.');
+  for (const part of output.content as readonly unknown[]) {
+    if (isJsonObject(part)) {
+      if (part.type === 'text' && typeof part.text === 'string') continue;
+      if (
+        part.type === 'image' &&
+        typeof part.mimeType === 'string' &&
+        typeof part.data === 'string'
+      )
+        continue;
+    }
+    throw new TypeError('Invalid text or image part in tool result.');
   }
   return output;
 }

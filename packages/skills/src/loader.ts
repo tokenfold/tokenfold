@@ -1,5 +1,6 @@
 import { type Digest, requireInteger, sha256 } from '@tokenfold/util';
 import { decodeUtf8, skillDigest } from './digests.ts';
+import { SkillError } from './errors.ts';
 import { FrontmatterParser } from './frontmatter.ts';
 import { GitignoreMatcher } from './gitignore.ts';
 import { baseName, joinPath, normalizeDir, skillPathProblem } from './paths.ts';
@@ -109,7 +110,8 @@ export class SkillLoader {
     let ignoreBytes: Uint8Array | undefined;
     let ignore: GitignoreMatcher | undefined;
     if (listed.includes('.gitignore')) {
-      const bytes = await readBytes(this.#source, at('.gitignore'), signal);
+      const bytes = await this.#read(at('.gitignore'), signal);
+      if (!bytes) return fail('not_found', 'The listed file disappeared.', at('.gitignore'));
       if (bytes.length > this.limits.fileBytes)
         return fail('file_too_large', `.gitignore is larger than ${this.limits.fileBytes} bytes.`);
       const text = decodeUtf8(bytes);
@@ -162,6 +164,16 @@ export class SkillLoader {
     return this.#loadFiles(dir, entry, [entry], [], signal);
   }
 
+  async #read(path: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+    try {
+      return await readBytes(this.#source, path, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof SkillError && error.code === 'not_found') return undefined;
+      throw error;
+    }
+  }
+
   async #loadFiles(
     root: string,
     entry: string,
@@ -176,9 +188,8 @@ export class SkillLoader {
     for (const path of paths.sort()) {
       const full = joinPath(root, path);
       const bytes =
-        path === '.gitignore' && ignoreBytes
-          ? ignoreBytes
-          : await readBytes(this.#source, full, signal);
+        path === '.gitignore' && ignoreBytes ? ignoreBytes : await this.#read(full, signal);
+      if (!bytes) return failure('not_found', 'The file was not found.', full, diagnostics);
       const limit = path === entry ? this.limits.skillBytes : this.limits.fileBytes;
       if (bytes.length > limit)
         return failure(

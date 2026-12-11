@@ -53,11 +53,13 @@ fields.
 ## Loading and discovery
 
 `SkillSource` is two methods, `list(prefix)` and `read(path)`, so skills can live on a filesystem,
-in an object store or in memory (`MemorySkillSource`).
+in an object store or in memory (`MemorySkillSource`). To check an adapter, pass a factory that
+seeds the supplied path-to-text map to `skillSourceConformance` from `@tokenfold/skills/testing`.
+Register each returned case's `name` and `run` with your test runner.
 
 - `SkillLoader.load(dir)` reads one skill. It records a SHA-256 digest of every file, and a digest
-  over those. Problems come back as diagnostics, never thrown. A skill with an error does not
-  load.
+  over those. Invalid skills and missing files produce diagnostics. Discovery continues with the
+  next candidate when a listed file disappears. Cancellation and other source failures propagate.
 - `SkillRegistry.discover(loader, roots)` treats every directory with a SKILL.md as a skill and
   does not look inside it for more. When two skills share a name, the first root wins and the other
   is reported as `name_collision`. When a root exceeds `maxPaths` (default 100,000), discovery

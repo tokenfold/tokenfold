@@ -18,6 +18,7 @@ import {
   parseResourceContents,
   parseResourceTemplate,
   parseTool,
+  parseToolResult,
   requiredList,
 } from './parse.ts';
 import type { McpTransport, Replies, SendOptions } from './transport.ts';
@@ -29,7 +30,6 @@ import {
   type JsonRpcMessage,
   type JsonRpcResult,
   LEGACY_VERSIONS,
-  type McpContent,
   type McpPrompt,
   type McpResource,
   type McpResourceContents,
@@ -199,7 +199,9 @@ export class McpClient {
     while (true) {
       caller.throwIfAborted();
       if (this.#hello !== undefined) return this.#hello;
-      this.#connecting ??= this.#handshake(caller)
+      this.#connecting ??= this.#timed('connect', { signal: caller }, (signal) =>
+        this.#handshake(signal),
+      )
         .catch((error: unknown) => {
           if (!caller.aborted) throw error;
           // A caller still waiting can retry a handshake cancelled by its initiator.
@@ -229,14 +231,7 @@ export class McpClient {
       { name, arguments: structuredClone(args) },
       { ...options, name },
     );
-    const content = Array.isArray(result.content) ? result.content.filter(isJsonObject) : [];
-    return {
-      content: content as unknown as McpContent[],
-      ...(isJsonObject(result.structuredContent)
-        ? { structuredContent: result.structuredContent }
-        : {}),
-      ...(result.isError === true ? { isError: true } : {}),
-    };
+    return parseToolResult(result);
   }
 
   /** Every resource the server lists, across pages. */
@@ -443,7 +438,9 @@ export class McpClient {
         if (items.length > max) throw new McpProtocolError(`more than ${max} ${key}.`);
       }
       const next = result.nextCursor;
-      if (typeof next !== 'string' || next === '') return items;
+      if (next === undefined) return items;
+      if (typeof next !== 'string' || next === '')
+        throw new McpProtocolError('invalid pagination cursor.');
       if (seen.has(next)) throw new McpProtocolError(`the server repeated a ${method} cursor.`);
       seen.add(next);
       cursor = next;
@@ -473,7 +470,7 @@ export class McpClient {
         if (isReply(message, id)) {
           if (!('error' in message)) return 'ended';
           if (message.error.code === -32601) return 'unsupported';
-          throw rpcError(message.error);
+          throw new McpError(message.error.code);
         }
         attempt.opened();
         attempt.delivered(undefined);
@@ -535,7 +532,7 @@ export class McpClient {
     return hello;
   }
 
-  async #discover(signal?: AbortSignal): Promise<ServerHello> {
+  async #discover(signal: AbortSignal): Promise<ServerHello> {
     const version = MODERN_VERSIONS[0]!;
     const result = await this.#exchange(
       'server/discover',
@@ -547,7 +544,7 @@ export class McpClient {
     const chosen = Array.isArray(supportedVersions)
       ? MODERN_VERSIONS.find((v) => supportedVersions.includes(v))
       : undefined;
-    if (chosen === undefined) throw new McpError(-32602, 'no supported modern protocol revision.');
+    if (chosen === undefined) throw new McpError(-32602);
     const meta = isJsonObject(result._meta) ? result._meta : {};
     return serverHello(result, 'modern', chosen, meta[META_KEYS.serverInfo]);
   }
@@ -573,7 +570,7 @@ export class McpClient {
     await this.#sendWithoutReply(
       { jsonrpc: '2.0', method },
       {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(this.requestTimeoutMs)]),
+        signal,
         headers: { 'mcp-protocol-version': hello.protocolVersion },
       },
     );
@@ -581,13 +578,34 @@ export class McpClient {
   }
 
   async #request(method: string, params: JsonObject, options: RequestOptions): Promise<JsonObject> {
-    for (let attempt = 0; ; attempt++) {
-      const hello = await this.connect(options.signal);
-      try {
-        return await this.#exchange(method, params, options, hello);
-      } catch (error) {
-        if (!this.#expired(hello, error) || attempt > 0) throw error;
+    return this.#timed(method, options, async (signal) => {
+      for (let attempt = 0; ; attempt++) {
+        const hello = await this.connect(signal);
+        try {
+          return await this.#exchange(method, params, { ...options, signal }, hello);
+        } catch (error) {
+          if (!this.#expired(hello, error) || attempt > 0) throw error;
+        }
       }
+    });
+  }
+
+  async #timed<T>(
+    method: string,
+    options: RequestOptions,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const ms = options.timeoutMs ?? this.requestTimeoutMs;
+    const timeout = AbortSignal.timeout(ms);
+    const signal = AbortSignal.any([this.#openSignal(options.signal), timeout]);
+    try {
+      signal.throwIfAborted();
+      return await work(signal);
+    } catch (error) {
+      if (timeout.aborted && signal.reason === timeout.reason)
+        throw new McpTimeoutError(method, ms);
+      signal.throwIfAborted();
+      throw error;
     }
   }
 
@@ -603,8 +621,8 @@ export class McpClient {
   }
 
   async #sendWithoutReply(message: JsonRpcMessage, options: SendOptions): Promise<void> {
-    const replies = await this.#transport.send(message, options);
-    for await (const _ of replies) {
+    const replies = this.#transport.send(message, options);
+    for await (const _ of receive(replies, options.signal)) {
       // A notification has no reply; anything sent is ignored.
     }
   }
@@ -644,31 +662,22 @@ export class McpClient {
   async #exchange(
     method: string,
     params: JsonObject,
-    options: RequestOptions,
+    options: RequestOptions & { signal: AbortSignal },
     era: Pick<ServerHello, 'era'> & { protocolVersion: string | undefined },
   ): Promise<JsonObject> {
     const id: RequestId = this.#nextId++;
-    const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = AbortSignal.any([this.#openSignal(options.signal), timeout]);
-    try {
+    const { signal } = options;
+    signal.throwIfAborted();
+    const replies = this.#sendRequest(id, method, params, era, signal, options);
+    for await (const message of receive(replies, signal)) {
       signal.throwIfAborted();
-      const replies = await this.#sendRequest(id, method, params, era, signal, options);
-      for await (const message of replies) {
-        signal.throwIfAborted();
-        if (isReply(message, id)) {
-          if ('error' in message) throw rpcError(message.error);
-          return message.result;
-        }
-        this.#handle(message, id, options, signal);
+      if (isReply(message, id)) {
+        if ('error' in message) throw new McpError(message.error.code);
+        return message.result;
       }
-      throw new McpProtocolError(`${method} ended without a reply.`);
-    } catch (error) {
-      if (timeout.aborted && signal.reason === timeout.reason)
-        throw new McpTimeoutError(method, timeoutMs);
-      signal.throwIfAborted();
-      throw error;
+      this.#handle(message, id, options, signal);
     }
+    throw new McpProtocolError(`${method} ended without a reply.`);
   }
 
   /** Handles a message that is not the awaited reply: progress, list changes, server requests. */
@@ -714,12 +723,40 @@ export class McpClient {
   }
 }
 
-function isReply(message: JsonRpcMessage, id: RequestId): message is JsonRpcResult | JsonRpcError {
-  return 'id' in message && message.id === id && !('method' in message);
+/** Close late replies even when the caller has already stopped waiting for the transport. */
+async function* receive(
+  pending: Promise<Replies>,
+  signal: AbortSignal,
+): AsyncGenerator<JsonRpcMessage> {
+  const opening = pending.then((replies) =>
+    Symbol.asyncIterator in replies ? replies[Symbol.asyncIterator]() : replies[Symbol.iterator](),
+  );
+  let iterator: AsyncIterator<JsonRpcMessage> | Iterator<JsonRpcMessage>;
+  try {
+    iterator = await raceAbort(opening, signal);
+  } catch (error) {
+    if (signal.aborted) void opening.then((late) => late.return?.()).catch(() => undefined);
+    throw error;
+  }
+  let finished = false;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const next = await raceAbort(Promise.resolve(iterator.next()), signal);
+      signal.throwIfAborted();
+      if (next.done) {
+        finished = true;
+        return;
+      }
+      yield next.value;
+    }
+  } finally {
+    if (!finished) await raceAbort(Promise.resolve(iterator.return?.()), signal);
+  }
 }
 
-function rpcError(error: JsonRpcError['error']): McpError {
-  return new McpError(error.code, error.message, error.data);
+function isReply(message: JsonRpcMessage, id: RequestId): message is JsonRpcResult | JsonRpcError {
+  return 'id' in message && message.id === id && !('method' in message);
 }
 
 /** Whether an error while reading a stream is a drop to reconnect from, not a failure to report. */

@@ -943,3 +943,94 @@ describe('MemoryCheckpointer conformance', () => {
     it(check.name, () => check.run());
   }
 });
+
+describe('agent loop integrity', () => {
+  const repeated: AssistantMessage = {
+    role: 'assistant',
+    content: ['first', 'second'].map((text) => ({
+      type: 'tool_call',
+      id: 'same',
+      name: 'echo',
+      arguments: { text },
+    })),
+  };
+
+  it('rejects ambiguous call IDs before saving the model reply or executing tools', async () => {
+    const executed: string[] = [];
+    const { run, checkpointer } = setup(
+      [{ events: [{ type: 'done', message: repeated }] }, textReply('done')],
+      { tools: [echoTool(executed)] },
+    );
+    await assert.rejects(run(), /duplicate tool call/i);
+    assert.deepEqual(checkpointer.messages, []);
+    assert.deepEqual(executed, []);
+  });
+
+  it('detects duplicate IDs even when a matching tool result was already saved', async () => {
+    const messages: Message[] = [repeated, { role: 'tool', callId: 'same', content: [] }];
+    const { run, model } = setup([textReply('done')]);
+    await assert.rejects(run(messages, { resume: true }), /duplicate tool call/i);
+    assert.throws(() => Agent.unresolvedCalls(messages), /duplicate tool call/i);
+    assert.equal(model.requests.length, 0);
+  });
+
+  it('checkpoints malformed text and image outputs as answered tool errors', async () => {
+    for (const part of [
+      { type: 'text' },
+      { type: 'image', data: 'AA==' },
+      { type: 'image', mimeType: 'image/png' },
+    ]) {
+      const tool = echoTool([], { run: async () => ({ content: [part as never] }) });
+      const { run, checkpointer } = setup(
+        [toolCallReply('echo', { text: 'test' }), textReply('done')],
+        { tools: [tool] },
+      );
+      assert.equal((await run()).end.reason, 'complete');
+      const saved = checkpointer.messages.slice(0, 2);
+      assert.equal(toolResults(saved)[0]?.isError, true);
+      assert.deepEqual(Agent.unresolvedCalls(saved), []);
+    }
+  });
+
+  it('keeps reported usage when a deadline interrupts the assistant checkpoint', async () => {
+    const clock = new ManualClock();
+    const usage = { inputTokens: 9, outputTokens: 3 };
+    const { run } = setup([textReply('done', usage)], {
+      clock,
+      limits: { maxTurns: 1, deadlineMs: 5 },
+    });
+    const result = await run([], {
+      checkpointer: {
+        async save(_message: Message, signal: AbortSignal) {
+          clock.advance(5);
+          await Promise.resolve();
+          signal.throwIfAborted();
+        },
+      },
+    });
+    assert.equal(result.end.limit, 'deadline');
+    assert.deepEqual(result.added, []);
+    assert.deepEqual(result.usage, usage);
+  });
+
+  it('isolates the transcript from nested edits by a tool selector', async () => {
+    const { run, model } = setup([textReply('done')], {
+      selector: {
+        active(messages) {
+          Object.assign(messages[0]!.content[0]!, { text: 'edited' });
+          return new Set();
+        },
+      },
+    });
+    const result = await run();
+    assert.equal(messageText(result.messages[0]!), 'hi');
+    assert.equal(messageText(model.requests[0]!.messages[0]!), 'hi');
+  });
+
+  it('retains validated run limits when the caller edits its options', async () => {
+    const limits = { maxTurns: 1 };
+    const { run } = setup([textReply('done')], { limits });
+    limits.maxTurns = 0;
+    assert.equal((await run()).end.reason, 'complete');
+  });
+});

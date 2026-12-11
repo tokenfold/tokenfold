@@ -166,3 +166,9 @@ export default { fetch: handler.fetch }; // any Fetch-API server
 
 Each call's input goes through the tool's `parse` before it runs. A tool that throws returns an
 error result instead of failing the request. An authorizer that throws refuses the request.
+
+## Testing a transport
+
+`mcpTransportConformance` from `@tokenfold/mcp/testing` accepts a factory for a fresh transport
+connected to a test peer that answers JSON-RPC ping. Register each returned case's `name` and
+`run` with your test runner.

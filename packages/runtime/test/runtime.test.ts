@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import {
   Agent,
   FunctionTool,
@@ -2089,4 +2090,16 @@ describe('DurableAgent', () => {
     assert.deepEqual(log, ['read', 'read'], 'only replay-safe calls ran again');
     assert.match(messageText(unsafeTranscript.messages[2]!), /outcome is unknown/);
   });
+});
+
+it('copies workspace bytes from another realm', async () => {
+  const bytes = runInNewContext('Uint8Array.of(65, 66)') as Uint8Array;
+  const ws = new MemoryWorkspace({ maxBytes: 2, maxFiles: 1 });
+  await ws.write('notes', bytes);
+  const otherView = Object.defineProperty(new Uint16Array([1]), Symbol.toStringTag, {
+    value: 'Uint8Array',
+  });
+  await assert.rejects(ws.write('notes', otherView as unknown as Uint8Array), TypeError);
+  bytes.fill(0);
+  assert.equal(await ws.read('notes'), 'AB');
 });

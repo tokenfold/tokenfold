@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { mcpTransportConformance } from '@tokenfold/mcp/testing';
 import {
   type JsonRpcMessage,
   McpClient,
@@ -196,6 +197,34 @@ describe('McpClient resources', () => {
     await assert.rejects(server.client({ maxResources: 2 }).listResources(), McpProtocolError);
     server.results['resources/list'] = () => ({ resources: [], nextCursor: 'same' });
     await assert.rejects(server.client().listResources(), /repeated a resources\/list cursor/);
+  });
+
+  it('rejects supplied malformed pagination cursors', async () => {
+    const server = new LegacyServer();
+    for (const nextCursor of [12, null]) {
+      server.results['resources/list'] = () => ({ resources: [], nextCursor });
+      await assert.rejects(server.client().listResources(), McpProtocolError);
+    }
+  });
+
+  it('rejects malformed tool result envelopes and retains extension blocks', async () => {
+    const server = new LegacyServer();
+    const client = server.client();
+    for (const value of [
+      {},
+      { content: 42 },
+      { content: [null] },
+      { content: [{}] },
+      { content: [{ type: 'text' }] },
+      { content: [], isError: 'yes' },
+      { content: [], structuredContent: [] },
+    ]) {
+      server.results['tools/call'] = () => value;
+      await assert.rejects(client.callTool('echo', {}), McpProtocolError);
+    }
+    const extension = { type: 'extension', custom: true };
+    server.results['tools/call'] = () => ({ content: [extension] });
+    assert.deepEqual((await client.callTool('echo', {})).content, [extension]);
   });
 
   it('distinguishes empty collections from malformed resource and prompt replies', async () => {
@@ -649,3 +678,8 @@ describe('McpClient.listen with subscriptions/listen (2026-07-28)', () => {
     assert.equal(await listening, 'closed');
   });
 });
+
+for (const check of mcpTransportConformance(
+  () => new StreamableHttpTransport({ url: URL_, fetch: new LegacyServer().fetch }),
+))
+  it(check.name, check.run);

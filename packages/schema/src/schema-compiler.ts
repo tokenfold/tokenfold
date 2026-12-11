@@ -82,7 +82,7 @@ export class SchemaCompiler {
     this.#regexes = new RegexCache(maxPatterns);
     for (const [uri, document] of Object.entries(this.#documents)) {
       try {
-        inspectSchema(document, { maxDepth: this.maxDepth, unknownKeywords: this.unknownKeywords });
+        inspectSchema(document, this);
       } catch (error) {
         if (error instanceof SchemaError) {
           throw new SchemaError(`In document ${uri}: ${error.message}`, error.at, { cause: error });
@@ -98,7 +98,7 @@ export class SchemaCompiler {
    * read, never modified.
    */
   compile<const S extends JsonSchema>(schema: S): Validator<Static<S>> {
-    inspectSchema(schema, { maxDepth: this.maxDepth, unknownKeywords: this.unknownKeywords });
+    inspectSchema(schema, this);
     let compiler: Compiler;
     try {
       compiler = Compiler.for(schema, {

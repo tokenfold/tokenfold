@@ -104,7 +104,7 @@ export class MemorySessionStore implements SessionStore {
 
   async writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const saved = compactionRecord(compaction);
+    const saved = parseCompaction(compaction, this.#messages);
     signal?.throwIfAborted();
     this.#compaction = saved;
   }
@@ -112,10 +112,6 @@ export class MemorySessionStore implements SessionStore {
 
 /** Validates a stored compaction against the transcript it indexes. */
 export function parseCompaction(value: unknown, transcript: readonly Message[]): Compaction {
-  return compactionRecord(value, transcript);
-}
-
-function compactionRecord(value: unknown, transcript?: readonly Message[]): Compaction {
   const fail = (reason: string): never => {
     throw new TokenfoldError('invalid_compaction', `Invalid compaction: ${reason}.`);
   };
@@ -127,11 +123,11 @@ function compactionRecord(value: unknown, transcript?: readonly Message[]): Comp
     typeof firstKept !== 'number' ||
     !Number.isSafeInteger(firstKept) ||
     firstKept < 1 ||
-    (transcript !== undefined && firstKept > transcript.length)
+    firstKept > transcript.length
   ) {
     fail('firstKept does not match the transcript');
   }
-  if (transcript?.[firstKept as number]?.role === 'tool')
+  if (transcript[firstKept as number]?.role === 'tool')
     fail('it splits a tool call from its result');
   if (
     typeof tokensBefore !== 'number' ||
@@ -143,7 +139,7 @@ function compactionRecord(value: unknown, transcript?: readonly Message[]): Comp
     typeof madeAt !== 'number' ||
     !Number.isSafeInteger(madeAt) ||
     madeAt < (firstKept as number) ||
-    (transcript !== undefined && madeAt > transcript.length)
+    madeAt > transcript.length
   ) {
     fail('madeAt does not match the transcript');
   }

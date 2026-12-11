@@ -21,6 +21,7 @@ import {
   toolDigest,
 } from '@tokenfold/mcp';
 import { McpServerHandler } from '@tokenfold/mcp/server';
+import { mcpTransportConformance } from '@tokenfold/mcp/testing';
 import {
   DecisionLog,
   Enforcer,
@@ -39,6 +40,7 @@ import {
 } from '@tokenfold/runtime';
 import { s } from '@tokenfold/schema';
 import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@tokenfold/skills';
+import { skillSourceConformance } from '@tokenfold/skills/testing';
 import { MemorySink, Tracer } from '@tokenfold/telemetry';
 import { AgentTracer, TracedModel } from '@tokenfold/telemetry/genai';
 import { canonicalJson } from '@tokenfold/util';
@@ -80,6 +82,22 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
     check(Object.keys(module).length > 0, `${name} has no exports`);
   }
   passed.push(`${Object.keys(ENTRY_POINTS).length} entry points load`);
+
+  const adapterChecks = [
+    ...skillSourceConformance((files) => new MemorySkillSource(files)),
+    ...mcpTransportConformance(
+      () =>
+        new StreamableHttpTransport({
+          url: 'https://fixture.example/mcp',
+          fetch: async (input, init) => {
+            const request = (await new Request(input, init).json()) as { id: number };
+            return Response.json({ jsonrpc: '2.0', id: request.id, result: {} });
+          },
+        }),
+    ),
+  ];
+  for (const probe of adapterChecks) await probe.run();
+  passed.push('skill source and MCP transport conformance');
 
   check(canonicalJson({ b: 1, a: [true, null] }) === '{"a":[true,null],"b":1}', 'canonicalJson');
   passed.push('util and schema');

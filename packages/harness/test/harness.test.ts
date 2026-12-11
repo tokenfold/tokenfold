@@ -140,7 +140,7 @@ describe('MemorySessionStore conformance', () => {
   });
 
   it('preserves the saved compaction if cancelled while reading its replacement', async () => {
-    const store = new MemorySessionStore();
+    const store = new MemorySessionStore({ messages: [userMessage('one')] });
     const saved = { summary: 'saved', firstKept: 1, madeAt: 1, tokensBefore: 4 };
     await store.writeCompaction(saved);
     const controller = new AbortController();
@@ -166,6 +166,8 @@ describe('MemorySessionStore conformance', () => {
       { summary: ' ' },
       { summary: 'x'.repeat(65_537) },
       { firstKept: 0 },
+      { firstKept: 3, madeAt: 3 },
+      { madeAt: 3 },
       { madeAt: 0 },
       { tokensBefore: Infinity },
     ]) {
@@ -1052,6 +1054,7 @@ describe('Compactor', () => {
       signed,
       userMessage('latest'),
     ];
+    for (const message of messages) await store.append(message);
     const prepared = await compactor.prepare(messages, signal());
     assert.match(
       messageText(prepared[0]!),
@@ -1092,6 +1095,7 @@ describe('Compactor', () => {
       ...toolTurn('x', big(1500)),
       ...toolTurn('y', big(200)),
     ];
+    for (const message of messages) await store.append(message);
     const prepared = await compactor.prepare(messages, signal());
     const firstKept = (await store.readCompaction())!.firstKept;
     assert.notEqual(messages[firstKept]!.role, 'tool');
@@ -1110,6 +1114,7 @@ describe('Compactor', () => {
       },
     });
     const messages = [userMessage('start'), ...toolTurn('one', big(6000)), userMessage('next')];
+    for (const message of messages) await store.append(message);
     const prepared = await compactor.prepare(messages, signal());
     assert.match(messageText(prepared[2]!), /Tool result cleared/);
     const recovered = await compactor.recover(messages, signal());
@@ -1173,6 +1178,7 @@ describe('Compactor', () => {
       summarizer: new ScriptedModel([textReply('short')]),
     });
     const messages: Message[] = [userMessage(big(400)), text(big(400)), userMessage('now')];
+    for (const message of messages) await store.append(message);
     const smaller = await working.recover(messages, signal());
     assert.ok(smaller !== undefined && smaller.length < messages.length + 1);
     const failing = new Compactor({
@@ -1200,7 +1206,8 @@ describe('Compactor', () => {
       [true, false],
     );
     assert.equal(model.requests.length, 1);
-    const messages = [...(await store.read()), userMessage('three')];
+    await store.append(userMessage('three'));
+    const messages = await store.read();
     const recovered = await Promise.all([
       compactor.recover(messages, signal()),
       compactor.recover(messages, signal()),

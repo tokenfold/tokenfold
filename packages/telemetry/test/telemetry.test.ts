@@ -1010,6 +1010,68 @@ describe('GenAI', () => {
     ]);
   });
 
+  async function collect(stream: AsyncIterable<ModelEventLike>): Promise<ModelEventLike[]> {
+    const seen: ModelEventLike[] = [];
+    for await (const event of stream) seen.push(event);
+    return seen;
+  }
+
+  it('runs the model under a root span when the parent callback throws', async () => {
+    const { tracer, sink } = setup();
+    const model = { id: 'm', provider: 'p', stream: () => events([{ type: 'done' }]) };
+    const traced = new TracedModel(model, tracer, {
+      parent: () => {
+        throw new Error('context unavailable');
+      },
+    });
+    assert.deepEqual(await collect(traced.stream(undefined as never)), [{ type: 'done' }]);
+    await tracer.flush();
+    assert.equal(sink.spans.length, 1);
+    assert.equal(sink.spans[0]!.parentSpanId, undefined);
+  });
+
+  it('records the latest reported usage once, preferring final usage', async () => {
+    for (const final of [undefined, { inputTokens: 17, outputTokens: 4 }]) {
+      const { tracer, sink } = setup();
+      const latest = { inputTokens: 11, outputTokens: 3 };
+      const stream = [
+        { type: 'usage', usage: { inputTokens: 1, outputTokens: 0 } },
+        { type: 'usage', usage: latest },
+        { type: 'done', ...(final ? { usage: final } : {}) },
+      ];
+      const traced = new TracedModel(
+        { id: 'm', provider: 'p', stream: () => events(stream) },
+        tracer,
+      );
+      assert.deepEqual(await collect(traced.stream(undefined as never)), stream);
+      await tracer.flush();
+      const expected = final ?? latest;
+      const attrs = sink.spans[0]!.attributes;
+      assert.deepEqual(
+        [attrs[GenAI.INPUT_TOKENS], attrs[GenAI.OUTPUT_TOKENS]],
+        [expected.inputTokens, expected.outputTokens],
+      );
+      const tokens = sink.metrics.filter((m) => m.name === GenAI.METRIC_TOKEN_USAGE);
+      assert.deepEqual(tokens.map((m) => [m.attributes[GenAI.TOKEN_TYPE], m.count, m.sum]).sort(), [
+        ['input', 1, expected.inputTokens],
+        ['output', 1, expected.outputTokens],
+      ]);
+    }
+  });
+
+  it('validates the open tool span limit and accepts zero', () => {
+    const { tracer } = setup();
+    for (const limit of [NaN, Infinity, -1, 1.5])
+      assert.throws(() => new AgentTracer(tracer, { maxOpenTools: limit }), RangeError);
+    const agent = new AgentTracer(tracer, { maxOpenTools: 0 });
+    agent.onEvent({ type: 'tool_start', name: 'lookup', callId: 'a' });
+    agent.onEvent({ type: 'end', reason: 'complete' });
+    assert.deepEqual(
+      tracer.take().spans.map((span) => span.name),
+      ['invoke_agent agent'],
+    );
+  });
+
   it('marks failed model calls by error type and rethrows', async () => {
     const { tracer, sink } = setup();
     const model = {

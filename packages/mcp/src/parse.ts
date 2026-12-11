@@ -4,6 +4,7 @@
 import { isJsonObject, type JsonObject } from '@tokenfold/util';
 import { McpProtocolError } from './errors.ts';
 import type {
+  CallToolResult,
   GetPromptResult,
   McpContent,
   McpPrompt,
@@ -174,5 +175,33 @@ export function parsePromptResult(value: JsonObject, maxMessages: number): GetPr
         throw new McpProtocolError('the server sent prompt message content without a type.');
       return { role: row.role, content: content as unknown as McpContent };
     }),
+  };
+}
+
+export function parseToolResult(result: JsonObject): CallToolResult {
+  const content = requiredList(result.content, 'content').map((item): McpContent => {
+    const block = object(item);
+    const type = block.type;
+    if (typeof type !== 'string' || !type) return invalidField('content.type');
+    if (type === 'text' && typeof block.text !== 'string') return invalidField('content.text');
+    if (
+      (type === 'image' || type === 'audio') &&
+      (typeof block.data !== 'string' || typeof block.mimeType !== 'string')
+    )
+      return invalidField('media content');
+    if (type === 'resource' && !isJsonObject(block.resource))
+      return invalidField('content.resource');
+    if (type === 'resource_link' && typeof block.uri !== 'string')
+      return invalidField('content.uri');
+    return { ...block, type };
+  });
+  const { isError, structuredContent } = result;
+  if (isError !== undefined && typeof isError !== 'boolean') return invalidField('isError');
+  if (structuredContent !== undefined && !isJsonObject(structuredContent))
+    return invalidField('structuredContent');
+  return {
+    content,
+    ...(isError === true ? { isError } : {}),
+    ...(structuredContent === undefined ? {} : { structuredContent }),
   };
 }

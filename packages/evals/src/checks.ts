@@ -73,12 +73,13 @@ function rule(name: string, passed: boolean, detail?: string): Score {
  */
 export class CheckScorer implements Scorer<Json> {
   readonly name: string;
-  readonly check: Check;
+  readonly #check: Check;
   readonly #pattern: RegExp | undefined;
   readonly #judge: LlmJudge | undefined;
 
-  constructor(check: Check, options: { judge?: Judge } = {}) {
-    this.check = validateCheck(check);
+  constructor(criteria: Check, options: { judge?: Judge } = {}) {
+    const check = validateCheck(structuredClone(criteria));
+    this.#check = check;
     this.name = check.type;
     this.#pattern = check.type === 'matches' ? new RegExp(check.pattern, check.flags) : undefined;
     this.#judge =
@@ -92,8 +93,12 @@ export class CheckScorer implements Scorer<Json> {
         : undefined;
   }
 
+  get check(): Check {
+    return structuredClone(this.#check);
+  }
+
   async score(evalCase: EvalCase<Json>, trial: Trial, signal: AbortSignal): Promise<Score> {
-    const c = this.check;
+    const c = this.#check;
     const output = trial.output;
     const names = trial.toolCalls.map((call) => call.name);
     switch (c.type) {

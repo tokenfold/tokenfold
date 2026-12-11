@@ -118,7 +118,11 @@ export class MemoryWorkspace implements Workspace {
         `The workspace holds at most ${this.maxFiles} files.`,
       );
     }
-    if (typeof content !== 'string' && !(content instanceof Uint8Array)) {
+    if (
+      typeof content !== 'string' &&
+      Reflect.get(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag, content) !==
+        'Uint8Array'
+    ) {
       throw new TypeError('content must be a string or a Uint8Array.');
     }
     const otherBytes = this.#bytes - (existing?.bytes.length ?? 0);
