@@ -9,7 +9,6 @@ import {
   isJsonObject,
   type Json,
   requireString,
-  SystemClock,
   sha256,
 } from '@tokenfold/util';
 import { withArguments } from './arguments.ts';
@@ -94,7 +93,7 @@ export class BundleBuilder {
 export class BundleSigner {
   readonly keyId: string;
   readonly #key: CryptoKey;
-  readonly #clock: Clock;
+  readonly #clock: Pick<Clock, 'now'>;
 
   constructor(key: CryptoKey, keyId: string, options: { clock?: Clock } = {}) {
     if (
@@ -106,7 +105,7 @@ export class BundleSigner {
     }
     this.keyId = requireString(keyId, 'keyId', { maxLength: 128 });
     this.#key = key;
-    this.#clock = options.clock ?? new SystemClock();
+    this.#clock = options.clock ?? { now: () => Date.now() };
   }
 
   /** Imports an Ed25519 key from a JWK (`{ kty: 'OKP', crv: 'Ed25519', x, d? }`). */
