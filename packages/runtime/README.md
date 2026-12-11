@@ -39,6 +39,12 @@ Implement the interface over object storage, a database or a real directory, and
 
 The reading tools are marked `readOnly` and `replaySafe`. `{ readOnly: true }` gives only those.
 
+Set `requireReadBeforeEdit: true` to require a matching `read_file` before each
+`edit_file`. Give each session its own toolkit. If the file changes, or a replacement
+would touch text outside the returned range, read the target again. This check applies
+to the text returned by the toolkit, before agent-level clipping or filtering. The toolkit
+retains up to `maxReadRanges` ranges (1,024 by default). `write_file` can still overwrite a whole file.
+
 ### Hiding paths
 
 `FilteredWorkspace` wraps any workspace and takes some paths out of it:
@@ -59,6 +65,28 @@ paths don't exist:
 
 Hidden entries still count toward a listing's `limit`, so a listing can come back short. Pass
 `ignoreCase: true` when the storage underneath ignores case.
+
+## Web tools
+
+Register `ReadUrlTool` and `WebSearchTool` independently. The URL reader takes an
+explicit list of HTTPS origins. It checks each redirect and bounds the time and
+bytes spent reading the response. Browsers can read origins that permit the request
+through CORS. A redirect whose destination the browser hides is refused.
+
+```ts
+import { MemoryWebSearchProvider, ReadUrlTool, WebSearchTool } from '@tokenfold/runtime';
+
+const tools = [
+  new ReadUrlTool({ allowedOrigins: ['https://docs.example'] }),
+  new WebSearchTool(new MemoryWebSearchProvider([
+    { title: 'Guide', url: 'https://docs.example/guide', snippet: 'Getting started' },
+  ])),
+];
+```
+
+For live search, supply a `WebSearchProvider` that implements
+`search(query, { limit, signal })` and returns titles, URLs and snippets.
+Use `webSearchProviderConformance` from `@tokenfold/runtime/testing` to check an adapter.
 
 ## Shell
 

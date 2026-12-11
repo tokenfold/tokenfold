@@ -5,12 +5,17 @@ import { modelConformance, ScriptedModel, textReply } from '../packages/ai/src/t
 import { MemorySessionStore } from '../packages/harness/src/index.ts';
 import { sessionStoreConformance } from '../packages/harness/src/testing.ts';
 import { QuickJsEngine } from '../packages/quickjs/src/index.ts';
-import { MemoryStep, MemoryWorkspace } from '../packages/runtime/src/index.ts';
+import {
+  MemoryStep,
+  MemoryWebSearchProvider,
+  MemoryWorkspace,
+} from '../packages/runtime/src/index.ts';
 import {
   durableStepConformance,
   durableTranscriptConformance,
   promptLockConformance,
   scriptEngineConformance,
+  webSearchProviderConformance,
   workspaceConformance,
 } from '../packages/runtime/src/testing.ts';
 import { MemorySink } from '../packages/telemetry/src/index.ts';
@@ -28,6 +33,14 @@ export default {
       }),
       ...sessionStoreConformance(() => new MemorySessionStore()),
       ...durableTranscriptConformance(() => new MemorySessionStore()),
+      ...webSearchProviderConformance(
+        () =>
+          new MemoryWebSearchProvider([
+            { title: 'First guide', url: 'https://docs.example/a', snippet: 'Getting started' },
+            { title: 'Second guide', url: 'https://docs.example/b', snippet: 'Next steps' },
+          ]),
+        'guide',
+      ),
       ...workspaceConformance(() => new MemoryWorkspace({ maxFiles: 100, maxBytes: 1024 * 1024 })),
       ...promptLockConformance(() => new MemoryPromptLock()),
       ...durableStepConformance(() => {

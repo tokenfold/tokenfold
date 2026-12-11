@@ -329,6 +329,11 @@ export class MemoryWorkspace implements Workspace;   // bounded files/bytes; ver
 export class FilteredWorkspace implements Workspace; // { workspace, hide: globs, ignoreCase?, maxRemoveScan? }; hidden paths read as absent, writes into them are invalid_path
 export function normalizePath(path): string;          // refuses absolute, '..', '\', control chars
 export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, edit_file (unique match, version-checked), list_files, find_files, grep (bounded)
+// requireReadBeforeEdit binds edit_file to text displayed by this session's WorkspaceToolkit.
+export class ReadUrlTool { constructor({ allowedOrigins, fetch?, maxBytes?, maxRedirects?, timeoutMs?, maxUrlChars?, maxOrigins? }) }  // read_url fetches bounded text from app-approved HTTPS origins
+export interface WebSearchProvider { search(query, { limit, signal }): Promise<readonly WebSearchResult[]> }
+export class WebSearchTool { constructor(provider, options?) }  // web_search uses an injected WebSearchProvider for bounded title, URL and snippet results
+export class MemoryWebSearchProvider implements WebSearchProvider
 export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onOutput?, cwd?, env? }) } ; export class ShellTool
 export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, clock?, seed?, startedAt? }): Promise<Json> }
 export class CodemodeTool;                            // gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript
@@ -336,7 +341,7 @@ export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUnti
 export interface PromptLock { run(name, work, signal); complete(name, signal) } // MemoryPromptLock in util
 export interface DurableTranscript { readonly promptLock: PromptLock; read; append; appendOnce(operationId, message, signal?) }
 export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one recorded run step per prompt
-// '/testing': workspaceConformance, scriptEngineConformance, promptLockConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?)
+// '/testing': webSearchProviderConformance, workspaceConformance, scriptEngineConformance, promptLockConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?)
 ```
 
 `CodemodeTool` sends every call a script makes through a `ToolGate`, and the gate is a required

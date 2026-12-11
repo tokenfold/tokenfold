@@ -11,10 +11,17 @@ export {
 } from './durable.ts';
 export { TransientStepError, WorkspaceError } from './errors.ts';
 export { FilteredWorkspace, type FilteredWorkspaceOptions } from './filtered-workspace.ts';
+export {
+  MemoryWebSearchProvider,
+  type MemoryWebSearchProviderOptions,
+} from './memory-web-search-provider.ts';
 export { MemoryWorkspace, type MemoryWorkspaceOptions } from './memory-workspace.ts';
+export { ReadUrlTool, type ReadUrlToolOptions } from './read-url-tool.ts';
 export type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
 export { type ExecOptions, type ExecResult, type Shell, ShellTool } from './shell.ts';
 export { renderToolDeclarations, schemaToTypeScript } from './tool-declarations.ts';
+export type { WebSearchOptions, WebSearchProvider, WebSearchResult } from './web-search.ts';
+export { WebSearchTool, type WebSearchToolOptions } from './web-search-tool.ts';
 export {
   type Entry,
   isWithin,

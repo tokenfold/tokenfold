@@ -40,6 +40,56 @@ Every decision lands in a hash-chained log, and every run, turn, model call and 
 span. [Compare an approved write with a refusal](../docs/approve-a-write.md) to see what reaches
 the model and what lands in the workspace.
 
+An interactive host can pass `ask` to `createAssistant` to let the model ask a question.
+The callback receives the question, optional choices and an abort signal. Return the user's
+answer and dismiss the prompt when the signal aborts. The default wait is 60 seconds,
+configurable with `askTimeoutMs`. The offline example runs without an input prompt.
+
+### Keep a task list and working notes
+
+Pass a dedicated `sessionWorkspace` to `createAssistant` to enable `todo` and
+`context_notes`. Each conversation owns its workspace. To resume after a restart,
+reopen that workspace and the conversation’s `SessionStore`. The host controls
+retention and can read `todo.json` to display progress.
+
+Both tools read with `{}` and return `{ version, value }`. Create with
+`{ value }`, then pass the returned version when replacing the value. A stale
+write asks the agent to reread. The task list holds up to 32 entries with
+`text` and a status of `pending`, `in_progress` or `done`. Working notes hold up
+to 8,000 characters. Replace the list with `[]` or notes with `""` to clear them.
+Earlier tool calls and results remain in the conversation history.
+
+### Compare tool declarations
+
+Pass `selector: releaseNotesSelector` to `createAssistant` to try selection. On each turn,
+the example checks the latest user message. Task, checklist and todo requests expose
+`todo`. Requests for saved, working, session or context notes expose `context_notes`.
+The assistant keeps its other configured tools available, including `ask` and the tools
+for writing release notes. Selection is opt-in because these English phrases cover only
+the example workflows.
+
+Run the offline comparison from the repository root:
+
+```sh
+node --test examples/agent/test/tool-selection.test.ts
+```
+
+Each case uses the same scripted replies and initial state with selection on and off.
+The test counts UTF-8 bytes in the serialized tool declarations across all model requests.
+It checks the release file, approval decisions and retrieved notes. Provider token counts,
+latency and live-model task quality require a separate measurement.
+
+### Delegate a changelog review
+
+Pass `reviewModel` to `createAssistant` to register `review_changelog`. The parent waits
+for the reviewer to read `CHANGES.md` and return candidate entries. The child receives a
+fresh conversation and one tool, `read_changelog`, whose path is fixed by the host. The
+parent can use the entries in a draft. Writing the release file still requires approval.
+
+```sh
+node --test examples/agent/test/changelog-review.test.ts
+```
+
 ## Score the release notes
 
 The [eval suite](evals/src/suite.ts) starts a fresh assistant for each of three trials. One
