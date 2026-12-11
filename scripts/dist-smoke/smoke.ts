@@ -29,7 +29,14 @@ import {
   Policy,
 } from '@tokenfold/policy';
 import { QuickJsEngine } from '@tokenfold/quickjs';
-import { FilteredWorkspace, MemoryWorkspace, WorkspaceToolkit } from '@tokenfold/runtime';
+import {
+  FilteredWorkspace,
+  MemoryWebSearchProvider,
+  MemoryWorkspace,
+  ReadUrlTool,
+  WebSearchTool,
+  WorkspaceToolkit,
+} from '@tokenfold/runtime';
 import { s } from '@tokenfold/schema';
 import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@tokenfold/skills';
 import { MemorySink, Tracer } from '@tokenfold/telemetry';
@@ -76,6 +83,29 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
 
   check(canonicalJson({ b: 1, a: [true, null] }) === '{"a":[true,null],"b":1}', 'canonicalJson');
   passed.push('util and schema');
+
+  const url = 'https://fixture.example/guide';
+  const lookup = new WebSearchTool(
+    new MemoryWebSearchProvider([{ title: 'Guide', url, snippet: 'Start here' }]),
+  );
+  const reader = new ReadUrlTool({
+    allowedOrigins: ['https://fixture.example'],
+    fetch: async () =>
+      new Response('Guide contents', { headers: { 'content-type': 'text/plain' } }),
+  });
+  const context = {
+    signal,
+    callId: 'lookup',
+    operationId: 'smoke-lookup',
+    progress() {},
+    endRun() {},
+    stopRun() {},
+  };
+  const hits = await lookup.execute(lookup.parse({ query: 'Guide' }), context);
+  check(!hits.isError && JSON.stringify(hits.content).includes(url), 'web search result');
+  const page = await reader.execute(reader.parse({ url }), context);
+  check(!page.isError && JSON.stringify(page.content).includes('Guide contents'), 'URL read');
+  passed.push('web search and URL reading');
 
   const server = env.mcpUrl ? undefined : createTrackerServer();
   const client = new McpClient({

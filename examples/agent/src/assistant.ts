@@ -7,7 +7,7 @@
 // Everything here is plain TypeScript on web-standard APIs, so it runs unchanged on Node, Deno,
 // Bun, Cloudflare Workers and browsers.
 
-import { FunctionTool } from '@tokenfold/agent';
+import { FunctionTool, type ToolSelector } from '@tokenfold/agent';
 import type { Model } from '@tokenfold/ai';
 import {
   Compactor,
@@ -46,6 +46,10 @@ import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@token
 import { MemorySink, Tracer } from '@tokenfold/telemetry';
 import { AgentTracer, TracedModel } from '@tokenfold/telemetry/genai';
 
+import { type Ask, askTool } from './ask.ts';
+import { changelogReviewTool } from './changelog-review.ts';
+import { sessionTools } from './session-tools.ts';
+
 const SKILLS = {
   'skills/release-notes/SKILL.md': [
     '---',
@@ -72,8 +76,18 @@ const POLICY_DOCUMENT = {
     {
       id: 'reads',
       effect: 'permit',
-      tools: ['read_file', 'list_files', 'find_files', 'grep', 'skill', 'tracker__*'],
+      tools: [
+        'review_changelog',
+        'read_file',
+        'list_files',
+        'find_files',
+        'grep',
+        'skill',
+        'tracker__*',
+      ],
     },
+    { id: 'session-tools', effect: 'permit', tools: ['todo', 'context_notes'] },
+    { id: 'questions', effect: 'permit', tools: ['ask'] },
     { id: 'writes-need-approval', effect: 'escalate', tools: ['write_file', 'edit_file'] },
     // The workspace already hides secrets/; this rule refuses and logs any call that names it.
     {
@@ -87,9 +101,14 @@ const POLICY_DOCUMENT = {
 
 export interface AssistantOptions {
   readonly model: Model;
+  readonly selector?: ToolSelector;
+  readonly reviewModel?: Model;
+  readonly ask?: Ask;
+  readonly askTimeoutMs?: number;
   /** Who approves writes. Defaults to approving every write, for the demo. */
   readonly approver?: PolicyApprover;
   readonly store?: SessionStore;
+  readonly sessionWorkspace?: Workspace;
   /** The person's display name, shown to the model as untrusted data. */
   readonly userName?: string;
 }
@@ -184,7 +203,15 @@ export async function createAssistant(options: AssistantOptions): Promise<Assist
   const harness = new Harness({
     agent: {
       model,
-      tools: [...fileTools, new SkillTool(registry), ...(await (await trackerTools()).tools())],
+      ...(options.selector && { selector: options.selector }),
+      tools: [
+        ...fileTools,
+        ...(options.reviewModel ? [changelogReviewTool(workspace, options.reviewModel)] : []),
+        ...(options.sessionWorkspace ? sessionTools(options.sessionWorkspace) : []),
+        ...(options.ask ? [askTool(options.ask, options.askTimeoutMs)] : []),
+        new SkillTool(registry),
+        ...(await (await trackerTools()).tools()),
+      ],
       limits: { maxTurns: 8, maxToolCalls: 20 },
       observers: [agentTracer],
       finalTurnNote: 'This is the last turn: answer with what you have.',

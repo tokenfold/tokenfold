@@ -2,6 +2,7 @@ import { FunctionTool, type Tool, type ToolResult } from '@tokenfold/agent';
 import { s } from '@tokenfold/schema';
 import { clip, Glob, raceAbort } from '@tokenfold/util';
 import { integerOptions } from './options.ts';
+import { appendRange, ReadHistory } from './read-history.ts';
 import type { Workspace } from './workspace.ts';
 import { normalizePath, requireWorkspace } from './workspace.ts';
 
@@ -10,6 +11,10 @@ const SCAN_LIMIT_NOTE = '[Workspace scan limit reached; results may be incomplet
 export interface WorkspaceToolkitOptions {
   /** Only the reading tools (`read_file`, `list_files`, `find_files`, `grep`). */
   readonly readOnly?: boolean;
+  /** Require this toolkit to have displayed every edit target at its current version. */
+  readonly requireReadBeforeEdit?: boolean;
+  /** Most displayed text ranges retained across files. Defaults to 1,024. */
+  readonly maxReadRanges?: number;
   /** Largest file `read_file`, `edit_file` and `grep` open. Defaults to 1 MiB. */
   readonly maxReadBytes?: number;
   /** Most characters of one line shown or searched; longer lines are cut. Defaults to 2,000. */
@@ -52,6 +57,7 @@ function scanResults(
 export class WorkspaceToolkit {
   readonly #ws: Workspace;
   readonly #readOnly: boolean;
+  readonly #history: ReadHistory | undefined;
   readonly #maxReadBytes: number;
   readonly #maxLineChars: number;
   readonly #maxReadLines: number;
@@ -63,6 +69,13 @@ export class WorkspaceToolkit {
     this.#ws = requireWorkspace(workspace);
     this.#readOnly = options.readOnly === true;
     const limit = integerOptions(options);
+    if (
+      options.requireReadBeforeEdit !== undefined &&
+      typeof options.requireReadBeforeEdit !== 'boolean'
+    )
+      throw new TypeError('requireReadBeforeEdit must be a boolean.');
+    const maxReadRanges = limit('maxReadRanges', 1024);
+    if (options.requireReadBeforeEdit) this.#history = new ReadHistory(maxReadRanges);
     this.#maxReadBytes = limit('maxReadBytes', 1024 * 1024);
     this.#maxLineChars = limit('maxLineChars', 2000, 10);
     this.#maxReadLines = limit('maxReadLines', 2000);
@@ -92,10 +105,24 @@ export class WorkspaceToolkit {
       }),
       traits: READS,
       run: async ({ path, offset, limit }, { signal }) => {
-        const text = await this.#ws.read(path, {
-          maxBytes: this.#maxReadBytes,
-          signal,
-        });
+        const readOptions = { maxBytes: this.#maxReadBytes, signal };
+        let version: string | undefined;
+        let fileStart = 0;
+        let text: string;
+        if (this.#history) {
+          const before = await raceAbort(this.#ws.stat(path, signal), signal);
+          const bytes = await raceAbort(this.#ws.readBytes(path, readOptions), signal);
+          const after = await raceAbort(this.#ws.stat(path, signal), signal);
+          signal.throwIfAborted();
+          if (before?.type !== 'file' || after?.type !== 'file' || before.version !== after.version)
+            return toolError(`${path} changed during the read. Read it again before editing.`);
+          version = before.version;
+          text = new TextDecoder().decode(bytes);
+          // The edit decoder preserves the BOM, while read_file omits it from the display.
+          if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) fileStart = 1;
+        } else {
+          text = await this.#ws.read(path, readOptions);
+        }
         const lines = text.split('\n');
         const start = (offset ?? 1) - 1;
         if (start >= lines.length && text !== '') {
@@ -104,12 +131,24 @@ export class WorkspaceToolkit {
         const count = Math.min(limit ?? this.#maxReadLines, this.#maxReadLines);
         const shown = lines.slice(start, start + count);
         const width = String(start + shown.length).length;
+        let position = fileStart;
+        const ranges: { start: number; end: number }[] = [];
+        if (version !== undefined) {
+          for (let i = 0; i < start && i < lines.length; i++) position += lines[i]!.length + 1;
+        }
         const body = shown
-          .map(
-            (line, i) =>
-              `${String(start + i + 1).padStart(width)}\t${clip(line, this.#maxLineChars)}`,
-          )
+          .map((line, i) => {
+            const display = clip(line, this.#maxLineChars);
+            if (version !== undefined) {
+              if (i > 0) appendRange(ranges, position - 1, position);
+              const length = line.length > this.#maxLineChars ? display.length - 1 : line.length;
+              appendRange(ranges, position, position + length);
+              position += line.length + 1;
+            }
+            return `${String(start + i + 1).padStart(width)}\t${display}`;
+          })
           .join('\n');
+        if (version !== undefined) this.#history?.record(normalizePath(path), version, ranges);
         const more =
           start + shown.length < lines.length
             ? `\n[${lines.length - start - shown.length} more lines; read with offset ${start + shown.length + 1}.]`
@@ -162,12 +201,17 @@ export class WorkspaceToolkit {
           return toolError(`${path} cannot be edited as UTF-8 text.`);
         }
         if (oldText.length === 0) throw new TypeError('old_text must be nonempty.');
+        const covers = this.#history?.coverage(normalizePath(path), stat.version);
         let count = 0;
         for (
           let index = text.indexOf(oldText);
           index !== -1;
           index = text.indexOf(oldText, index + oldText.length)
         ) {
+          if (covers && !covers(index, index + oldText.length))
+            return toolError(
+              `Read the lines containing every occurrence of old_text in the current version of ${path} before editing.`,
+            );
           count++;
         }
         if (count === 0)

@@ -12,6 +12,7 @@ import {
 import type { DurableStep, DurableTranscript, PromptLock } from './durable.ts';
 import { WorkspaceError } from './errors.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
+import type { WebSearchProvider } from './web-search.ts';
 import type { Workspace } from './workspace.ts';
 
 /** A script for `FakeScriptEngine`: a function given the host, as a real script would be. */
@@ -595,6 +596,50 @@ export function durableStepConformance(
           subject.step.waitForEvent('never', { type: 'nothing', timeoutMs: 20 }),
           'a wait past its timeout',
         );
+      },
+    },
+  ];
+}
+
+/** The fixture query must match at least two entries in the supplied provider. */
+export function webSearchProviderConformance(
+  create: () => WebSearchProvider | Promise<WebSearchProvider>,
+  query: string,
+): ConformanceCase[] {
+  return [
+    {
+      name: 'returns matching result fields within the requested limit',
+      async run() {
+        const provider = await create();
+        const signal = new AbortController().signal;
+        for (const limit of [1, 2]) {
+          const rows = await provider.search(query, { limit, signal });
+          if (!Array.isArray(rows) || rows.length !== limit)
+            throw new Error('Provider must honor the requested result limit.');
+          for (const row of rows) {
+            if (
+              typeof row?.title !== 'string' ||
+              typeof row.snippet !== 'string' ||
+              typeof row.url !== 'string'
+            )
+              throw new Error('Invalid provider result fields.');
+            const url = URL.parse(row.url);
+            if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password)
+              throw new Error('Invalid provider result URL.');
+          }
+        }
+      },
+    },
+    {
+      name: 'rejects an already aborted search',
+      async run() {
+        const provider = await create();
+        try {
+          await provider.search(query, { limit: 1, signal: AbortSignal.abort() });
+        } catch {
+          return;
+        }
+        throw new Error('Provider ignored an aborted signal.');
       },
     },
   ];

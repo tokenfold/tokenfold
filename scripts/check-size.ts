@@ -33,7 +33,7 @@ const entries: readonly Entry[] = [
   { name: '@tokenfold/telemetry/genai', path: 'packages/telemetry/src/genai.ts', budgetKb: 3 },
   { name: '@tokenfold/skills', path: 'packages/skills/src/index.ts', budgetKb: 12 },
   { name: '@tokenfold/evals', path: 'packages/evals/src/index.ts', budgetKb: 9 },
-  { name: '@tokenfold/runtime', path: 'packages/runtime/src/index.ts', budgetKb: 27 },
+  { name: '@tokenfold/runtime', path: 'packages/runtime/src/index.ts', budgetKb: 30.125 },
   { name: '@tokenfold/mcp', path: 'packages/mcp/src/index.ts', budgetKb: 10.25 },
   { name: '@tokenfold/mcp/oauth', path: 'packages/mcp/src/oauth.ts', budgetKb: 5 },
   {
