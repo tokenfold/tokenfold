@@ -44,6 +44,8 @@ A script is the body of an async function. Its only way out is the host:
 There is no `fetch`, `require`, `process` or timer, and QuickJS's own diagnostics are discarded
 instead of reaching the host's terminal.
 
+Host call exceptions produce a generic tool failure inside the VM. A host can throw `ScriptToolDenialError` from `@tokenfold/runtime` to share an explicit policy denial reason with the script.
+
 ## Limits
 
 | Option | Default | Effect |

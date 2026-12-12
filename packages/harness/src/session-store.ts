@@ -7,6 +7,7 @@ import {
   requireString,
   TokenfoldError,
 } from '@tokenfold/util';
+import { copyMessage } from './copy-message.ts';
 import { interruptedResult } from './interrupted-result.ts';
 
 /**
@@ -45,6 +46,7 @@ export class MemorySessionStore implements SessionStore {
   readonly promptLock: MemoryPromptLock = new MemoryPromptLock();
   readonly #operationIds = new Set<string>();
   #compaction: Compaction | undefined;
+  #closed = false;
 
   constructor(options: { messages?: readonly Message[]; maxMessages?: number } = {}) {
     this.maxMessages = requireInteger(options.maxMessages ?? 100_000, 'maxMessages', { min: 1 });
@@ -52,12 +54,13 @@ export class MemorySessionStore implements SessionStore {
     const count = messages.length;
     if (count > this.maxMessages) throw new RangeError('messages exceeds maxMessages.');
     const initial: Message[] = [];
-    for (let i = 0; i < count; i++) initial.push(messages[i]!);
-    this.#messages = structuredClone(initial);
+    for (let i = 0; i < count; i++) initial.push(copyMessage(() => messages[i]!));
+    this.#messages = initial;
   }
 
   async read(signal?: AbortSignal): Promise<readonly Message[]> {
     signal?.throwIfAborted();
+    this.#checkOpen();
     return structuredClone(this.#messages);
   }
 
@@ -67,16 +70,19 @@ export class MemorySessionStore implements SessionStore {
 
   async appendOnce(operationId: string, message: Message, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    this.#checkOpen();
     requireString(operationId, 'operationId', { maxLength: 256 });
     this.#append(message, signal, operationId);
   }
 
   #append(message: Message, signal?: AbortSignal, operationId?: string): void {
     signal?.throwIfAborted();
+    this.#checkOpen();
     if (operationId !== undefined && this.#operationIds.has(operationId)) return;
     this.#checkSpace(1);
-    const saved = structuredClone(message);
+    const saved = copyMessage(() => message);
     signal?.throwIfAborted();
+    this.#checkOpen();
     if (operationId !== undefined && this.#operationIds.has(operationId)) return;
     const open =
       operationId !== undefined && saved.role === 'user'
@@ -86,6 +92,21 @@ export class MemorySessionStore implements SessionStore {
     for (const call of open) this.#messages.push(interruptedResult(call.id, false));
     this.#messages.push(saved);
     if (operationId !== undefined) this.#operationIds.add(operationId);
+  }
+
+  #checkOpen(): void {
+    if (this.#closed) throw new TokenfoldError('closed', 'The session store is closed.');
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#messages.length = 0;
+    this.#operationIds.clear();
+    this.#compaction = undefined;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   #checkSpace(count: number): void {
@@ -99,13 +120,16 @@ export class MemorySessionStore implements SessionStore {
 
   async readCompaction(signal?: AbortSignal): Promise<Compaction | undefined> {
     signal?.throwIfAborted();
+    this.#checkOpen();
     return this.#compaction === undefined ? undefined : { ...this.#compaction };
   }
 
   async writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    this.#checkOpen();
     const saved = parseCompaction(compaction, this.#messages);
     signal?.throwIfAborted();
+    this.#checkOpen();
     this.#compaction = saved;
   }
 }
@@ -116,7 +140,14 @@ export function parseCompaction(value: unknown, transcript: readonly Message[]):
     throw new TokenfoldError('invalid_compaction', `Invalid compaction: ${reason}.`);
   };
   if (!isJsonObject(value)) return fail('not an object');
-  const { summary, firstKept, tokensBefore, madeAt } = value;
+  let fields: { summary: unknown; firstKept: unknown; tokensBefore: unknown; madeAt: unknown };
+  try {
+    const { summary, firstKept, tokensBefore, madeAt } = value;
+    fields = { summary, firstKept, tokensBefore, madeAt };
+  } catch (cause) {
+    throw new TokenfoldError('invalid_compaction', 'The compaction could not be read.', { cause });
+  }
+  const { summary, firstKept, tokensBefore, madeAt } = fields;
   if (typeof summary !== 'string' || summary.trim() === '' || summary.length > MAX_SUMMARY_CHARS)
     fail('bad summary');
   if (

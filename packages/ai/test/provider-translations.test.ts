@@ -207,7 +207,12 @@ describe('Anthropic message framing', () => {
       ContextOverflowError,
     );
     await assert.rejects(
-      complete(anthropic([{ type: 'error', error: { message: 'sensitive content' } }]), request()),
+      complete(
+        anthropic([
+          { type: 'error', error: { type: 'sensitive content', message: 'sensitive content' } },
+        ]),
+        request(),
+      ),
       (error: unknown) =>
         error instanceof ProviderError &&
         error.code === 'stream_error' &&
@@ -386,7 +391,10 @@ describe('Chat Completions stream translation', () => {
       ContextOverflowError,
     );
     await assert.rejects(
-      complete(chat([{ error: { message: 'sensitive content' } }]), request()),
+      complete(
+        chat([{ error: { code: 'sensitive content', message: 'sensitive content' } }]),
+        request(),
+      ),
       (error: unknown) =>
         error instanceof ProviderError &&
         error.code === 'stream_error' &&

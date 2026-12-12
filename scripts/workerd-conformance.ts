@@ -4,8 +4,15 @@ import { checkpointerConformance } from '../packages/agent/src/testing.ts';
 import { modelConformance, ScriptedModel, textReply } from '../packages/ai/src/testing.ts';
 import { MemorySessionStore } from '../packages/harness/src/index.ts';
 import { sessionStoreConformance } from '../packages/harness/src/testing.ts';
+import { DenyAllApprover, MemoryDecisionSink, RuleEngine } from '../packages/policy/src/index.ts';
+import {
+  decisionSinkConformance,
+  policyApproverConformance,
+  policyEngineConformance,
+} from '../packages/policy/src/testing.ts';
 import { QuickJsEngine } from '../packages/quickjs/src/index.ts';
 import {
+  MemoryShell,
   MemoryStep,
   MemoryWebSearchProvider,
   MemoryWorkspace,
@@ -15,6 +22,7 @@ import {
   durableTranscriptConformance,
   promptLockConformance,
   scriptEngineConformance,
+  shellConformance,
   webSearchProviderConformance,
   workspaceConformance,
 } from '../packages/runtime/src/testing.ts';
@@ -33,6 +41,16 @@ export default {
       }),
       ...sessionStoreConformance(() => new MemorySessionStore()),
       ...durableTranscriptConformance(() => new MemorySessionStore()),
+      ...policyEngineConformance(() => new RuleEngine()),
+      ...policyApproverConformance(() => new DenyAllApprover()),
+      ...decisionSinkConformance(() => {
+        const sink = new MemoryDecisionSink();
+        return { sink, read: () => sink.records };
+      }),
+      ...shellConformance(
+        () => new MemoryShell([{ command: 'sample', output: 'abcde' }]),
+        'sample',
+      ),
       ...webSearchProviderConformance(
         () =>
           new MemoryWebSearchProvider([

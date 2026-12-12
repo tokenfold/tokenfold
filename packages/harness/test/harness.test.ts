@@ -1102,6 +1102,35 @@ describe('Compactor', () => {
     assert.match(messageText(prepared[1]!), /still in effect[\s\S]*SKILL: always cite sources/);
   });
 
+  it('bounds retained keys and skips oversized replacements before assembling context', async () => {
+    const messages = [
+      userMessage('start'),
+      ...toolTurn('a', 'oldest'),
+      ...toolTurn('b', 'second'),
+      ...toolTurn('c', 'third'),
+      ...toolTurn('d', 'fourth'),
+      ...toolTurn('replace', 'oversize replacement'),
+      userMessage('recent'),
+    ];
+    const store = new MemorySessionStore({ messages });
+    const compactor = new Compactor({
+      store,
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+      summarizer: new ScriptedModel([textReply('summary')]),
+      maxRetainedKeys: 2,
+      maxRetainedChars: 8,
+      retain: (call, result) => ({
+        key: call.id === 'replace' ? 'd' : call.id,
+        text: messageText(result),
+      }),
+    });
+    assert.equal(await compactor.compactNow(signal()), true);
+    const retained = messageText(compactor.render(messages)[1]!);
+    assert.match(retained, /third/);
+    assert.doesNotMatch(retained, /oldest|second|fourth|oversize replacement/);
+  });
+
   it('keeps compacting if a retainer throws while clearing or rebuilding context', async () => {
     const store = new MemorySessionStore();
     const compactor = new Compactor({
@@ -1112,6 +1141,29 @@ describe('Compactor', () => {
       retain: () => {
         throw new Error('retainer unavailable');
       },
+    });
+    const messages = [userMessage('start'), ...toolTurn('one', big(6000)), userMessage('next')];
+    for (const message of messages) await store.append(message);
+    const prepared = await compactor.prepare(messages, signal());
+    assert.match(messageText(prepared[2]!), /Tool result cleared/);
+    const recovered = await compactor.recover(messages, signal());
+    assert.equal(recovered?.length, 2);
+    assert.deepEqual(recovered?.[1], messages[3]);
+  });
+
+  it('keeps compacting if reading a retained result throws while clearing or rebuilding context', async () => {
+    const store = new MemorySessionStore();
+    const compactor = new Compactor({
+      store,
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+      summarizer: new ScriptedModel([textReply('summary')]),
+      retain: () => ({
+        key: 'skill',
+        get text(): string {
+          throw new Error('unavailable');
+        },
+      }),
     });
     const messages = [userMessage('start'), ...toolTurn('one', big(6000)), userMessage('next')];
     for (const message of messages) await store.append(message);
@@ -1216,6 +1268,53 @@ describe('Compactor', () => {
     assert.deepEqual(recovered[0], recovered[1]);
     assert.equal(model.requests.length, 2);
   });
+
+  for (const phase of ['summary', 'write'] as const) {
+    it(`cancels compaction during a stalled ${phase} and serializes the retry`, async () => {
+      const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const model = new ScriptedModel([textReply('retry')]);
+      const summarizer = new Summarizer(model);
+      if (phase === 'summary') {
+        const summarize = summarizer.summarize.bind(summarizer);
+        summarizer.summarize = async () => {
+          summarizer.summarize = summarize;
+          started.resolve();
+          await release.promise;
+          return 'cancelled summary';
+        };
+      } else {
+        const write = store.writeCompaction.bind(store);
+        store.writeCompaction = async (value) => {
+          started.resolve();
+          await release.promise;
+          await write(value);
+        };
+      }
+      const compactor = new Compactor({
+        store,
+        summarizer,
+        contextWindow: 4096,
+        keepRecentTokens: 1,
+      });
+      const controller = new AbortController();
+      const run = compactor.compactNow(controller.signal);
+      await started.promise;
+      const reason = new Error('cancel compaction');
+      controller.abort(reason);
+      try {
+        await assert.rejects(run, (e) => e === reason);
+        const retry = compactor.compactNow(signal());
+        if (phase === 'write') release.resolve();
+        assert.equal(await retry, phase === 'summary');
+        assert.equal((await store.readCompaction())?.summary, 'retry');
+        assert.equal(model.requests.length, 1);
+      } finally {
+        release.resolve();
+      }
+    });
+  }
 
   it('retries a failed compaction write without advancing the cached boundary', async () => {
     const store = new MemorySessionStore({ messages: [userMessage('one'), userMessage('two')] });
@@ -1357,4 +1456,181 @@ describe('Compactor', () => {
     assert.match(messageText(asked[0]!), /conversation-summary/);
     assert.equal(messageText(asked.at(-1)!), 'a new question');
   });
+});
+
+it('keeps the configured transcript store after the constructor options change', async () => {
+  const original = new MemorySessionStore();
+  const replacement = new MemorySessionStore();
+  const options = {
+    store: original,
+    agent: { limits: { maxTurns: 5 }, model: new ScriptedModel([textReply('ok')]) },
+  };
+  const h = new Harness(options);
+  options.store = replacement;
+  await h.prompt('private conversation');
+  assert.equal((await replacement.read()).length, 0);
+  assert.equal((await original.read()).length, 2);
+});
+
+it('does not strand a prompt when a message getter closes the harness', async () => {
+  const { h } = harness([]);
+  const pending = h.prompt({
+    role: 'user',
+    get content() {
+      h.close();
+      return userMessage('closed').content;
+    },
+  });
+  try {
+    assert.equal(h.pending, 0);
+    await assert.rejects(pending, { code: 'closed' });
+  } finally {
+    h.close();
+    await pending.catch(() => undefined);
+  }
+});
+
+it('keeps steering within its limit when copying a message queues another', async () => {
+  const queue = new SteerQueue({ maxQueued: 1 });
+  queue.open();
+  let nested: Promise<void> | undefined;
+  const outer = queue.push({
+    role: 'user',
+    get content() {
+      nested = queue.push(userMessage('first'));
+      return userMessage('second').content;
+    },
+  });
+  try {
+    assert.equal(queue.size, 1);
+    await assert.rejects(outer, { code: 'queue_full' });
+    assert.deepEqual((await queue.take()).map(messageText), ['first']);
+    await nested;
+  } finally {
+    queue.close();
+    await Promise.allSettled([outer, nested]);
+  }
+});
+
+it('withdraws steering by signal and immediately frees the slot in a running harness', async () => {
+  const { h } = harness([textReply('done')], { maxPending: 1 });
+  const run = h.prompt('start');
+  const controller = new AbortController();
+  const first = h.steer('withdrawn', controller.signal);
+  controller.abort(new Error('withdraw'));
+  const second = h.steer('replacement');
+  const settled = Promise.allSettled([first, second]);
+  await run;
+  const [a, b] = await settled;
+  assert.equal(a.status === 'rejected' && a.reason, controller.signal.reason);
+  assert.equal(b.status, 'fulfilled');
+});
+
+it('refuses session writes interrupted by disposal and rejects reads after close', async () => {
+  const store = new MemorySessionStore({ messages: [userMessage('first')] });
+  const failure = { code: 'closed' };
+  await assert.rejects(
+    store.appendOnce('id', {
+      role: 'user',
+      get content() {
+        store.close();
+        return userMessage('late').content;
+      },
+    }),
+    failure,
+  );
+  await store[Symbol.asyncDispose]();
+  await assert.rejects(store.read(), failure);
+  await assert.rejects(store.append(userMessage('later')), failure);
+  await assert.rejects(store.readCompaction(), failure);
+  await assert.rejects(
+    store.writeCompaction({ summary: 'summary', madeAt: 1, firstKept: 1, tokensBefore: 1 }),
+    failure,
+  );
+});
+
+it('rejects malformed restored or appended session messages before recording them', async () => {
+  const invalid = { role: 'tool', content: [] } as unknown as Message;
+  assert.throws(() => new MemorySessionStore({ messages: [invalid] }), { code: 'invalid_message' });
+  const store = new MemorySessionStore();
+  await assert.rejects(store.appendOnce('id', invalid), { code: 'invalid_message' });
+  await store.appendOnce('id', userMessage('retry'));
+  assert.deepEqual(await store.read(), [userMessage('retry')]);
+});
+
+it('uses the detached role when admitting a prompt and preserves it through persistence', async () => {
+  const { h, store } = harness([textReply('reply')]);
+  let reads = 0;
+  const message = {
+    get role(): 'user' {
+      return (++reads === 1 ? 'user' : 'assistant') as 'user';
+    },
+    content: userMessage('prompt').content,
+  };
+  await h.prompt(message);
+  assert.equal(reads, 1);
+  assert.equal((await store.read())[0]?.role, 'user');
+});
+
+it('keeps private message and compaction accessor errors out of public diagnostics', async () => {
+  const cause = new Error('private transcript detail');
+  const message = {
+    role: 'user' as const,
+    get content(): never {
+      throw cause;
+    },
+  };
+  const safe = (e: unknown): boolean =>
+    e instanceof TokenfoldError && e.cause === cause && !e.message.includes('private');
+  const { h, store } = harness([]);
+  await assert.rejects(async () => h.prompt(message), safe);
+  await assert.rejects(store.append(message), safe);
+  const queue = new SteerQueue({ maxQueued: 1 });
+  queue.open();
+  await assert.rejects(queue.push(message), safe);
+  await assert.rejects(
+    store.writeCompaction({
+      get summary(): never {
+        throw cause;
+      },
+      firstKept: 1,
+      madeAt: 1,
+      tokensBefore: 1,
+    }),
+    safe,
+  );
+});
+
+it('enforces a custom store restoration limit before reading entries or calling the model', async () => {
+  const store = new MemorySessionStore();
+  const rows = [userMessage('one'), userMessage('two')];
+  let reads = 0;
+  Object.defineProperty(rows, 0, {
+    get() {
+      reads++;
+      return userMessage('one');
+    },
+  });
+  store.read = async () => rows;
+  const { h, model } = harness([textReply('ok')], { store, maxRestoredMessages: 1 });
+  await assert.rejects(h.prompt('next'), { code: 'session_full' });
+  assert.equal(reads, 0);
+  assert.equal(model.requests.length, 0);
+});
+
+it('restores counted entries from custom stores and rejects bad historical messages', async () => {
+  const store = new MemorySessionStore();
+  const rows: Message[] = [userMessage('original')];
+  Object.defineProperty(rows, Symbol.iterator, {
+    value: function* () {
+      yield userMessage('different');
+    },
+  });
+  store.read = async () => rows;
+  const { h, model } = harness([textReply('ok')], { store, maxRestoredMessages: 1 });
+  await h.prompt('next');
+  assert.equal(messageText(model.requests[0]!.messages[0]!), 'original');
+  rows[0] = { role: 'tool', content: [] } as unknown as Message;
+  await assert.rejects(h.prompt('no'), { code: 'invalid_message' });
+  assert.equal(model.requests.length, 1);
 });

@@ -10,6 +10,10 @@ import {
   parseChallenge,
 } from '../src/oauth.ts';
 
+import { tokenStoreConformance } from '../src/testing.ts';
+
+for (const probe of tokenStoreConformance(() => new MemoryTokenStore())) it(probe.name, probe.run);
+
 const SERVER = 'https://mcp.example/mcp';
 const AS = 'https://auth.example';
 
@@ -252,6 +256,212 @@ describe('OAuthProvider', () => {
       fetch: fake.fetch,
       ...extra,
     });
+
+  for (const method of ['client_secret_basic', 'client_secret_post', 'none', 'private_key_jwt']) {
+    it(`uses only the advertised token authentication method (${method})`, async () => {
+      const fake = new FakeAuth();
+      const store = new MemoryTokenStore();
+      await store.set(
+        `${namespace}/client`,
+        JSON.stringify({ issuer: AS, client_id: 'sample', client_secret: 'fixture-secret' }),
+      );
+      const provider = create(fake, {
+        store,
+        fetch: async (url, init) => {
+          const response = await fake.fetch(url, init);
+          if (String(url) === `${AS}/.well-known/oauth-authorization-server`) {
+            return Response.json({
+              ...(await response.json()),
+              token_endpoint_auth_methods_supported: [method],
+            });
+          }
+          return response;
+        },
+      });
+      const state = (await provider.beginAuthorization()).searchParams.get('state')!;
+      const finish = provider.finishAuthorization('sample-code', state);
+      if (method === 'private_key_jwt') {
+        await assert.rejects(finish, { code: 'unsupported_client_auth' });
+        assert.equal(
+          fake.requests.some((r) => r.url === `${AS}/token`),
+          false,
+        );
+        return;
+      }
+      await finish;
+      const sent = fake.requests.find((r) => r.url === `${AS}/token`)!;
+      const form = new URLSearchParams(sent.body);
+      assert.equal(sent.headers.has('authorization'), method === 'client_secret_basic');
+      assert.equal(form.has('client_secret'), method === 'client_secret_post');
+      if (method !== 'client_secret_basic') assert.equal(form.get('client_id'), 'sample');
+    });
+  }
+
+  it('keeps the registered authentication method after restarting the provider', async () => {
+    const fake = new FakeAuth();
+    const store = new MemoryTokenStore();
+    const get: typeof fetch = async (url, init) => {
+      const response = await fake.fetch(url, init);
+      if (String(url) === `${AS}/register`)
+        return Response.json({
+          client_id: 'sample',
+          client_secret: 'fixture-secret',
+          token_endpoint_auth_method: 'none',
+        });
+      if (String(url).endsWith('/.well-known/oauth-authorization-server'))
+        return Response.json({
+          ...(await response.json()),
+          token_endpoint_auth_methods_supported: ['none', 'client_secret_basic'],
+        });
+      return response;
+    };
+    const state = (await create(fake, { store, fetch: get }).beginAuthorization()).searchParams.get(
+      'state',
+    )!;
+    await create(fake, { store, fetch: get }).finishAuthorization('sample-code', state);
+    const sent = fake.requests.find((r) => r.url === `${AS}/token`)!;
+    assert.equal(sent.headers.has('authorization'), false);
+    assert.equal(new URLSearchParams(sent.body).has('client_secret'), false);
+  });
+
+  it('form-encodes both Basic credentials before joining them', async () => {
+    const store = new MemoryTokenStore();
+    await store.set(
+      `${namespace}/client`,
+      JSON.stringify({ issuer: AS, client_id: 'client +', client_secret: 'é: ~!' }),
+    );
+    const fake = new FakeAuth();
+    const provider = create(fake, { store });
+    const state = (await provider.beginAuthorization()).searchParams.get('state')!;
+    await provider.finishAuthorization('sample-code', state);
+    const sent = fake.requests.find((r) => r.url === `${AS}/token`)!;
+    assert.equal(sent.headers.get('authorization'), `Basic ${btoa('client+%2B:%C3%A9%3A+%7E%21')}`);
+  });
+
+  it('withholds time-limited tokens while the clock is invalid', async () => {
+    const fake = new FakeAuth();
+    const store = new MemoryTokenStore();
+    await store.set(
+      tokensKey,
+      JSON.stringify({ issuer: AS, access_token: 'sample', expires_at: 100_000 }),
+    );
+    let now = NaN;
+    const provider = create(fake, { store, clock: { now: () => now, sleep: async () => {} } });
+    for (const invalid of [NaN, -Infinity, Infinity]) {
+      now = invalid;
+      assert.equal(await provider.token(), undefined);
+    }
+    now = 100;
+    assert.equal(await provider.token(), 'sample');
+  });
+
+  it('rejects a POST redirect while response body cleanup is still pending', async () => {
+    const fake = new FakeAuth();
+    const release = Promise.withResolvers<void>();
+    let cleaned = false;
+    const provider = create(fake, {
+      fetch: async (url, init) => {
+        if (String(url) === `${AS}/register`)
+          return new Response(
+            new ReadableStream({
+              cancel() {
+                cleaned = true;
+                return release.promise;
+              },
+            }),
+            { status: 307 },
+          );
+        return fake.fetch(url, init);
+      },
+    });
+    const rejected = assert.rejects(provider.beginAuthorization(), { code: 'redirect' });
+    try {
+      assert.equal(
+        await Promise.race([
+          rejected.then(() => true),
+          new Promise((r) => setTimeout(() => r(false), 30)),
+        ]),
+        true,
+      );
+      assert.equal(cleaned, true);
+      assert.equal(await provider.token(), undefined);
+    } finally {
+      release.resolve();
+      await rejected;
+    }
+  });
+
+  it('checks UTF-8 record sizes before parsing tokens and saving authorization state', async () => {
+    const fake = new FakeAuth();
+    const store = new MemoryTokenStore();
+    const raw = JSON.stringify({ issuer: AS, access_token: 'sample', scope: 'é😀' });
+    const bytes = new TextEncoder().encode(raw).length;
+    await store.set(tokensKey, raw);
+    assert.equal(await create(fake, { store, maxRecordBytes: bytes }).token(), 'sample');
+    const bounded = create(fake, { store, maxRecordBytes: bytes - 1 });
+    await assert.rejects(bounded.token(), { code: 'record_too_large' });
+    assert.equal(await store.get(tokensKey), raw);
+    await assert.rejects(bounded.beginAuthorization(), { code: 'record_too_large' });
+    assert.equal(await store.get(pendingKey), undefined);
+    assert.throws(() => create(fake, { maxRecordBytes: 0 }), RangeError);
+  });
+
+  it('applies configurable response limits to discovery and token exchange', async () => {
+    const fake = new FakeAuth();
+    await assert.rejects(
+      discoverAuthorization(SERVER, { fetch: fake.fetch, maxResponseBytes: 8 }),
+      { code: 'invalid_metadata' },
+    );
+    const get: typeof fetch = async (url, init) =>
+      String(url) === `${AS}/token`
+        ? Response.json({ access_token: 'x'.repeat(2000) })
+        : fake.fetch(url, init);
+    const provider = create(fake, { fetch: get, maxResponseBytes: 1000 });
+    const state = (await provider.beginAuthorization()).searchParams.get('state')!;
+    await assert.rejects(provider.finishAuthorization('sample-code', state), {
+      code: 'token_error',
+    });
+    assert.equal(await provider.token(), undefined);
+    assert.throws(() => create(fake, { maxResponseBytes: 0 }), RangeError);
+  });
+
+  it('can raise the default discovery response budget', async () => {
+    const fake = new FakeAuth();
+    const get: typeof fetch = async (url, init) => {
+      const response = await fake.fetch(url, init);
+      if (String(url) === `${AS}/.well-known/oauth-authorization-server`) {
+        return Response.json({ ...(await response.json()), description: 'x'.repeat(65_536) });
+      }
+      return response;
+    };
+    await assert.rejects(discoverAuthorization(SERVER, { fetch: get }), {
+      code: 'invalid_metadata',
+    });
+    assert.equal(
+      (await discoverAuthorization(SERVER, { fetch: get, maxResponseBytes: 70_000 }))
+        .authorizationServer,
+      AS,
+    );
+  });
+
+  it('attempts to remove tokens even when pending-state cleanup fails', async () => {
+    const fake = new FakeAuth();
+    const backing = new MemoryTokenStore();
+    await backing.set(tokensKey, JSON.stringify({ issuer: AS, access_token: 'sample' }));
+    const failure = new Error('pending cleanup unavailable');
+    const provider = create(fake, {
+      store: {
+        get: backing.get.bind(backing),
+        set: backing.set.bind(backing),
+        delete: async (key, signal) => {
+          if (key === pendingKey) throw failure;
+          return backing.delete(key, signal);
+        },
+      },
+    });
+    await assert.rejects(provider.signOut(), (error) => error === failure);
+    assert.equal(await provider.token(), undefined);
+  });
 
   it('isolates stored authorizations by account and MCP server', async () => {
     const fake = new FakeAuth();
@@ -808,4 +1018,41 @@ describe('OAuthProvider', () => {
       /HTTPS/,
     );
   });
+});
+
+it('enforces configurable token storage capacity and preserves values on cancellation', async () => {
+  const store = new MemoryTokenStore({ maxEntries: 1 });
+  await store.set('one', 'value');
+  await assert.rejects(store.set('two', 'other'), RangeError);
+  const stopped = AbortSignal.abort(new Error('cancel storage'));
+  for (const operation of [
+    () => store.get('one', stopped),
+    () => store.set('one', 'changed', stopped),
+    () => store.delete('one', stopped),
+  ])
+    await assert.rejects(operation(), (error) => error === stopped.reason);
+  assert.equal(await store.get('one'), 'value');
+});
+
+it('passes the caller signal to OAuth storage reads and sign-out', async () => {
+  const signals: (AbortSignal | undefined)[] = [];
+  const provider = new OAuthProvider({
+    serverUrl: SERVER,
+    redirectUri: 'https://app.example/return',
+    storageScope: 'test',
+    store: {
+      get: async (_key, signal) => {
+        signals.push(signal);
+        return undefined;
+      },
+      set: async () => {},
+      delete: async (_key, signal) => {
+        signals.push(signal);
+      },
+    },
+  });
+  const signal = new AbortController().signal;
+  await provider.token(signal);
+  await provider.signOut(signal);
+  assert.deepEqual(signals, [signal, signal, signal]);
 });

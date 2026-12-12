@@ -5,6 +5,7 @@ import { SchemaError } from './errors.ts';
 import { inspectSchema } from './inspector.ts';
 import { RegexCache } from './regex-cache.ts';
 import { schemaDraft } from './resolver.ts';
+import { snapshot } from './snapshot.ts';
 import type { Draft, FormatCheck, JsonSchema } from './types.ts';
 import { Validator } from './validator.ts';
 
@@ -38,6 +39,8 @@ export interface SchemaCompilerOptions {
   maxDepth?: number;
   /** Most distinct `pattern` regular expressions kept compiled. Defaults to 1,000. */
   maxPatterns?: number;
+  /** Maximum compact JSON bytes per root or external document registry. Defaults to 1 MiB. */
+  maxSchemaBytes?: number;
 }
 
 /**
@@ -57,6 +60,7 @@ export class SchemaCompiler {
   readonly maxDepth: number;
   readonly #formats: Readonly<Record<string, FormatCheck>> | undefined;
   readonly #documents: Readonly<Record<string, JsonSchema>>;
+  readonly #maxSchemaBytes: number;
   readonly #regexes: RegexCache;
 
   constructor(options: SchemaCompilerOptions = {}) {
@@ -72,20 +76,24 @@ export class SchemaCompiler {
     this.maxIssues = requireInteger(options.maxIssues ?? 20, 'maxIssues', { min: 1 });
     this.maxDepth = requireInteger(options.maxDepth ?? 64, 'maxDepth', { min: 1, max: 1024 });
     const maxPatterns = requireInteger(options.maxPatterns ?? 1000, 'maxPatterns', { min: 1 });
-    if (options.formats !== undefined) {
-      for (const [name, check] of Object.entries(options.formats)) {
+    const { formats, documents } = options;
+    this.#formats = formats === undefined ? undefined : { ...formats };
+    if (this.#formats !== undefined) {
+      for (const [name, check] of Object.entries(this.#formats)) {
         if (typeof check !== 'function') throw new TypeError(`formats.${name} must be a function.`);
       }
     }
-    this.#formats = options.formats;
-    this.#documents = { ...options.documents };
+    this.#maxSchemaBytes = requireInteger(options.maxSchemaBytes ?? 1_048_576, 'maxSchemaBytes', {
+      min: 1,
+    });
+    this.#documents = documents === undefined ? {} : snapshot(documents, this.#maxSchemaBytes);
     this.#regexes = new RegexCache(maxPatterns);
-    for (const [uri, document] of Object.entries(this.#documents)) {
+    for (const document of Object.values(this.#documents)) {
       try {
         inspectSchema(document, this);
       } catch (error) {
         if (error instanceof SchemaError) {
-          throw new SchemaError(`In document ${uri}: ${error.message}`, error.at, { cause: error });
+          throw new SchemaError('Invalid registered schema document', error.at, { cause: error });
         }
         throw error;
       }
@@ -98,11 +106,12 @@ export class SchemaCompiler {
    * read, never modified.
    */
   compile<const S extends JsonSchema>(schema: S): Validator<Static<S>> {
-    inspectSchema(schema, this);
+    const root = snapshot(schema, this.#maxSchemaBytes);
+    inspectSchema(root, this);
     let compiler: Compiler;
     try {
-      compiler = Compiler.for(schema, {
-        draft: schemaDraft(schema, this.draft),
+      compiler = Compiler.for(root, {
+        draft: schemaDraft(root, this.draft),
         formats: this.#formats,
         documents: this.#documents,
         rejectUnresolved: this.unresolvedRefs === 'reject',
@@ -117,6 +126,6 @@ export class SchemaCompiler {
       }
       throw new SchemaError('The schema could not be compiled', '', { cause: error });
     }
-    return new Validator<Static<S>>(schema, compiler, this.maxIssues);
+    return new Validator<Static<S>>(root, compiler, this.maxIssues);
   }
 }

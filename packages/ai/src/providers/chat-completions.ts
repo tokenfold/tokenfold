@@ -302,7 +302,7 @@ export class ChatCompletionsModel extends BaseModel {
     return new ProviderError(
       this.provider,
       retryable ? 'unavailable' : 'stream_error',
-      `${this.provider}: the stream reported an error${code ? ` (${code.slice(0, 64)})` : ''}.`,
+      `${this.provider}: the stream reported an error.`,
       { retryable },
     );
   }

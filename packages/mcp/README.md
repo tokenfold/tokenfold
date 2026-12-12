@@ -42,7 +42,7 @@ transparently, since the server didn't run the request it rejected.
 | `ping()` | Liveness check (`server/discover` on the modern revision, which has no ping) |
 | `onToolsChanged`, `onResourcesChanged`, `onPromptsChanged` | Called when the server says that list changed |
 | `onResourceUpdated(listener)` | Called with the URI of a watched resource that changed |
-| `close()` | Ends the session and any `listen` (also `await using`) |
+| `close(signal?)` | Ends listening and forwards cancellation to transport shutdown. The client waits up to `requestTimeoutMs`. The HTTP transport bounds its best-effort session DELETE with `closeTimeoutMs` (default 5,000 ms). Also supports `await using`. |
 
 ## Listening for changes
 
@@ -67,7 +67,8 @@ not delivered, so a client that reads first and listens after can miss one.
 
 `listen` runs until `close()`, its `signal`, or the server ending the subscription, and resolves
 with the reason. It resolves `unsupported` at once when the server has no stream. One `listen` runs
-at a time, and it watches at most 100 resources.
+at a time. Set `maxWatchedResources` on the client to change the default of 100 watched resources.
+`maxListeners` limits callbacks per notification kind and defaults to 64.
 
 - **2025 revisions:** the session's GET stream. Watched resources are subscribed with
   `resources/subscribe` each time the stream opens, and a dropped stream resumes with
@@ -88,6 +89,10 @@ code `redirect`. On 401 it gives the
 response body. `McpTransport` is a public interface, so a Node app can supply a stdio transport.
 Its `openStream` method is optional; without it, `listen` on the 2025 revisions resolves
 `unsupported`.
+
+The client validates incoming JSON-RPC messages from every transport before dispatch. `McpClient.maxReplyMessages` defaults to 10,000 per ordinary request, including intervening notifications. Long-lived subscriptions have a per-message byte limit and can receive notifications for their full lifetime. The client's `maxMessageBytes` defaults to its HTTP transport's configured limit, or 16 MiB for a custom transport. The same byte budget applies to outgoing tool and prompt arguments before any connection is opened.
+
+The transport validates bearer tokens before sending. It accepts JSON and SSE media types with optional parameters. Failed response-body reads use the `network` code. Request serialization failures use `protocol_error` and keep adapter exception text out of the message.
 
 ## What the model sees
 
@@ -117,7 +122,7 @@ withheld and why.
 
 ```ts
 const catalog = new ApprovalCatalog();
-for (const tool of await client.listTools()) catalog.approve('github', tool.name, await toolDigest(tool));
+for (const tool of await client.listTools(signal)) catalog.approve('github', tool.name, await toolDigest(tool, signal));
 const tools = await new McpToolset(client, { server: 'github', approval: catalog }).tools();
 ```
 
@@ -127,6 +132,14 @@ const tools = await new McpToolset(client, { server: 'github', approval: catalog
 metadata, then RFC 8414 or OpenID metadata, with issuer and HTTPS checks), dynamic client
 registration or a client ID metadata document, PKCE S256 through WebCrypto, and refresh. Your app
 owns the redirect, so it works in a browser, a CLI with a loopback server, or a Worker.
+
+Set `maxResponseBytes` on `discoverAuthorization` or `OAuthProvider` to change the 64 KiB limit
+per response. The provider also limits each serialized store record to `maxRecordBytes` UTF-8 bytes
+(default 256 KiB). Oversized records fail with `record_too_large`.
+
+The provider uses a token authentication method compatible with both registration and server
+metadata. A `none` request sends only the client ID as client identification. An incompatible
+registration fails with `unsupported_client_auth` before the token request.
 
 Registration and token requests never follow an HTTP redirect, because they carry codes and
 refresh tokens. A redirect answer fails with `OAuthError` code `redirect`.
@@ -144,7 +157,11 @@ Supply a stable account identifier from your app as `storageScope`. Providers ca
 `TokenStore` across accounts and MCP servers. Keep the same identifier across restarts. Users
 with records written before scoped storage must authorize again.
 
-Implement `TokenStore` over your own storage to keep tokens across restarts. Token errors carry the
+`MemoryTokenStore` accepts `maxEntries` (default 1,000). Store operations and `signOut(signal?)` accept an optional cancellation signal.
+
+`StaticTokenAuth.token(signal?)` also honors a cancelled request.
+
+Check custom stores with `tokenStoreConformance(create)` from `@tokenfold/mcp/testing`. Implement `TokenStore` over your own storage to keep tokens across restarts. Token errors carry the
 OAuth error code, never the server's description, which could echo input.
 
 ## Serving tools
@@ -164,8 +181,12 @@ const handler = new McpServerHandler({
 export default { fetch: handler.fetch }; // any Fetch-API server
 ```
 
-Each call's input goes through the tool's `parse` before it runs. A tool that throws returns an
-error result instead of failing the request. An authorizer that throws refuses the request.
+The handler caps each serialized tool result, including structured content, at `maxResultBytes` (default 16 MiB). Oversized results produce a generic tool error.
+
+Each call's input goes through the tool's `parse` before it runs. If parsing or execution throws,
+the client receives a generic tool error. Tools can return an explicit error result with a message
+suitable for the client. At `toolTimeoutMs` the handler signals cancellation and stops waiting.
+Tools must observe the signal to stop their own work. An authorizer that throws refuses the request.
 
 ## Testing a transport
 

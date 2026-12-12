@@ -5,12 +5,12 @@ import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import {
   type BudgetTracker,
   type EventDispatcher,
-  failureText,
   limitText,
   raceSignal,
   settleAfterStop,
   type Transcript,
 } from './support.ts';
+import { ToolInputError } from './tool-input-error.ts';
 import type { ToolRegistry } from './tools.ts';
 import type {
   Tool,
@@ -231,7 +231,7 @@ export class ToolExecutor {
       input = parse(call.arguments);
     } catch (error) {
       signal.throwIfAborted();
-      return this.#error(call, failureText(error, 'Invalid tool input.'));
+      return this.#error(call, ToolInputError.diagnostic(error, 'Invalid tool input.'));
     }
     const spent = budget.toolLimit();
     if (spent !== undefined) return this.#error(call, limitText(spent));
@@ -255,7 +255,7 @@ export class ToolExecutor {
         try {
           invocation = { ...invocation, input: parse(decision.input) };
         } catch (error) {
-          return this.#error(call, failureText(error, 'Invalid replacement input.'));
+          return this.#error(call, ToolInputError.diagnostic(error, 'Invalid replacement input.'));
         }
       }
     }
@@ -316,10 +316,10 @@ export class ToolExecutor {
         stopGraceMs,
       );
       result = normalize(output);
-    } catch (error) {
+    } catch {
       signal.throwIfAborted();
       result = {
-        content: [{ type: 'text', text: failureText(error, 'The tool failed.') }],
+        content: [{ type: 'text', text: 'The tool failed.' }],
         isError: true,
       };
     } finally {

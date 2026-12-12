@@ -92,7 +92,9 @@ Use `webSearchProviderConformance` from `@tokenfold/runtime/testing` to check an
 
 `Shell` is one method, `exec(command, { timeoutMs, maxOutputBytes, signal, onOutput })`. Not every
 runtime can run commands, so supply your own implementation over a sandbox, a container or
-`child_process`. `ShellTool` caps time and output and streams output as progress.
+`child_process`. `ShellTool` caps time and output and streams output as progress. Its optional `clock` controls the deadline. On expiry the tool signals the adapter and returns a timeout result even if the adapter is still running.
+
+`new MemoryShell([{ command: ["echo", "ok"], output: "ok", exitCode: 0 }])` returns fixture results for exact command strings or argument lists. Unknown commands exit with 127. Options `maxEntries` (1,000) and `maxChars` (65,536 per command and per output) bound the fixtures. Use `shellConformance(create, command)` from `/testing` with a successful command that outputs at least four ASCII bytes.
 
 ## Code mode
 
@@ -117,6 +119,8 @@ the script the same clock and random seed. The deadline uses the host clock.
 
 A tool with `traits.sequential` waits for earlier calls in the same script and finishes before
 later script calls can start. This also applies when the script submits calls concurrently.
+
+`ScriptToolDenialError` carries an explicit policy denial reason suitable for the script. Code mode uses it when the gate denies a call.
 
 `ScriptEngine` is the interface a sandbox implements. `@tokenfold/quickjs` provides one.
 The `/testing` entry exports `FakeScriptEngine`, which runs registered test functions. The tool passes its deadline clock to the engine. Use `scriptEngineConformance` from the same entry point to check seeded replay, deadline handling and cancellation. The fake keeps

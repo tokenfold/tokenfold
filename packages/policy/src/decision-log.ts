@@ -3,7 +3,10 @@ import {
   type Digest,
   isDigest,
   type Json,
+  raceAbort,
   requireInteger,
+  Semaphore,
+  safeCall,
   sha256,
 } from '@tokenfold/util';
 import { DecisionLogError } from './errors.ts';
@@ -17,37 +20,13 @@ export interface DecisionSink {
 /** The hash the first record of a chain points back to. */
 export const GENESIS: Digest = `sha256:${'0'.repeat(64)}` as Digest;
 
-/** Keeps records in memory, at most `max`; past that, appends fail rather than drop audit history. */
-export class MemoryDecisionSink implements DecisionSink {
-  readonly max: number;
-  readonly #records: DecisionRecord[] = [];
-
-  constructor(max = 10_000) {
-    this.max = requireInteger(max, 'max', { min: 1 });
-  }
-
-  async append(record: DecisionRecord, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    this.#checkCapacity();
-    const saved = structuredClone(record);
-    signal?.throwIfAborted();
-    this.#checkCapacity();
-    this.#records.push(saved);
-  }
-
-  #checkCapacity(): void {
-    if (this.#records.length >= this.max) {
-      throw new DecisionLogError('log_full', `The decision log holds at most ${this.max} records.`);
-    }
-  }
-
-  get records(): readonly DecisionRecord[] {
-    return structuredClone(this.#records);
-  }
-}
-
-async function hashOf(body: DecisionBody, seq: number, prevHash: Digest): Promise<Digest> {
-  return sha256(canonicalJson({ ...body, seq, prevHash } as unknown as Json));
+async function hashOf(
+  body: DecisionBody,
+  seq: number,
+  prevHash: Digest,
+  signal?: AbortSignal,
+): Promise<Digest> {
+  return sha256(canonicalJson({ ...body, seq, prevHash } as unknown as Json), signal);
 }
 
 type Checkpoint = Pick<DecisionRecord, 'seq' | 'hash'>;
@@ -72,11 +51,12 @@ function checkpoint(
 export class DecisionLog {
   readonly #sink: DecisionSink;
   #last: { seq: number; hash: Digest } | undefined;
-  #tail: Promise<unknown> = Promise.resolve();
+  readonly #writes: Semaphore;
 
   /** `last` continues an existing chain from its newest record. */
-  constructor(sink: DecisionSink, options: { last?: { seq: number; hash: Digest } } = {}) {
+  constructor(sink: DecisionSink, options: { last?: Checkpoint; maxWaiting?: number } = {}) {
     if (typeof sink?.append !== 'function') throw new TypeError('sink must be a DecisionSink.');
+    this.#writes = new Semaphore({ limit: 1, maxWaiting: options.maxWaiting ?? 10_000 });
     this.#sink = sink;
     if (options.last !== undefined) this.#last = checkpoint(options.last);
   }
@@ -85,7 +65,7 @@ export class DecisionLog {
   async append(body: DecisionBody, signal?: AbortSignal): Promise<DecisionRecord> {
     signal?.throwIfAborted();
     const snapshot = structuredClone(body);
-    const run = async (): Promise<DecisionRecord> => {
+    return this.#writes.run(async () => {
       signal?.throwIfAborted();
       const seq = (this.#last?.seq ?? 0) + 1;
       if (!Number.isSafeInteger(seq))
@@ -98,16 +78,13 @@ export class DecisionLog {
         ...snapshot,
         seq,
         prevHash,
-        hash: await hashOf(snapshot, seq, prevHash),
+        hash: await hashOf(snapshot, seq, prevHash, signal),
       };
       signal?.throwIfAborted();
       await this.#sink.append(structuredClone(record), signal);
       this.#last = { seq, hash: record.hash };
       return record;
-    };
-    const next = this.#tail.then(run, run);
-    this.#tail = next.catch(() => undefined);
-    return next;
+    }, signal);
   }
 
   /** The newest record's sequence number and hash, for continuing the chain elsewhere. */
@@ -121,8 +98,16 @@ export class DecisionLog {
    */
   static async verify(
     records: Iterable<DecisionRecord> | AsyncIterable<DecisionRecord>,
-    options: { last?: Checkpoint; expectedHead?: Checkpoint } = {},
+    options: {
+      last?: Checkpoint;
+      expectedHead?: Checkpoint;
+      signal?: AbortSignal;
+      maxRecords?: number;
+    } = {},
   ): Promise<{ ok: boolean; count: number; brokenAt?: number }> {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    const limit = requireInteger(options.maxRecords ?? 100_000, 'maxRecords');
     let count = 0;
     let previous =
       options.last === undefined ? { seq: 0, hash: GENESIS } : checkpoint(options.last);
@@ -133,18 +118,67 @@ export class DecisionLog {
     if (head && head.seq < previous.seq) throw new RangeError('expectedHead precedes last.');
     if (head?.seq === previous.seq && head.hash !== previous.hash)
       return { ok: false, count, brokenAt: previous.seq };
-    for await (const record of records) {
+    for await (const record of readRecords(records, signal)) {
+      if (count >= limit) throw new DecisionLogError('log_limit', 'Too many records to verify.');
       count++;
-      const { seq, prevHash, hash, ...body } = record;
+      const entry = readEntry(record);
+      if (entry === undefined) return { ok: false, count, brokenAt: previous.seq + 1 };
+      const { seq, prevHash, hash, body } = entry;
       if (head && (seq > head.seq || (seq === head.seq && hash !== head.hash)))
         return { ok: false, count, brokenAt: seq };
-      const linked =
-        Number.isSafeInteger(seq) && seq === previous.seq + 1 && prevHash === previous.hash;
-      const intact = linked && (await hashOf(body, seq, prevHash)) === hash;
+      const linked = seq === previous.seq + 1 && prevHash === previous.hash;
+      const intact = linked && (await hashOf(body, seq, prevHash, signal)) === hash;
       if (!intact) return { ok: false, count, brokenAt: seq };
       previous = { seq, hash };
     }
     if (head && previous.seq < head.seq) return { ok: false, count, brokenAt: previous.seq + 1 };
     return { ok: true, count };
+  }
+}
+
+function readEntry(
+  record: DecisionRecord,
+): { seq: number; prevHash: Digest; hash: Digest; body: DecisionBody } | undefined {
+  try {
+    const { seq, prevHash, hash, ...body } = record;
+    if (!Number.isSafeInteger(seq) || seq < 1) return undefined;
+    return { seq, prevHash, hash, body };
+  } catch {
+    return undefined;
+  }
+}
+
+async function* readRecords(
+  records: Iterable<DecisionRecord> | AsyncIterable<DecisionRecord>,
+  signal?: AbortSignal,
+): AsyncGenerator<DecisionRecord> {
+  let iterator: Iterator<DecisionRecord> | AsyncIterator<DecisionRecord> | undefined;
+  let done = false;
+  try {
+    iterator =
+      Symbol.asyncIterator in records
+        ? records[Symbol.asyncIterator]()
+        : records[Symbol.iterator]();
+    while (true) {
+      signal?.throwIfAborted();
+      const pending = Promise.resolve(iterator.next());
+      const next = await (signal ? raceAbort(pending, signal) : pending);
+      signal?.throwIfAborted();
+      if (next === null || typeof next !== 'object')
+        throw new TypeError('Expected an iterator result.');
+      const finished = next.done;
+      if (finished !== undefined && typeof finished !== 'boolean')
+        throw new TypeError('Expected a boolean iterator flag.');
+      if (finished) {
+        done = true;
+        return;
+      }
+      yield next.value;
+    }
+  } catch (cause) {
+    signal?.throwIfAborted();
+    throw new DecisionLogError('log_read_failed', 'The decision log reader failed.', { cause });
+  } finally {
+    if (!done) safeCall(() => iterator?.return?.(), []);
   }
 }

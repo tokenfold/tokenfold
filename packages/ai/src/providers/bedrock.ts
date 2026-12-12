@@ -5,7 +5,7 @@ import {
   type JsonObject,
   requireOneOf,
 } from '@tokenfold/util';
-import { EventStreamDecoder } from '../aws/event-stream.ts';
+import { DEFAULT_FRAME_BYTES, decodeFrames } from '../aws/event-stream.ts';
 import { type AwsCredentialsProvider, SigV4Signer } from '../aws/sigv4.ts';
 import { BaseModel, type BaseModelOptions, type ProviderRequest } from '../base-model.ts';
 import { wireCallId } from '../call-ids.ts';
@@ -110,10 +110,14 @@ export class BedrockModel extends BaseModel {
   readonly #apiKey: string | undefined;
   readonly #maxOutputTokens: number;
   readonly #cache: JsonObject | undefined;
-  readonly #events = new EventStreamDecoder();
+  readonly #maxFrameBytes: number;
 
   constructor(options: BedrockOptions) {
     super(options);
+    this.#maxFrameBytes = Math.min(
+      options.maxEventBytes ?? DEFAULT_FRAME_BYTES,
+      options.maxResponseBytes ?? Number.MAX_SAFE_INTEGER,
+    );
     const region = arnRegion(options.model) ?? options.region;
     if (region === undefined || !/^[a-z]{2}(-[a-z]+)+-\d$/.test(region)) {
       throw new TypeError('region must be an AWS region such as us-east-1.');
@@ -204,13 +208,18 @@ export class BedrockModel extends BaseModel {
     return { url: this.#url, headers, body };
   }
 
-  protected override async finalize(url: string, headers: Headers, body: string): Promise<Headers> {
+  protected override async finalize(
+    url: string,
+    headers: Headers,
+    body: string,
+    signal?: AbortSignal,
+  ): Promise<Headers> {
     if (this.#apiKey !== undefined) {
       const out = new Headers(headers);
       out.set('authorization', `Bearer ${this.#apiKey}`);
       return out;
     }
-    return this.#signer!.sign({ method: 'POST', url, headers, body });
+    return this.#signer!.sign({ method: 'POST', url, headers, body }, signal);
   }
 
   protected async *parse(
@@ -221,7 +230,7 @@ export class BedrockModel extends BaseModel {
     const decoder = new TextDecoder();
     let stop: string | undefined;
     let usage: Usage | undefined;
-    for await (const frame of this.#events.decode(body, request.signal)) {
+    for await (const frame of decodeFrames(body, this.#maxFrameBytes, request.signal)) {
       const messageType = frame.headers[':message-type'];
       if (messageType === 'exception') {
         const kind = String(frame.headers[':exception-type'] ?? '');
@@ -237,7 +246,7 @@ export class BedrockModel extends BaseModel {
         throw new ProviderError(
           this.provider,
           RETRYABLE.has(name) ? 'unavailable' : 'stream_error',
-          `${this.provider}: the stream reported an error${kind ? ` (${kind.slice(0, 64)})` : ''}.`,
+          `${this.provider}: the stream reported an error.`,
           { retryable: RETRYABLE.has(name) },
         );
       }

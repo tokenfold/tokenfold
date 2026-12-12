@@ -2,13 +2,15 @@ import { Glob, isJsonObject } from '@tokenfold/util';
 import { PolicyError } from './errors.ts';
 import type { Constraint, InputType, PolicyDocument, Rule } from './types.ts';
 
-export const LIMITS = {
+const limits = {
   rules: 1000,
   globsPerList: 100,
   constraintsPerRule: 50,
   valuesPerConstraint: 1000,
   idChars: 128,
 } as const;
+
+export const LIMITS: typeof limits = Object.freeze(limits);
 
 const INPUT_TYPES: ReadonlySet<string> = new Set(['string', 'path', 'int']);
 const EFFECTS: ReadonlySet<string> = new Set(['permit', 'forbid', 'escalate']);

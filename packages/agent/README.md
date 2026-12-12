@@ -52,7 +52,7 @@ messages, system text, signal, and checkpointer before asynchronous work begins.
   run one call at a time.
 - **Bad calls become results, not crashes.** An unknown tool, malformed arguments, input that fails
   the tool's schema, a spent budget, or a tool that throws all become error results the model reads
-  and can correct.
+  and can correct. Built-in schema diagnostics reach the model. Unexpected parser and tool exceptions produce generic error results. Tools can explicitly return a model-safe error result. End events report a generic run failure while the caller receives the original exception.
 - **Stopping is honest.** When the signal aborts, a running tool gets `stopGraceMs` to finish. Then
   the loop attempts to record a result for each unanswered call: "not run", or "may have partly taken
   effect". Text that had streamed is kept as an `interrupted` reply.
@@ -113,6 +113,8 @@ const agent = new Agent({ model, tools, limits, observers: [new WireObserver(buf
 return new SseCodec().response(buffer.subscribe(request.headers.get('last-event-id') ?? undefined, request.signal));
 ```
 
+ReplayBuffer defaults to 5,000 events, 2,000,000 bytes and 1,024 subscribers waiting for the next frame. Set `maxEvents`, `maxBytes` and `maxWaiters` to override these limits. Additional waits reject with `queue_full`. Closing or asynchronously disposing the buffer wakes waiting subscribers.
+
 A client that reconnects after older frames were dropped first receives a `gap` frame, so it knows
 to reload instead of silently missing events. `parseFrame` validates frames strictly and refuses
 unknown versions and event types.
@@ -121,3 +123,5 @@ unknown versions and event types.
 
 `@tokenfold/agent/testing` provides `RecordingObserver` and `checkpointerConformance(create)`, the
 checks every `Checkpointer` implementation should pass.
+
+`BaseTool.parameters` returns a copy of the schema used to validate input.

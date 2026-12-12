@@ -7,8 +7,7 @@ export {
   parseChallenge,
 } from './oauth/discovery.ts';
 export {
-  MemoryTokenStore,
   OAuthProvider,
   type OAuthProviderOptions,
-  type TokenStore,
 } from './oauth/provider.ts';
+export { MemoryTokenStore, type TokenStore } from './oauth/token-store.ts';

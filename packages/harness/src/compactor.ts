@@ -50,11 +50,14 @@ export interface CompactorOptions {
    */
   readonly clearToolResults?: false | { readonly minChars?: number };
   readonly retain?: Retainer;
+  /** Most distinct retained results considered, newest first. Defaults to 1,024. */
+  readonly maxRetainedKeys?: number;
+  /** Total characters of retained result text. Defaults to 65,536. */
+  readonly maxRetainedChars?: number;
   readonly estimator?: TokenEstimator;
   readonly onEvent?: (event: CompactionEvent) => void;
 }
 
-const MAX_RETAINED_CHARS = 64 * 1024;
 const MIN_WINDOW = 4096;
 
 /**
@@ -73,6 +76,8 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   readonly #summarizer: Summarizer;
   readonly #estimator: TokenEstimator;
   readonly #clearing: false | { readonly minChars: number };
+  readonly #maxRetainedChars: number;
+  readonly #maxRetainedKeys: number;
   readonly #retain: Retainer | undefined;
   readonly #overhead: number;
   readonly #onEvent: ((event: CompactionEvent) => void) | undefined;
@@ -111,6 +116,10 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
       options.clearToolResults === false
         ? false
         : { minChars: requireInteger(options.clearToolResults?.minChars ?? 2000, 'minChars') };
+    this.#maxRetainedChars = requireInteger(options.maxRetainedChars ?? 65_536, 'maxRetainedChars');
+    this.#maxRetainedKeys = requireInteger(options.maxRetainedKeys ?? 1024, 'maxRetainedKeys', {
+      min: 1,
+    });
     this.#retain = options.retain;
     this.#onEvent = options.onEvent;
   }
@@ -224,10 +233,12 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     signal: AbortSignal,
     focus?: string,
   ): Promise<boolean> {
-    return this.#writes.run(
+    // Cancellation releases the caller while an in-flight store write retains its slot.
+    const pending = this.#writes.run(
       () => this.#writeSummary(messages, tokensBefore, signal, focus),
       signal,
     );
+    return raceAbort(pending, signal);
   }
 
   async #writeSummary(
@@ -244,11 +255,14 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     }
     let summary: string;
     try {
-      summary = await this.#summarizer.summarize(
-        messages.slice(from, cut),
-        this.#compaction?.summary,
+      summary = await raceAbort(
+        this.#summarizer.summarize(
+          messages.slice(from, cut),
+          this.#compaction?.summary,
+          signal,
+          focus,
+        ),
         signal,
-        focus,
       );
     } catch {
       signal.throwIfAborted();
@@ -323,7 +337,10 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
 
   #retention(call: ToolCallPart, result: ToolMessage): ReturnType<Retainer> {
     try {
-      return this.#retain?.(call, result);
+      const retained = this.#retain?.(call, result);
+      if (retained === undefined) return undefined;
+      const { key, text } = retained;
+      return typeof key === 'string' && typeof text === 'string' ? { key, text } : undefined;
     } catch {
       return undefined;
     }
@@ -350,12 +367,14 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
       const result = call === undefined ? undefined : this.#retention(call, message);
       if (result === undefined) continue;
       kept.delete(result.key);
+      if (result.text.length > this.#maxRetainedChars) continue;
+      if (kept.size >= this.#maxRetainedKeys) kept.delete(kept.keys().next().value!);
       kept.set(result.key, result.text);
     }
     const chosen: string[] = [];
     let used = 0;
     for (const text of [...kept.values()].reverse()) {
-      if (used + text.length > MAX_RETAINED_CHARS) continue;
+      if (used + text.length > this.#maxRetainedChars) continue;
       chosen.unshift(text);
       used += text.length;
     }

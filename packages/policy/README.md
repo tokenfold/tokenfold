@@ -49,7 +49,7 @@ the `ruleIds` behind it and the policy's `digest`, which is the sha256 of its ca
 
 `decide` never throws: a bad request, an invalid input, a constraint that can't be evaluated, or an
 engine that throws all become denials with their own code (`invalid_request`, `path_traversal`,
-`evaluation_error`, `engine_error`). A `PolicyEngine` can replace the built-in `RuleEngine`, to plug
+`evaluation_error`, `engine_error`). `RuleEngine` reads the current document on every evaluation and caches up to 1,024 compiled glob patterns per instance. Set `maxPatterns` in its constructor to adjust that limit. A `PolicyEngine` can replace the built-in `RuleEngine`, to plug
 in Cedar for example.
 
 | Constraint | Holds when |
@@ -74,11 +74,12 @@ the decision log before returning:
 
 - **Escalations** go to the `PolicyApprover`, with `approvalTimeoutMs`. With no approver, or if it
   declines, throws or times out, the call is denied (`approval_unavailable`, `approval_declined`,
-  `approval_error`, `approval_timeout`).
+  `approval_error`, `approval_timeout`). The configured clock drives the deadline. A reply at or after the deadline cannot create a grant.
 - **Revocations** come from an optional `revoked()` source. They're checked again after an approval
-  wait, so a revocation made meanwhile still applies (`tool_revoked_during_approval`).
+  wait, so a revocation made meanwhile still applies (`tool_revoked_during_approval`). Each list accepts up to `maxRevocationPatterns` entries (default 100). An oversized or unreadable list produces `revocation_check_failed`.
 - **Grants:** an approval with `grant: { ttlMs }` approves the same agent, tool and principal for a
-  while. `grant: { once: true }` approves only this call.
+  while. If the clock cannot verify expiry, the enforcer skips the grant. An unavailable audit timestamp rejects the call with `audit_clock_failed` before the log is written.
+  `grant: { once: true }` approves only this call.
 - **Shadow mode** (`mode: 'shadow'`) allows every call but records what the policy would have done.
   It never asks the approver: an escalation is recorded as `shadow:approval_required`.
   A `shadow` candidate policy can be evaluated beside the real one, with its decision recorded for
@@ -91,16 +92,34 @@ sequence number and the previous hash. `DecisionLog.verify(records)` checks cont
 sequence 1 and recomputes each hash. To verify a later segment, pass `{ last: checkpoint }` with
 the trusted sequence number and hash immediately preceding that segment.
 
+Verification accepts a cancellation `signal` and a `maxRecords` limit (default 100,000). A longer input rejects with `log_limit`. Invalid iterator results and reader exceptions reject with `log_read_failed`. An unreadable row or a row without a valid sequence number reports the expected sequence in `brokenAt`.
+
+Set `maxWaiting` on the log to limit queued appends (default 10,000). A full queue rejects with `queue_full`. A queued append releases its slot when its signal aborts.
+
 To detect a missing tail, pass `expectedHead` with the final sequence number and hash saved
 independently of the records being checked. A short segment reports the first missing sequence in
 `brokenAt`. An extra record or mismatched final hash also fails verification. For a trusted empty
 log, use `{ seq: 0, hash: GENESIS }`.
+
+The testing entry point also exports `policyEngineConformance(() => engine)` for rule precedence and default denial, and `policyApproverConformance(() => approver)` for cancellation.
+
+Run `decisionSinkConformance` from `@tokenfold/policy/testing` against a fresh sink for each case.
+Supply a reader for the stored records so the suite can check persistence, append order and cancellation.
+
+```ts
+for (const check of decisionSinkConformance(() => {
+  const sink = new MemoryDecisionSink();
+  return { sink, read: () => sink.records };
+})) await check.run();
+```
 
 A `DecisionSink` must not resolve `append` until the record is durable. If it fails, the call is
 rejected and the chain is unchanged, so `EnforcerToolPolicy` stops the run rather than act
 without a record.
 
 ## Replay
+
+Replay accepts an optional `{ maxRecords }` second argument (default 100,000). It throws `log_limit` if another record is present.
 
 `new PolicyReplayer(candidate).replay(records)` evaluates the declared inputs retained by the
 original policy. The report lists outcome changes in `changed`. If validation discarded the
@@ -110,3 +129,5 @@ original inputs, the record's sequence number appears in `unreplayable` and coun
 Older records have no `requestValid` marker. Replay conservatively skips denials with code
 `invalid_input`, `invalid_request`, or `path_traversal`, including custom engines that reused
 those codes.
+
+`Policy.create(document, { signal })` checks cancellation before parsing and during hashing. Direct calls to `DenyAllApprover.approve(request?, signal?)` honor cancellation too.

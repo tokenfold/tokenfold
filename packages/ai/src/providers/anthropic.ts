@@ -312,7 +312,7 @@ export class AnthropicModel extends BaseModel {
     return new ProviderError(
       this.provider,
       retryable ? 'unavailable' : 'stream_error',
-      `${this.provider}: the stream reported an error${kind ? ` (${kind.slice(0, 64)})` : ''}.`,
+      `${this.provider}: the stream reported an error.`,
       { retryable },
     );
   }

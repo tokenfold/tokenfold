@@ -153,10 +153,8 @@ export class Span {
    * hold user data.
    */
   recordError(error: unknown): this {
-    const type = error instanceof Error ? error.name : typeof error;
-    this.addEvent('exception', { 'exception.type': type });
-    this.setAttribute('error.type', type);
-    return this.setStatus({ code: 'error' });
+    recordErrorType(this, errorType(error));
+    return this;
   }
 
   /** Ends the span. Only the first call counts. */
@@ -183,3 +181,30 @@ export class Span {
 }
 
 type AttributeValueOrUndefined = Attributes[string];
+
+export function errorType(error: unknown): string {
+  try {
+    if (!(error instanceof Error)) return typeof error;
+    for (const type of [
+      TypeError,
+      RangeError,
+      ReferenceError,
+      SyntaxError,
+      URIError,
+      EvalError,
+      AggregateError,
+      DOMException,
+    ]) {
+      if (error instanceof type) return type.name;
+    }
+    return 'Error';
+  } catch {
+    return 'Error';
+  }
+}
+
+export function recordErrorType(span: Span, type: string): void {
+  span.addEvent('exception', { 'exception.type': type });
+  span.setAttribute('error.type', type);
+  span.setStatus({ code: 'error' });
+}

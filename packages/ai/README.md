@@ -50,6 +50,8 @@ When a request has a `cacheKey`, it is sent as `x-session-affinity`. That routes
 the same Workers AI instance, so the prompt cache is reused. Set `sessionAffinity: false` to turn
 this off.
 
+All HTTP providers accept `maxResponseBytes` (default 64 MiB) for the successful response stream. Exceeding it raises a non-retryable `ProviderError` with code `response_too_large`. The separate `maxErrorBodyBytes` option controls how many bytes of a failed HTTP response are used for classification (default 16 KiB). Set it to zero to classify from HTTP status and headers alone.
+
 ## Other providers
 
 | Import | Class | Credentials | Notes |
@@ -70,7 +72,9 @@ const bedrock = new BedrockModel({
 });
 ```
 
-Bedrock signs with WebCrypto, so it runs on every runtime without the AWS SDK.
+Bedrock applies `maxEventBytes` to each complete binary frame, including its headers and checksums. Its default frame limit is 16 MiB.
+
+Bedrock passes the model request signal to its credentials provider and to the protected `BaseModel.finalize` hook. Direct callers can pass a signal to `signer.sign(request, signal?)`. Bedrock signs with WebCrypto, so it runs on every runtime without the AWS SDK.
 
 ## Strict tool sampling
 
@@ -126,7 +130,7 @@ provider's `Retry-After`. `TimeoutModel` accepts an optional `clock` for testing
 A timeout aborts the provider request and rejects the pending read even if the provider is still
 cleaning up. The first-event deadline includes provider stream setup. An empty stream is a
 retryable incomplete reply. Ending a retry or fallback stream early aborts the selected
-provider attempt. Provider payload hooks receive the request signal as their second argument.
+provider attempt. Provider payload hooks receive the request signal as their second argument. If a hook throws or rejects, the request stops before fetch with a `payload_error`. SigV4 credential acquisition and validation failures raise `invalid_credentials`. Both errors carry the cause and use a generic public message. If a retry jitter callback fails or returns a value outside [0, 1), the retry uses the capped backoff delay.
 
 ## Errors
 

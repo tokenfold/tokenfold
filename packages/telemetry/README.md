@@ -30,7 +30,7 @@ ctx.waitUntil(tracer.flush()); // or await it
 runtime. `startActiveSpan` runs a function inside a span, ends it when the function settles, and
 marks it failed when it throws.
 
-`span.recordError(error)` records the error's type, never its message, which can hold user data.
+`span.recordError(error)` records the built-in error class, using `Error` for other Error instances and `typeof` for other thrown values, without reading instance-supplied names or messages.
 
 `tracer.extract(headers)` reads W3C `traceparent` and `tracestate`. `tracer.inject(span)` writes
 them, so traces cross services. Malformed headers are ignored rather than trusted.

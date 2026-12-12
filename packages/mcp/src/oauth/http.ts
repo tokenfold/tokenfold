@@ -3,7 +3,7 @@ import { raceAbort, readChunks, TokenfoldError } from '@tokenfold/util';
 /** An OAuth failure. The message never carries a token, a secret or a response body. */
 export class OAuthError extends TokenfoldError {}
 
-const MAX_RESPONSE_BYTES = 64 * 1024;
+export const DEFAULT_RESPONSE_BYTES: number = 64 * 1024;
 
 export async function fetchOAuth(
   get: typeof fetch,
@@ -30,14 +30,18 @@ export async function fetchOAuth(
   }
 }
 
-export async function readJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+export async function readJson(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
   if (!response.body) return undefined;
   let bytes = 0;
   let text = '';
   const decoder = new TextDecoder();
   for await (const chunk of readChunks(response.body, signal)) {
     bytes += chunk.length;
-    if (bytes > MAX_RESPONSE_BYTES) return undefined;
+    if (bytes > maxBytes) return undefined;
     text += decoder.decode(chunk, { stream: true });
   }
   return parseJson(text + decoder.decode());

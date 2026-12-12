@@ -21,6 +21,7 @@ import {
 } from '@tokenfold/util';
 import { integerOptions, requireMethods } from './options.ts';
 import type { ScriptEngine, ScriptHost } from './script-engine.ts';
+import { ScriptToolDenialError } from './script-tool-denial-error.ts';
 import { renderToolDeclarations } from './tool-declarations.ts';
 
 export interface CodemodeToolOptions {
@@ -243,7 +244,7 @@ export class CodemodeTool extends BaseTool<Input> {
       checkActive(signal);
       if (!decision.allow) {
         if (decision.stop === true) stop();
-        throw new Error(decision.reason);
+        throw new ScriptToolDenialError(decision.reason);
       }
       if (decision.input !== undefined) input = parse(decision.input);
     }

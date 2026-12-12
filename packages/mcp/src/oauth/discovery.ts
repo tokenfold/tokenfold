@@ -1,6 +1,6 @@
-import { isJsonObject, type JsonObject } from '@tokenfold/util';
+import { isJsonObject, type JsonObject, requireInteger } from '@tokenfold/util';
 import { checkEndpoint } from '../transport.ts';
-import { fetchOAuth, OAuthError, readJson } from './http.ts';
+import { DEFAULT_RESPONSE_BYTES, fetchOAuth, OAuthError, readJson } from './http.ts';
 
 export { OAuthError };
 
@@ -53,8 +53,15 @@ export async function discoverAuthorization(
     fetch?: typeof fetch;
     signal?: AbortSignal | undefined;
     resourceMetadataUrl?: string | URL | undefined;
+    /** Maximum bytes per discovery response. Defaults to 64 KiB. */
+    maxResponseBytes?: number;
   } = {},
 ): Promise<AuthorizationInfo> {
+  const maxBytes = requireInteger(
+    options.maxResponseBytes ?? DEFAULT_RESPONSE_BYTES,
+    'maxResponseBytes',
+    { min: 1 },
+  );
   const server = checkEndpoint(serverUrl, 'serverUrl');
   const get = options.fetch ?? ((input, init) => fetch(input, init));
   const path = server.pathname.replace(/\/$/, '');
@@ -67,7 +74,7 @@ export async function discoverAuthorization(
         ];
   let resource: ProtectedResourceMetadata | undefined;
   for (const url of resourceCandidates) {
-    const value = await fetchJson(get, url, options.signal);
+    const value = await fetchJson(get, url, maxBytes, options.signal);
     if (value === undefined) continue;
     if (
       !isJsonObject(value) ||
@@ -81,7 +88,7 @@ export async function discoverAuthorization(
   }
   if (resource !== undefined) checkResource(server, resource.resource);
   const issuer = resource?.authorization_servers?.[0] ?? server.origin;
-  const metadata = await discoverServerMetadata(issuer, get, options.signal);
+  const metadata = await discoverServerMetadata(issuer, get, maxBytes, options.signal);
   return {
     resource: resource?.resource,
     scopesSupported: [...(resource?.scopes_supported ?? metadata.scopes_supported ?? [])],
@@ -93,6 +100,7 @@ export async function discoverAuthorization(
 async function discoverServerMetadata(
   issuer: string,
   get: typeof fetch,
+  maxBytes: number,
   signal: AbortSignal | undefined,
 ): Promise<AuthorizationServerMetadata> {
   const base = checkEndpoint(issuer, 'authorization server');
@@ -103,7 +111,7 @@ async function discoverServerMetadata(
     ...(path === '' ? [] : [new URL(`${path}/.well-known/openid-configuration`, base.origin)]),
   ];
   for (const url of candidates) {
-    const value = await fetchJson(get, url, signal);
+    const value = await fetchJson(get, url, maxBytes, signal);
     if (value === undefined) continue;
     if (
       !isJsonObject(value) ||
@@ -160,6 +168,7 @@ function checkResource(server: URL, resource: string): void {
 async function fetchJson(
   get: typeof fetch,
   url: URL,
+  maxBytes: number,
   signal: AbortSignal | undefined,
 ): Promise<unknown> {
   const response = await fetchOAuth(get, url, {
@@ -175,7 +184,7 @@ async function fetchJson(
       `Authorization metadata answered HTTP ${response.status}.`,
     );
   }
-  const value = await readJson(response, signal);
+  const value = await readJson(response, maxBytes, signal);
   if (value === undefined)
     throw new OAuthError('invalid_metadata', 'The metadata document is invalid or too large.');
   return value;

@@ -73,7 +73,15 @@ describe('QuickJsEngine', () => {
        return { x, y, z, caught };`,
       h,
     );
-    assert.deepEqual(result, { x: 5, y: 6, z: 20, caught: 'the tool broke' });
+    assert.deepEqual(result, { x: 5, y: 6, z: 20, caught: 'The tool call failed.' });
+  });
+
+  it('continues when the host print observer throws', async () => {
+    const h = host();
+    h.print = () => {
+      throw new Error('private observer failure');
+    };
+    assert.equal(await run('print(1); return 2', h), 2);
   });
 
   it('keeps tools named call and print separate from the script helpers', async () => {
@@ -265,7 +273,10 @@ describe('QuickJsEngine', () => {
         },
       }),
     });
-    await assert.rejects(run('return await tools.result();', h), /value unavailable/);
+    await assert.rejects(
+      run('return await tools.result();', h),
+      /The tool result could not be serialized/,
+    );
   });
 
   it('recognizes an idle script after a host call throws synchronously', async () => {

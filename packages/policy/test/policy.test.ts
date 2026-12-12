@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import {
+  decisionSinkConformance,
+  policyApproverConformance,
+  policyEngineConformance,
+} from '@tokenfold/policy/testing';
 import { ManualClock } from '@tokenfold/util';
 import {
   canonicalPath,
@@ -16,6 +21,7 @@ import {
   type PolicyDocument,
   PolicyError,
   PolicyReplayer,
+  RuleEngine,
 } from '../src/index.ts';
 
 const signal = (): AbortSignal => new AbortController().signal;
@@ -386,6 +392,106 @@ describe('DecisionLog', () => {
     finalCode: 'permitted',
   });
 
+  it('bounds verification and closes a pending reader on cancellation', async () => {
+    const log = new DecisionLog(new MemoryDecisionSink());
+    const rows = [await log.append(body(1)), await log.append(body(2))];
+    await assert.rejects(DecisionLog.verify(rows, { maxRecords: 1 }), { code: 'log_limit' });
+    const controller = new AbortController();
+    const release = Promise.withResolvers<IteratorResult<DecisionRecord>>();
+    let closed = false;
+    const pending = DecisionLog.verify(
+      {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => release.promise,
+            return: async () => {
+              closed = true;
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      },
+      { signal: controller.signal },
+    );
+    controller.abort();
+    try {
+      await assert.rejects(pending, (error) => error === controller.signal.reason);
+      assert.equal(closed, true);
+    } finally {
+      release.resolve({ done: true, value: undefined });
+    }
+  });
+
+  it('refuses malformed verification iterator results and sanitizes reader failures', async () => {
+    const cause = new Error('private storage detail');
+    for (const next of [
+      () => ({ done: 'false' }),
+      () => null,
+      () => {
+        throw cause;
+      },
+    ]) {
+      let closed = false;
+      const rows = {
+        [Symbol.iterator]() {
+          return {
+            next,
+            return() {
+              closed = true;
+              return { done: true };
+            },
+          };
+        },
+      };
+      await assert.rejects(
+        DecisionLog.verify(rows as never),
+        (e) =>
+          e instanceof Error &&
+          'code' in e &&
+          e.code === 'log_read_failed' &&
+          !e.message.includes('private'),
+      );
+      assert.equal(closed, true);
+    }
+  });
+
+  it('reports the expected position for unreadable or nonnumeric audit records', async () => {
+    const log = new DecisionLog(new MemoryDecisionSink());
+    const first = await log.append(body(1));
+    for (const invalid of [
+      null,
+      { seq: 'private sequence' },
+      {
+        get seq() {
+          throw new Error('private field');
+        },
+      },
+    ]) {
+      assert.deepEqual(await DecisionLog.verify([first, invalid as never]), {
+        ok: false,
+        count: 2,
+        brokenAt: 2,
+      });
+    }
+  });
+
+  it('bounds queued appends and reuses the slot of a cancelled waiter', async () => {
+    const release = Promise.withResolvers<void>();
+    const log = new DecisionLog({ append: () => release.promise }, { maxWaiting: 1 });
+    const first = log.append(body(1));
+    const controller = new AbortController();
+    const queued = log.append(body(2), controller.signal);
+    const excess = log.append(body(3));
+    controller.abort();
+    const rejected = assert.rejects(queued, (error) => error === controller.signal.reason);
+    const accepted = log.append(body(4));
+    release.resolve();
+    await rejected;
+    await assert.rejects(excess, { code: 'queue_full' });
+    assert.equal((await first).seq, 1);
+    assert.equal((await accepted).seq, 2);
+  });
+
   it('isolates committed decisions and the chain head from the sink’s working record', async () => {
     const persisted: DecisionRecord[] = [];
     const log = new DecisionLog({
@@ -749,6 +855,8 @@ describe('Enforcer', () => {
       { reason: 4 },
       { args: [] },
       { grant: { once: 'yes' } },
+      { grant: new Map() },
+      { grant: new Date() },
     ]) {
       const { enforcer, sink } = await setup({
         approver: {
@@ -788,6 +896,47 @@ describe('Enforcer', () => {
       at: 1,
       reason: 'ok',
     });
+  });
+
+  it('uses indexed revocations and refuses oversized lists before reading entries', async () => {
+    const tools = ['fs_read'];
+    Object.defineProperty(tools, Symbol.iterator, { value: function* () {} });
+    const { enforcer } = await setup({ revoked: () => ({ tools }), maxRevocationPatterns: 1 });
+    assert.equal((await enforcer.enforce(req('fs_read'))).code, 'tool_revoked');
+    tools.push('pay');
+    Object.defineProperty(tools, 0, {
+      get() {
+        assert.fail('oversized list was read');
+      },
+    });
+    assert.equal((await enforcer.enforce(req('fs_read'))).code, 'revocation_check_failed');
+    await assert.rejects(setup({ maxRevocationPatterns: -1 }), RangeError);
+  });
+
+  it('refuses late approvals before caching and releases the deadline timer', async () => {
+    const clock = new ManualClock();
+    let calls = 0;
+    const { enforcer } = await setup({
+      clock,
+      approvalTimeoutMs: 5,
+      approver: {
+        approve: async () => {
+          if (++calls === 1) clock.advance(6);
+          return {
+            approved: true,
+            approver: 'reviewer',
+            reason: 'ok',
+            at: clock.now(),
+            grant: { ttlMs: 100 },
+          };
+        },
+      },
+    });
+    const late = await enforcer.enforce(payment);
+    assert.deepEqual([late.allowed, late.code], [false, 'approval_timeout']);
+    assert.equal((await enforcer.enforce(payment)).code, 'approved');
+    assert.equal(calls, 2);
+    assert.equal(clock.pending, 0);
   });
 
   it('rechecks revocations after an approval wait', async () => {
@@ -938,6 +1087,96 @@ describe('Enforcer', () => {
     assert.equal(calls, 4);
   });
 
+  it('asks again when the clock cannot verify a cached grant', async () => {
+    let invalidReading = false;
+    let approvals = 0;
+    const { enforcer } = await setup({
+      clock: {
+        now: () => {
+          if (!invalidReading) return 100;
+          invalidReading = false;
+          return -Infinity;
+        },
+        sleep: async () => {},
+      },
+      approver: {
+        approve: async () => ({
+          approved: ++approvals === 1,
+          approver: 'reviewer',
+          reason: 'decision',
+          at: 100,
+          ...(approvals === 1 ? { grant: { ttlMs: 500 } } : {}),
+        }),
+      },
+    });
+    assert.equal((await enforcer.enforce(payment)).allowed, true);
+    invalidReading = true;
+    assert.equal((await enforcer.enforce(payment)).allowed, false);
+    assert.equal(approvals, 2);
+  });
+
+  it('rejects an unavailable audit timestamp without exposing the clock diagnostic', async () => {
+    const cause = new Error('private clock diagnostic');
+    const { enforcer, sink } = await setup({
+      clock: {
+        now() {
+          throw cause;
+        },
+        sleep: async () => {},
+      },
+    });
+    await assert.rejects(
+      enforcer.enforce(req('read')),
+      (e) =>
+        e instanceof Error &&
+        'code' in e &&
+        e.code === 'audit_clock_failed' &&
+        e.cause === cause &&
+        !e.message.includes('private'),
+    );
+    assert.equal(sink.records.length, 0);
+  });
+
+  it('skips caching when the clock fails after the approval is logged', async () => {
+    const clock = new ManualClock(100);
+    let fail = false;
+    let approvals = 0;
+    const sink = new MemoryDecisionSink();
+    const { enforcer } = await setup({
+      clock: {
+        now() {
+          if (fail) {
+            fail = false;
+            throw new Error('private storage clock');
+          }
+          return clock.now();
+        },
+        sleep: clock.sleep.bind(clock),
+      },
+      log: new DecisionLog({
+        async append(record, signal) {
+          await sink.append(record, signal);
+          fail = true;
+        },
+      }),
+      approver: {
+        async approve() {
+          approvals++;
+          return {
+            approved: true,
+            approver: 'reviewer',
+            reason: 'ok',
+            at: 100,
+            grant: { ttlMs: 300 },
+          };
+        },
+      },
+    });
+    for (let i = 0; i < 2; i++) assert.equal((await enforcer.enforce(payment)).code, 'approved');
+    assert.equal(approvals, 2);
+    assert.equal(sink.records.length, 2);
+  });
+
   it('asks again when the decision log rejects the original grant', async () => {
     let writes = 0;
     let approvals = 0;
@@ -995,6 +1234,26 @@ describe('Enforcer', () => {
 });
 
 describe('PolicyReplayer', () => {
+  it('stops replay at the record limit and closes the reader', async () => {
+    const policy = await Policy.create(doc([]));
+    const sink = new MemoryDecisionSink();
+    await new Enforcer({ policy, log: new DecisionLog(sink) }).enforce(req('pay'));
+    const replay = new PolicyReplayer(policy);
+    assert.equal(replay.replay(sink.records, { maxRecords: 1 }).total, 1);
+    let closed = false;
+    function* rows() {
+      try {
+        yield* sink.records;
+        yield* sink.records;
+      } finally {
+        closed = true;
+      }
+    }
+    assert.throws(() => replay.replay(rows(), { maxRecords: 1 }), { code: 'log_limit' });
+    assert.ok(closed);
+    assert.throws(() => replay.replay([], { maxRecords: -1 }), RangeError);
+  });
+
   it('reports discarded inputs separately for new and legacy decisions', async () => {
     const policy = await Policy.create(doc([{ id: 'pay', effect: 'permit', tools: ['pay'] }]));
     const sink = new MemoryDecisionSink();
@@ -1185,4 +1444,49 @@ describe('EnforcerToolPolicy', () => {
       /disk full/,
     );
   });
+});
+
+it('honors cancellation during policy creation and direct default approval', async () => {
+  const signal = AbortSignal.abort(new Error('cancel'));
+  await assert.rejects(Policy.create(doc([]), { signal }), (e) => e === signal.reason);
+  await assert.rejects(
+    new DenyAllApprover().approve(undefined, signal),
+    (e) => e === signal.reason,
+  );
+});
+
+describe('MemoryDecisionSink conformance', () => {
+  for (const probe of decisionSinkConformance(() => {
+    const sink = new MemoryDecisionSink();
+    return { sink, read: () => sink.records };
+  }))
+    it(probe.name, () => probe.run());
+});
+
+it('honors current revocations when the same document is evaluated again', () => {
+  const revoked: string[] = [];
+  const document = doc([{ id: 'allow', effect: 'permit', tools: ['lookup'] }], {
+    revoked: { tools: revoked },
+  });
+  const engine = new RuleEngine();
+  assert.equal(engine.evaluate(document, req('lookup')).outcome, 'allow');
+  revoked.push('lookup');
+  assert.equal(engine.evaluate(document, req('lookup')).code, 'tool_revoked');
+});
+
+it('validates the pattern cache limit and preserves decisions through eviction', () => {
+  assert.throws(() => new RuleEngine({ maxPatterns: 0 }), RangeError);
+  const engine = new RuleEngine({ maxPatterns: 1 });
+  const document = doc([{ id: 'permit', effect: 'permit', tools: ['lookup', 'report'] }]);
+  for (const tool of ['lookup', 'report', 'lookup']) {
+    assert.equal(engine.evaluate(document, req(tool)).outcome, 'allow');
+  }
+});
+
+describe('built-in policy engine and approver conformance', () => {
+  for (const probe of [
+    ...policyEngineConformance(() => new RuleEngine()),
+    ...policyApproverConformance(() => new DenyAllApprover()),
+  ])
+    it(probe.name, () => probe.run());
 });

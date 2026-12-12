@@ -1,15 +1,18 @@
 import { TokenfoldError } from './error.ts';
+import { raceAbort } from './race-abort.ts';
 
 /** A SHA-256 digest in the form `sha256:<64 lowercase hex digits>`. */
 export type Digest = string & { readonly __brand: 'Digest' };
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-const encoder = new TextEncoder();
 
 /** Hashes text (as UTF-8) or bytes with SHA-256 through WebCrypto. */
-export async function sha256(data: string | Uint8Array): Promise<Digest> {
-  const bytes = typeof data === 'string' ? encoder.encode(data) : data;
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
+export async function sha256(data: string | Uint8Array, signal?: AbortSignal): Promise<Digest> {
+  signal?.throwIfAborted();
+  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const pending = crypto.subtle.digest('SHA-256', bytes as BufferSource);
+  const hash = new Uint8Array(await (signal ? raceAbort(pending, signal) : pending));
+  signal?.throwIfAborted();
   let hex = '';
   for (const byte of hash) hex += byte.toString(16).padStart(2, '0');
   return `sha256:${hex}` as Digest;

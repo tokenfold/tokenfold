@@ -37,6 +37,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm test
+      - run: pnpm exec playwright-core install --with-deps firefox webkit
       # Builds and packs every package and runs the smoke checks on the packed output.
       - run: pnpm test:dist
       - run: pnpm -r --filter './packages/*' publish --no-git-checks

@@ -114,7 +114,14 @@ export class RetryingModel implements Model {
   #delay(attempt: number, error: ProviderError): number {
     if (error.retryAfterMs !== undefined) return Math.min(error.retryAfterMs, this.maxDelayMs);
     const backoff = Math.min(this.baseDelayMs * 2 ** attempt, this.maxDelayMs);
-    return Math.round(backoff * (0.5 + this.#random() / 2));
+    try {
+      const jitter = this.#random();
+      if (Number.isFinite(jitter) && jitter >= 0 && jitter < 1)
+        return Math.round(backoff * (0.5 + jitter / 2));
+    } catch {
+      // A jitter source is optional to the retry.
+    }
+    return backoff;
   }
 }
 

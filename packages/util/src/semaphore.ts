@@ -12,7 +12,8 @@ export class Semaphore {
   readonly limit: number;
   readonly maxWaiting: number;
   #running = 0;
-  readonly #waiting = new Set<() => void>();
+  readonly #waiting = new Map<() => void, (reason: unknown) => void>();
+  #closed = false;
 
   constructor(options: SemaphoreOptions) {
     const { limit, maxWaiting = 10_000 } = options;
@@ -41,10 +42,12 @@ export class Semaphore {
    */
   async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
+    this.#checkOpen();
     if (this.#running >= this.limit) await this.#wait(signal);
     else this.#running++;
     try {
       signal?.throwIfAborted();
+      this.#checkOpen();
       return await task();
     } finally {
       this.#release();
@@ -66,6 +69,7 @@ export class Semaphore {
     signal?: AbortSignal,
   ): Generator<Promise<R>> {
     signal?.throwIfAborted();
+    this.#checkOpen();
     let index = 0;
     for (const item of items) {
       const position = index++;
@@ -73,7 +77,23 @@ export class Semaphore {
       this.#checkCapacity();
       yield this.run(() => fn(item, position), signal);
       signal?.throwIfAborted();
+      this.#checkOpen();
     }
+  }
+
+  #checkOpen(): void {
+    if (this.#closed) throw new TokenfoldError('closed', 'The semaphore is closed.');
+  }
+
+  close(): void {
+    this.#closed = true;
+    const reason = new TokenfoldError('closed', 'The semaphore is closed.');
+    for (const reject of this.#waiting.values()) reject(reason);
+    this.#waiting.clear();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   #checkCapacity(): void {
@@ -89,7 +109,7 @@ export class Semaphore {
       this.#waiting.delete(resolve);
       reject(signal?.reason);
     };
-    this.#waiting.add(resolve);
+    this.#waiting.set(resolve, reject);
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
       await promise;
@@ -99,7 +119,7 @@ export class Semaphore {
   }
 
   #release(): void {
-    const next = this.#waiting.values().next();
+    const next = this.#waiting.keys().next();
     if (next.done) this.#running--;
     else {
       this.#waiting.delete(next.value);

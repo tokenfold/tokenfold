@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ManualClock, sha256 } from '@tokenfold/util';
 import {
-  BundleBuilder,
   BundleSigner,
+  buildBundle,
   FrontmatterParser,
   MemorySkillSource,
   parseManifest,
@@ -436,6 +436,22 @@ describe('SkillRegistry', () => {
 });
 
 describe('SkillLinter', () => {
+  it('caps diagnostics in order and accepts a configurable body line threshold', async () => {
+    const source = new MemorySkillSource({
+      'lint/SKILL.md': skillMd(
+        'lint',
+        'Use this skill when checking references in project documentation.',
+        'References:\n scripts/a references/b assets/c',
+      ),
+    });
+    const { skill } = await new SkillLoader({ source }).load('lint');
+    const linter = new SkillLinter({ maxDiagnostics: 2, maxBodyLines: 1 });
+    assert.deepEqual(codes(linter.lint(skill!)), ['long_body', 'missing_file']);
+    const normal = new SkillLinter({ maxDiagnostics: 1 });
+    assert.deepEqual(codes(normal.lint(skill!)), ['missing_file']);
+    assert.throws(() => new SkillLinter({ maxDiagnostics: -1 }), RangeError);
+  });
+
   it('warns about weak descriptions, long bodies and missing referenced files', async () => {
     const source = new MemorySkillSource({
       'lint/SKILL.md': skillMd(
@@ -468,7 +484,7 @@ async function makeBundle() {
     ),
   });
   const { registry } = await SkillRegistry.discover(new SkillLoader({ source }), ['bundle']);
-  const { manifest, digest } = await new BundleBuilder().build(registry.list());
+  const { manifest, digest } = await buildBundle(registry.list());
   source.write('bundle/manifest.json', JSON.stringify(manifest, null, 2));
   return { source, manifest, digest };
 }
@@ -749,4 +765,101 @@ describe('SkillTool', () => {
     assert.throws(() => tool.parse({ args: 'x' }), /name is required/);
     assert.throws(() => new SkillTool({} as never), /provider must be/);
   });
+});
+
+it('honors cancellation when building a bundle', async () => {
+  const reason = new Error('cancel build');
+  await assert.rejects(buildBundle([], AbortSignal.abort(reason)), (error) => error === reason);
+});
+
+it('honors cancellation throughout bundle signature operations', async () => {
+  const pair = await BundleSigner.generateKeyPair();
+  const publicKey = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const digest = await sha256('bundle');
+  const signer = new BundleSigner(pair.privateKey, 'release');
+  const signature = await signer.sign(digest);
+  const keys = new Map([['release', pair.publicKey]]);
+  const controller = new AbortController();
+  const pending = [
+    BundleSigner.generateKeyPair(controller.signal),
+    BundleSigner.importKey(publicKey, 'verify', controller.signal),
+    signer.sign(digest, controller.signal),
+    verifyBundleSignature(signature, digest, keys, controller.signal),
+  ];
+  controller.abort();
+  await Promise.all(
+    pending.map((work) => assert.rejects(work, (e) => e === controller.signal.reason)),
+  );
+});
+
+it('refuses malformed source values at the loader boundary', async () => {
+  for (const phase of ['list', 'read']) {
+    const loader = new SkillLoader({
+      source: {
+        async *list() {
+          yield phase === 'list' ? (42 as unknown as string) : 'a/SKILL.md';
+        },
+        read: async () => [1, 2] as unknown as Uint8Array,
+      },
+    });
+    await assert.rejects(loader.load('a'), { code: 'invalid_source' });
+  }
+});
+
+it('applies file limits to the actual byte view supplied by an adapter', async () => {
+  const text = skillMd('a', 'Read this when needed.');
+  const bytes = new TextEncoder().encode(text);
+  Object.defineProperty(bytes, 'length', { value: 1 });
+  const loader = new SkillLoader({
+    limits: { skillBytes: 4 },
+    source: {
+      async *list() {
+        yield 'a/SKILL.md';
+      },
+      read: async () => bytes,
+    },
+  });
+  assert.deepEqual(codes((await loader.load('a')).diagnostics), ['file_too_large']);
+});
+
+it('bounds memory source files and UTF-8 bytes across construction, replacement and deletion', async () => {
+  const source = new MemorySkillSource({ a: 'é', b: 'x' }, { maxFiles: 2, maxBytes: 5 });
+  assert.throws(() => source.write('c', ''), /files/);
+  assert.throws(() => source.write('b', 'é'), /bytes/);
+  assert.equal(new TextDecoder().decode(await source.read('b')), 'x');
+  source.write('a', '');
+  source.write('b', 'é');
+  source.delete('a');
+  source.write('é', '');
+  assert.throws(() => new MemorySkillSource({ a: 'é' }, { maxBytes: 2 }), /bytes/);
+  assert.throws(() => new MemorySkillSource({}, { maxFiles: -1 }), RangeError);
+});
+
+it('releases memory source data and stops active listings on disposal', async () => {
+  const source = new MemorySkillSource({ a: 'one', b: 'two' });
+  const paths = source.list('');
+  assert.equal((await paths.next()).value, 'a');
+  await source[Symbol.asyncDispose]();
+  await assert.rejects(paths.next(), { code: 'closed' });
+  await assert.rejects(source.read('a'), { code: 'closed' });
+  assert.throws(() => source.write('a', 'again'), { code: 'closed' });
+  await source.close();
+});
+
+it('requests only enough bytes to detect an oversized skill file', async () => {
+  const files = new MemorySkillSource({ 'example.md': 'abcdefghijkl' });
+  const requests: (number | undefined)[] = [];
+  const source = {
+    list: files.list.bind(files),
+    async read(path: string, signal?: AbortSignal, maxBytes?: number) {
+      requests.push(maxBytes);
+      return files.read(path, signal, maxBytes);
+    },
+  };
+  const result = await new SkillLoader({ source, limits: { skillBytes: 4 } }).loadFile(
+    'example.md',
+  );
+  assert.equal(result.diagnostics[0]?.code, 'file_too_large');
+  assert.deepEqual(requests, [5]);
+  assert.deepEqual(await files.read('example.md', undefined, 5), new TextEncoder().encode('abcde'));
 });

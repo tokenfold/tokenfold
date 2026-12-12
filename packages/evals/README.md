@@ -73,9 +73,11 @@ a pass. A `rubric` check with no judge configured also fails. `ModelJudge` adapt
 
 ## Runs
 
+- `maxCases` limits the number of cases captured at construction and defaults to 10,000.
 - Each case runs `repeat` times, at most `concurrency` at once, and each trial is bounded by
   `timeoutMs`. The suite uses its injected clock for both timing and deadlines.
-- A trial whose subject throws or times out is recorded as failed, with its error, and the suite
+- Reports describe unexpected subject, scorer and clock failures by stage. Timeout messages include the configured duration.
+- A trial whose subject throws or times out is recorded as failed, with a safe failure description, and the suite
   carries on. Aborting the run's `signal` stops everything.
 - `onResult` sees each result as it lands. It's guarded, so it can't break the run.
 - A report gives the pass rate with its Wilson 95% interval, plus `casesDigest`, a sha256 of the
@@ -104,3 +106,5 @@ comparison.
 
 `MarkdownReporter` renders a report or comparison for pull requests and chat. `JsonReporter`
 renders JSON for storage.
+
+`suite.digest(signal?)` accepts a cancellation signal when hashing the cases.

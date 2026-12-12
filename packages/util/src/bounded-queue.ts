@@ -1,3 +1,5 @@
+import { TokenfoldError } from './error.ts';
+
 export interface BoundedQueueOptions<T> {
   /** Most items held at once. */
   maxItems: number;
@@ -25,6 +27,7 @@ export class BoundedQueue<T> {
   readonly #back: Entry<T>[] = [];
   readonly #front: Entry<T>[] = [];
   #dropped = 0;
+  #closed = false;
 
   constructor(options: BoundedQueueOptions<T>) {
     const { maxItems, maxSize = Number.POSITIVE_INFINITY, sizeOf } = options;
@@ -44,7 +47,14 @@ export class BoundedQueue<T> {
 
   /** Adds an item, dropping the oldest items if needed to stay within the limits. */
   push(item: T): void {
-    const size = this.#sizeOf(item);
+    this.#checkOpen();
+    let size: number;
+    try {
+      size = this.#sizeOf(item);
+    } catch (cause) {
+      throw new TokenfoldError('size_failed', 'The queue could not measure the item.', { cause });
+    }
+    this.#checkOpen();
     if (!Number.isFinite(size) || size < 0)
       throw new RangeError('sizeOf must return a non-negative number.');
     if (size > this.maxSize) {
@@ -75,6 +85,21 @@ export class BoundedQueue<T> {
     }
     this.#front.pop();
     this.#dropped++;
+  }
+
+  #checkOpen(): void {
+    if (this.#closed) throw new TokenfoldError('closed', 'The queue is closed.');
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#dropped += this.length;
+    this.#front.length = 0;
+    this.#back.length = 0;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   /** Removes and returns every item, oldest first. */

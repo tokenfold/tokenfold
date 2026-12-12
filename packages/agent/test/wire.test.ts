@@ -408,3 +408,31 @@ describe('SseCodec and WireObserver', () => {
     );
   });
 });
+
+it('limits idle replay subscribers and releases their slots on cancellation', async () => {
+  const buffer = new ReplayBuffer({ maxEvents: 2, maxBytes: 1024, maxWaiters: 1 });
+  const first = buffer.subscribe();
+  const pending = first.next();
+  const second = buffer.subscribe();
+  const excess = second.next();
+  await Promise.resolve();
+  buffer.push({ type: 'text', turn: 1, text: 'one' });
+  await assert.rejects(excess, { code: 'queue_full' });
+  await pending;
+  const waiting = first.next();
+  await first.return(undefined);
+  assert.equal((await waiting).done, true);
+  const next = buffer.subscribe('1').next();
+  buffer.push({ type: 'text', turn: 1, text: 'two' });
+  assert.equal((await next).value?.pos, '2');
+  buffer.close();
+});
+
+it('supports default replay limits and wakes subscribers on disposal', async () => {
+  const buffer = new ReplayBuffer();
+  buffer.push({ type: 'text', turn: 1, text: 'one' });
+  const pending = buffer.subscribe('1').next();
+  await buffer[Symbol.asyncDispose]();
+  assert.equal((await pending).done, true);
+  assert.equal(buffer.since()[0]?.pos, '1');
+});

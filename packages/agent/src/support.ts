@@ -143,12 +143,6 @@ export function limitText(limit: LimitKind): string {
   return `Not run: the run's ${LIMIT_TEXT[limit]} is spent. Answer with what you have.`;
 }
 
-/** What a tool or parser threw, as text for the model. */
-export function failureText(error: unknown, fallback: string): string {
-  const text = error instanceof Error ? error.message : error;
-  return typeof text === 'string' && text.trim() !== '' ? text : fallback;
-}
-
 /** Resolves with `work`, or rejects with the signal's reason if it aborts first. */
 export function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return settleAfterStop(work, signal, 0);

@@ -1,6 +1,7 @@
 import type { ToolSpec } from '@tokenfold/ai';
 import { type Schema, SchemaCompiler, type Static, type Validator } from '@tokenfold/schema';
 import type { JsonObject } from '@tokenfold/util';
+import { ToolInputError } from './tool-input-error.ts';
 import type { Tool, ToolContext, ToolResult, ToolTraits } from './types.ts';
 
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -23,7 +24,7 @@ export interface BaseToolOptions<I> {
 export abstract class BaseTool<I> implements Tool {
   readonly name: string;
   readonly description: string;
-  readonly parameters: JsonObject;
+  declare readonly parameters: JsonObject;
   readonly traits: ToolTraits;
   readonly strict: 'prefer' | 'require' | undefined;
   readonly #validator: Validator<I>;
@@ -37,22 +38,23 @@ export abstract class BaseTool<I> implements Tool {
     }
     this.name = options.name;
     this.description = options.description;
-    this.parameters = options.input as JsonObject;
     this.traits = { ...options.traits };
     this.strict = options.strict;
     this.#validator = (options.compiler ?? new SchemaCompiler()).compile(
       options.input,
     ) as Validator<I>;
+    // Keep the tool declaration enumerable for callers that copy a tool specification.
+    Object.defineProperty(this, 'parameters', {
+      enumerable: true,
+      configurable: true,
+      get: () => this.#validator.schema as JsonObject,
+    });
   }
 
   parse(input: JsonObject): JsonObject {
     const result = this.#validator.validate(input);
     if (result.ok) return input;
-    const issues = result.issues
-      .slice(0, 5)
-      .map((i) => `${i.path === '' ? 'input' : i.path}: ${i.message}`)
-      .join('; ');
-    throw new TypeError(`Invalid input for ${this.name}: ${issues}.`);
+    throw new ToolInputError(this.name, result.issues);
   }
 
   async execute(input: JsonObject, context: ToolContext): Promise<ToolResult> {

@@ -9,18 +9,26 @@ export interface AuthProvider {
   onUnauthorized?(response: Response, signal?: AbortSignal): Promise<boolean>;
 }
 
+/** A non-empty token representable in an HTTP header without control characters. */
+export function validBearerToken(value: unknown): value is string {
+  return (
+    typeof value === 'string' && value.trim() !== '' && !/[\p{Cc}\u0100-\u{10ffff}]/u.test(value)
+  );
+}
+
 /** A fixed bearer token, such as an API key the server issued. */
 export class StaticTokenAuth implements AuthProvider {
   readonly #token: string;
 
   constructor(token: string) {
-    if (typeof token !== 'string' || token.trim() === '' || /[\r\n]/.test(token)) {
+    if (!validBearerToken(token)) {
       throw new TypeError('token must be a non-empty single-line string.');
     }
     this.#token = token;
   }
 
-  async token(): Promise<string> {
+  async token(signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     return this.#token;
   }
 }

@@ -52,6 +52,12 @@ fields.
 
 ## Loading and discovery
 
+`new MemorySkillSource(files, { maxFiles, maxBytes })` defaults to 10,000 files and 64 MiB
+across UTF-8 path names and file contents. An oversized replacement preserves the previous file.
+`close()` or `await using` releases the retained files and ends access to the source.
+
+Loaders pass a byte count as the optional third argument to `read(path, signal, maxBytes)`. An adapter can return just that prefix or the whole file. The count includes one extra byte so oversized files are detected.
+
 `SkillSource` is two methods, `list(prefix)` and `read(path)`, so skills can live on a filesystem,
 in an object store or in memory (`MemorySkillSource`). To check an adapter, pass a factory that
 seeds the supplied path-to-text map to `skillSourceConformance` from `@tokenfold/skills/testing`.
@@ -64,7 +70,9 @@ Register each returned case's `name` and `run` with your test runner.
   does not look inside it for more. When two skills share a name, the first root wins and the other
   is reported as `name_collision`. When a root exceeds `maxPaths` (default 100,000), discovery
   skips that root and continues with the next. A partial listing cannot establish which
-  directories are nested inside another skill.
+  directories are nested inside another skill. Discovery scans the first `maxRoots` roots (default 1,000)
+  and reports `too_many_roots` if any are skipped. It retains up to `maxDiagnostics` entries
+  (default 1,000). On overflow, the last entry becomes `too_many_diagnostics` and scanning continues.
 - **Single-file skills.** A `<name>.md` file with frontmatter directly under a root is a skill with
   no other files (`skill.entry` is its file name; `SkillLoader.loadFile(path)` loads one). Markdown
   without frontmatter, such as a README, is skipped. In one root, a directory skill hides a single
@@ -95,10 +103,10 @@ A bundle is a manifest (`tokenfold.skills.bundle.v1`) listing each skill's metad
 digests. Its digest is the SHA-256 of its canonical JSON (RFC 8785).
 
 ```ts
-import { BundleBuilder, BundleSigner, SkillBundle } from '@tokenfold/skills';
+import { buildBundle, BundleSigner, SkillBundle } from '@tokenfold/skills';
 
 // Publishing
-const { manifest, digest } = await new BundleBuilder().build(registry.list());
+const { manifest, digest } = await buildBundle(registry.list());
 const signer = new BundleSigner(await BundleSigner.importKey(privateJwk, 'sign'), 'release-2026');
 await store.put('bundle/manifest.json', JSON.stringify(manifest));
 await store.put('bundle/manifest.json.sig', JSON.stringify(await signer.sign(digest)));
@@ -124,6 +132,8 @@ const instructions = await bundle.activate('pdf', 'form.pdf');
 
 A single-file skill's manifest entry carries `entry`, its file name. Directory skills don't, so
 their bundle digests are the same as before.
+
+Both `buildBundle(skills, signal?)` and `skillDigest(files, signal?)` accept an optional cancellation signal. Key generation, key import, signing and signature verification also accept a final optional signal.
 
 ## Promotion
 
@@ -153,3 +163,5 @@ if (!decision.promote) console.log(decision.reasons); // every reason, with a co
 
 `SkillTool` works with a `SkillRegistry` or a `SkillBundle`. It loads `model` skills, refuses
 `manual` ones, and names the available skills when asked for one that doesn't exist.
+
+`new SkillLinter({ maxDiagnostics, maxBodyLines })` defaults to 100 warnings per skill and a long-body warning above 500 lines. It returns the first warnings in check order.

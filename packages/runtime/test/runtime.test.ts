@@ -684,6 +684,32 @@ describe('ShellTool', () => {
     assert.deepEqual(progress, []);
   });
 
+  it('ends the shell call at its deadline even when the adapter ignores it', async () => {
+    const clock = new ManualClock();
+    const release = Promise.withResolvers<Awaited<ReturnType<Shell['exec']>>>();
+    let received: AbortSignal | undefined;
+    const tool = new ShellTool(
+      {
+        exec: (_, options) => {
+          received = options.signal;
+          return release.promise;
+        },
+      },
+      { clock, timeoutMs: 50 },
+    );
+    const run = call(tool, { command: 'run' });
+    clock.advance(50);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(received?.aborted, true);
+      const result = await run;
+      assert.equal((result as { isError?: boolean }).isError, true);
+      assert.match(text(result), /timed out/);
+    } finally {
+      release.resolve({ exitCode: 0, output: '', truncated: false, timedOut: false });
+    }
+  });
+
   it('rejects malformed shell results before reporting command success', async () => {
     const valid = { exitCode: 0, output: 'done', truncated: false, timedOut: false };
     for (const fields of [

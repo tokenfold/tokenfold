@@ -55,12 +55,15 @@ with a `depth` issue instead.
 | `unknownKeywords` | `'ignore'` | `'reject'` throws on keywords the compiler doesn't know, so a typo like `maxLenght` can't silently skip a check |
 | `unresolvedRefs` | `'throw'` | `'reject'` compiles a `$ref` to nothing as `false` instead of throwing |
 | `maxIssues` | `20` | Most issues reported for one value |
+| `maxSchemaBytes` | `1_048_576` | Maximum snapshot size in bytes |
 | `maxDepth` | `64` | Deepest schema nesting accepted |
 | `maxPatterns` | `1000` | Compiled `pattern` regular expressions kept |
 
 Create one `SchemaCompiler` per set of options and reuse it; it shares compiled patterns across
 schemas. Patterns from untrusted schemas run as ordinary regular expressions, so bound string
 lengths (`maxLength`) where schemas come from parties you don't trust.
+
+The compiler snapshots external documents at construction and the root schema at compilation. Each root and the entire document registry have separate `maxSchemaBytes` budgets, measured in UTF-8 bytes of compact JSON. The default is 1 MiB. Reading `validator.schema` returns a copy.
 
 ## Formats
 

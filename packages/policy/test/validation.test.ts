@@ -80,3 +80,7 @@ it('denies malformed requests and preserves valid audit identifiers', async () =
   const audited = { ...request, onBehalfOf: 'person', runId: 'run', callId: 'call' };
   assert.deepEqual(policy.recordable(audited).request, audited);
 });
+
+it('protects shared policy document limits from writes', () => {
+  assert.equal(Reflect.set(LIMITS, 'rules', LIMITS.rules), false);
+});

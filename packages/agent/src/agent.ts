@@ -228,7 +228,7 @@ export class Agent {
       await events.emit({
         type: 'end',
         reason: 'error',
-        error: error instanceof Error ? error.message : String(error),
+        error: 'The agent run failed.',
       });
       throw error;
     } finally {

@@ -1,3 +1,5 @@
+import { requireInteger } from '@tokenfold/util';
+import { DecisionLogError } from './errors.ts';
 import type { Policy } from './policy.ts';
 import type { DecisionRecord, Outcome } from './types.ts';
 
@@ -31,11 +33,13 @@ export class PolicyReplayer {
     this.#candidate = candidate;
   }
 
-  replay(records: Iterable<DecisionRecord>): ReplayReport {
+  replay(records: Iterable<DecisionRecord>, options: { maxRecords?: number } = {}): ReplayReport {
+    const limit = requireInteger(options.maxRecords ?? 100_000, 'maxRecords');
     let total = 0;
     const changed: ReplayChange[] = [];
     const unreplayable: number[] = [];
     for (const record of records) {
+      if (total >= limit) throw new DecisionLogError('log_limit', 'Too many records to replay.');
       total++;
       const valid =
         record.requestValid ??

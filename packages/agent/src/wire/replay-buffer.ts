@@ -1,4 +1,4 @@
-import { requireInteger } from '@tokenfold/util';
+import { requireInteger, TokenfoldError } from '@tokenfold/util';
 import { type Frame, type RunEvent, WIRE_VERSION } from './events.ts';
 
 export interface ReplayBufferOptions {
@@ -6,6 +6,8 @@ export interface ReplayBufferOptions {
   maxEvents: number;
   /** Most bytes (of JSON) kept. */
   maxBytes: number;
+  /** Most subscribers waiting for a new frame. */
+  maxWaiters?: number;
 }
 
 interface Stored {
@@ -22,6 +24,7 @@ interface Stored {
 export class ReplayBuffer {
   readonly maxEvents: number;
   readonly maxBytes: number;
+  readonly #maxWaiters: number;
   #frames: Stored[] = [];
   #bytes = 0;
   #next = 1;
@@ -29,9 +32,10 @@ export class ReplayBuffer {
   readonly #encoder = new TextEncoder();
   readonly #waiters = new Set<() => void>();
 
-  constructor(options: ReplayBufferOptions) {
-    this.maxEvents = requireInteger(options.maxEvents, 'maxEvents', { min: 1 });
-    this.maxBytes = requireInteger(options.maxBytes, 'maxBytes', { min: 64 });
+  constructor(options: Partial<ReplayBufferOptions> = {}) {
+    this.maxEvents = requireInteger(options.maxEvents ?? 5_000, 'maxEvents', { min: 1 });
+    this.#maxWaiters = requireInteger(options.maxWaiters ?? 1024, 'maxWaiters');
+    this.maxBytes = requireInteger(options.maxBytes ?? 2_000_000, 'maxBytes', { min: 64 });
   }
 
   /** Adds an event and returns its frame. Throws after `close`. */
@@ -90,6 +94,10 @@ export class ReplayBuffer {
     this.#wake();
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
+
   get closed(): boolean {
     return this.#closed;
   }
@@ -140,6 +148,8 @@ export class ReplayBuffer {
   }
 
   #wait(signal: AbortSignal): Promise<void> {
+    if (this.#waiters.size >= this.#maxWaiters)
+      throw new TokenfoldError('queue_full', 'Too many subscribers are waiting for a frame.');
     const { promise, resolve } = Promise.withResolvers<void>();
     const wake = (): void => {
       this.#waiters.delete(wake);

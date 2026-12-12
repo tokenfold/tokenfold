@@ -9,6 +9,8 @@ import {
   SystemClock,
 } from '@tokenfold/util';
 import type { DecisionLog } from './decision-log.ts';
+import { LIMITS } from './document.ts';
+import { DecisionLogError } from './errors.ts';
 import { deniedDecision, type Policy } from './policy.ts';
 import type { PolicyPrincipal } from './tool-policy.ts';
 import type {
@@ -45,6 +47,8 @@ export interface EnforcerOptions {
   readonly clock?: Clock;
   /** Most time-limited grants remembered. Defaults to 1,000. */
   readonly maxGrants?: number;
+  /** Most dynamic revocation patterns per list. Defaults to 100. */
+  readonly maxRevocationPatterns?: number;
 }
 
 export interface Enforcement {
@@ -73,6 +77,7 @@ export class Enforcer {
   readonly #clock: Clock;
   readonly #grants = new Map<string, number>();
   readonly #maxGrants: number;
+  readonly #maxRevocationPatterns: number;
 
   constructor(options: EnforcerOptions) {
     const { policy, log, approver, shadow, revoked } = options;
@@ -88,6 +93,10 @@ export class Enforcer {
       { min: 1 },
     );
     this.#maxGrants = requireInteger(options.maxGrants ?? 1000, 'maxGrants', { min: 1 });
+    this.#maxRevocationPatterns = requireInteger(
+      options.maxRevocationPatterns ?? LIMITS.globsPerList,
+      'maxRevocationPatterns',
+    );
     this.#policy = policy;
     this.#log = log;
     this.#approver = approver;
@@ -140,7 +149,7 @@ export class Enforcer {
     const finalCode = this.mode === 'shadow' ? `shadow:${code}` : code;
     const body: DecisionBody = {
       schema: 'tokenfold.decision.v1',
-      ts: this.#clock.now(),
+      ts: this.#timestamp(),
       mode: this.mode,
       request: recorded,
       requestValid: problem === undefined,
@@ -161,7 +170,7 @@ export class Enforcer {
         : undefined;
     const record = await this.#log.append(body, signal.aborted ? undefined : signal);
     if (final === 'allow') signal.throwIfAborted();
-    if (key !== undefined && expiresAt !== undefined && expiresAt > this.#clock.now()) {
+    if (key !== undefined && expiresAt !== undefined && this.#unexpired(expiresAt)) {
       if (!this.#grants.has(key) && this.#grants.size >= this.#maxGrants)
         this.#grants.delete(this.#grants.keys().next().value!);
       this.#grants.set(key, expiresAt);
@@ -175,6 +184,26 @@ export class Enforcer {
     };
   }
 
+  #timestamp(): number {
+    try {
+      const now = this.#clock.now();
+      if (!Number.isFinite(now)) throw new RangeError('Expected a finite timestamp.');
+      return now;
+    } catch (cause) {
+      throw new DecisionLogError('audit_clock_failed', 'The audit timestamp is unavailable.', {
+        cause,
+      });
+    }
+  }
+
+  #unexpired(expiry: number): boolean {
+    try {
+      return Number.isFinite(expiry) && this.#timestamp() < expiry;
+    } catch {
+      return false;
+    }
+  }
+
   async #escalate(
     decision: Decision,
     request: DecisionRequest,
@@ -185,31 +214,42 @@ export class Enforcer {
     if (key !== undefined) {
       const until = this.#grants.get(key);
       if (until !== undefined) {
-        if (until > this.#clock.now()) return { allowed: true, code: 'approval_granted_earlier' };
+        if (this.#unexpired(until)) return { allowed: true, code: 'approval_granted_earlier' };
         this.#grants.delete(key);
       }
     }
     const approver = this.#approver;
     if (approver === undefined) return { allowed: false, code: 'approval_unavailable' };
     let approval: ApprovalOutcome;
-    const timeout = AbortSignal.timeout(this.approvalTimeoutMs);
+    const lifetime = new AbortController();
+    const waiting = AbortSignal.any([signal, lifetime.signal]);
+    const elapsed = Symbol();
+    const clockFailed = Symbol();
     try {
-      const waiting = AbortSignal.any([signal, timeout]);
-      approval = structuredClone(
-        await raceAbort(
-          approver.approve(
-            { ...structuredClone({ decision, request }), ...(args === undefined ? {} : { args }) },
-            waiting,
-          ),
-          waiting,
-        ),
+      const start = this.#clock.now();
+      if (!Number.isFinite(start)) return { allowed: false, code: 'approval_error' };
+      const deadline = this.#clock.sleep(this.approvalTimeoutMs, waiting).then(
+        () => elapsed,
+        () => clockFailed,
       );
+      const answer = approver.approve(
+        { ...structuredClone({ decision, request }), ...(args === undefined ? {} : { args }) },
+        waiting,
+      );
+      const result = await raceAbort(Promise.race([answer, deadline]), waiting);
       waiting.throwIfAborted();
+      if (typeof result === 'symbol')
+        return { allowed: false, code: result === elapsed ? 'approval_timeout' : 'approval_error' };
+      approval = structuredClone(result);
       if (!validApproval(approval)) return { allowed: false, code: 'approval_error' };
+      const duration = this.#clock.now() - start;
+      if (!Number.isFinite(duration) || duration < 0)
+        return { allowed: false, code: 'approval_error' };
+      if (duration >= this.approvalTimeoutMs) return { allowed: false, code: 'approval_timeout' };
     } catch {
-      if (signal.aborted) return { allowed: false, code: 'approval_cancelled' };
-      // A timeout is a denial, and so is an approver that fails.
-      return { allowed: false, code: timeout.aborted ? 'approval_timeout' : 'approval_error' };
+      return { allowed: false, code: signal.aborted ? 'approval_cancelled' : 'approval_error' };
+    } finally {
+      lifetime.abort();
     }
     if (!approval.approved) return { allowed: false, code: 'approval_declined', approval };
     // The wait may have been long: a revocation made meanwhile still applies.
@@ -238,7 +278,12 @@ export class Enforcer {
         const patterns = current[key];
         if (patterns === undefined) continue;
         if (!Array.isArray(patterns)) return 'revocation_check_failed';
-        for (const pattern of patterns) {
+        const count: number = patterns.length;
+        if (!Number.isSafeInteger(count) || count < 0 || count > this.#maxRevocationPatterns)
+          return 'revocation_check_failed';
+        for (let index = 0; index < count; index++) {
+          if (!Object.hasOwn(patterns, index)) return 'revocation_check_failed';
+          const pattern: unknown = patterns[index];
           if (typeof pattern !== 'string') return 'revocation_check_failed';
           if (new Glob(pattern).matches(value)) return code;
         }
@@ -300,6 +345,8 @@ function validApproval(approval: ApprovalOutcome): boolean {
   return (
     grant === undefined ||
     (isJsonObject(grant) &&
+      (Object.getPrototypeOf(grant) === Object.prototype ||
+        Object.getPrototypeOf(grant) === null) &&
       (grant.once === undefined || typeof grant.once === 'boolean') &&
       (grant.ttlMs === undefined || (Number.isSafeInteger(grant.ttlMs) && grant.ttlMs > 0)))
   );

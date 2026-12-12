@@ -55,9 +55,14 @@ export class Policy {
   }
 
   /** Validates `doc` (throwing `PolicyError`) and computes its digest, the sha256 of its canonical JSON. */
-  static async create(doc: unknown, options: { engine?: PolicyEngine } = {}): Promise<Policy> {
+  static async create(
+    doc: unknown,
+    options: { engine?: PolicyEngine; signal?: AbortSignal } = {},
+  ): Promise<Policy> {
+    const { signal } = options;
+    signal?.throwIfAborted();
     const document = parsePolicyDocument(doc);
-    const digest = await sha256(canonicalJson(document as unknown as Json));
+    const digest = await sha256(canonicalJson(document as unknown as Json), signal);
     const engine = options.engine ?? new RuleEngine();
     if (typeof engine.evaluate !== 'function')
       throw new TypeError('engine must be a PolicyEngine.');

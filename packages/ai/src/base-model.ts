@@ -1,4 +1,10 @@
-import { type JsonObject, raceAbort, readChunks, requireString } from '@tokenfold/util';
+import {
+  type JsonObject,
+  raceAbort,
+  readChunks,
+  requireInteger,
+  requireString,
+} from '@tokenfold/util';
 import {
   AuthenticationError,
   ContextOverflowError,
@@ -25,6 +31,10 @@ export interface BaseModelOptions {
   ) => JsonObject | undefined | Promise<JsonObject | undefined>;
   /** Largest streamed event accepted. Defaults to 4 MiB. */
   maxEventBytes?: number;
+  /** Largest successful response consumed, in bytes. Defaults to 64 MiB. */
+  maxResponseBytes?: number;
+  /** Largest HTTP error prefix inspected, in bytes. Defaults to 16 KiB. */
+  maxErrorBodyBytes?: number;
   /**
    * Converts tool schemas for providers' strict sampling (`ToolSpec.strict`). Pass
    * `new StrictSchemaTransform()` from `@tokenfold/schema`. Without it, `strict: 'prefer'` tools go
@@ -43,7 +53,6 @@ export interface ProviderRequest {
 const FORBIDDEN_HEADERS =
   /^(authorization|cookie|proxy-authorization|x-api-key|x-goog-api-key|x-amz-security-token)$/i;
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
-const MAX_ERROR_BODY = 16 * 1024;
 const EXHAUSTED =
   /insufficient_quota|quota (exceeded|exhausted)|credit balance|billing|out of credits/i;
 const OVERFLOW =
@@ -59,20 +68,31 @@ export abstract class BaseModel implements Model {
   abstract readonly provider: string;
   protected readonly sse: SseDecoder;
   protected readonly strictTools: StrictToolTransform | undefined;
+  readonly #maxResponseBytes: number;
+  readonly #maxErrorBodyBytes: number;
   readonly #fetch: typeof fetch;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #onPayload: BaseModelOptions['onPayload'];
 
   protected constructor(options: BaseModelOptions) {
     this.id = requireString(options.model?.trim(), 'model', { maxLength: 256 });
+    this.#maxResponseBytes = requireInteger(
+      options.maxResponseBytes ?? 64 * 1024 * 1024,
+      'maxResponseBytes',
+      { min: 1 },
+    );
+    this.#maxErrorBodyBytes = requireInteger(
+      options.maxErrorBodyBytes ?? 16 * 1024,
+      'maxErrorBodyBytes',
+    );
     this.info = options.info ?? {};
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
-    for (const name of Object.keys(options.headers ?? {})) {
+    this.#headers = { ...options.headers };
+    for (const name of Object.keys(this.#headers)) {
       if (FORBIDDEN_HEADERS.test(name)) {
         throw new TypeError(`headers may not set ${name}; credentials are passed as options.`);
       }
     }
-    this.#headers = { ...options.headers };
     this.#onPayload = options.onPayload;
     this.strictTools = options.strictTools;
     this.sse = new SseDecoder(
@@ -90,13 +110,24 @@ export abstract class BaseModel implements Model {
     for (const [name, value] of Object.entries(this.#headers)) {
       if (!built.headers.has(name)) built.headers.set(name, value);
     }
-    const payload = this.#onPayload
-      ? await raceAbort(Promise.resolve(this.#onPayload(built.body, signal)), signal)
-      : undefined;
+    let payload: JsonObject | undefined;
+    if (this.#onPayload) {
+      try {
+        payload = await raceAbort(Promise.resolve(this.#onPayload(built.body, signal)), signal);
+      } catch (cause) {
+        signal.throwIfAborted();
+        throw new ProviderError(
+          this.provider,
+          'payload_error',
+          'The request payload hook failed.',
+          { cause },
+        );
+      }
+    }
     signal.throwIfAborted();
     const body = JSON.stringify(payload ?? built.body);
     const headers = await raceAbort(
-      Promise.resolve(this.finalize(built.url, built.headers, body)),
+      Promise.resolve(this.finalize(built.url, built.headers, body, signal)),
       signal,
     );
     request.signal.throwIfAborted();
@@ -117,10 +148,7 @@ export abstract class BaseModel implements Model {
         throw signal.reason;
       }
       // Transport failures are retryable; their details stay in `cause`, out of the message.
-      throw new ProviderError(this.provider, 'network', `${this.provider}: the request failed.`, {
-        retryable: true,
-        cause,
-      });
+      throw this.#networkError(cause);
     }
     if (!response.ok) {
       const error = await this.mapError(response, request.signal);
@@ -134,11 +162,43 @@ export abstract class BaseModel implements Model {
         `${this.provider}: no response body.`,
       );
     }
-    for await (const event of this.parse(response.body, request)) {
-      signal.throwIfAborted();
-      yield event;
-      signal.throwIfAborted();
+    let remaining = this.#maxResponseBytes;
+    const limiter = new TransformStream<Uint8Array, Uint8Array>({
+      transform: (chunk, controller) => {
+        remaining -= chunk.byteLength;
+        if (remaining < 0)
+          throw new ProviderError(
+            this.provider,
+            'response_too_large',
+            'The model response exceeded its byte limit.',
+          );
+        controller.enqueue(chunk);
+      },
+    });
+    // Report transport failures at the source boundary, before they reach a provider parser.
+    void response.body
+      .pipeTo(limiter.writable, { signal, preventAbort: true })
+      .catch((cause: unknown) =>
+        limiter.writable.abort(signal.aborted ? signal.reason : this.#networkError(cause)),
+      )
+      .catch(() => undefined);
+    const limited = limiter.readable;
+    try {
+      for await (const event of this.parse(limited, request)) {
+        signal.throwIfAborted();
+        yield event;
+        signal.throwIfAborted();
+      }
+    } finally {
+      if (!limited.locked) void limited.cancel().catch(() => undefined);
     }
+  }
+
+  #networkError(cause: unknown): ProviderError {
+    return new ProviderError(this.provider, 'network', `${this.provider}: the request failed.`, {
+      retryable: true,
+      cause,
+    });
   }
 
   /** What to send for a request. */
@@ -148,7 +208,12 @@ export abstract class BaseModel implements Model {
    * The headers to send with the exact body that will be sent. The default returns them as they
    * are; a provider that signs requests (SigV4) overrides this.
    */
-  protected finalize(_url: string, headers: Headers, _body: string): Headers | Promise<Headers> {
+  protected finalize(
+    _url: string,
+    headers: Headers,
+    _body: string,
+    _signal?: AbortSignal,
+  ): Headers | Promise<Headers> {
     return headers;
   }
 
@@ -158,10 +223,10 @@ export abstract class BaseModel implements Model {
     request: ModelRequest,
   ): AsyncIterable<ModelEvent>;
 
-  /** The error for a failed HTTP response. Reads at most 16 KiB of the body, only to classify it. */
+  /** The error for a failed HTTP response. Reads a bounded prefix of the body, only to classify it. */
   protected async mapError(response: Response, signal?: AbortSignal): Promise<ProviderError> {
     const status = response.status;
-    const text = await readBounded(response, MAX_ERROR_BODY, signal);
+    const text = await readBounded(response, this.#maxErrorBodyBytes, signal);
     const retryAfterMs = parseRetryAfter(response.headers);
     const options = { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
     if (status === 401 || status === 403) return new AuthenticationError(this.provider, options);
@@ -228,6 +293,10 @@ export function parseRetryAfter(headers: Headers, now: number = Date.now()): num
 
 async function readBounded(response: Response, max: number, signal?: AbortSignal): Promise<string> {
   if (response.body === null) return '';
+  if (max === 0) {
+    void response.body.cancel().catch(() => undefined);
+    return '';
+  }
   const decoder = new TextDecoder();
   let text = '';
   let remaining = max;

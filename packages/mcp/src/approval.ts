@@ -14,7 +14,15 @@ export interface McpToolApproval {
 }
 
 /** A stable digest of what a tool claims to be: its name, title, description, schemas and hints. */
-export async function toolDigest(tool: McpTool): Promise<Digest> {
+export function toolDigest(tool: McpTool): Promise<Digest>;
+export function toolDigest(tool: McpTool, signal?: AbortSignal): Promise<Digest>;
+export async function toolDigest(
+  tool: McpTool,
+  signalOrIndex?: AbortSignal | number,
+): Promise<Digest> {
+  // Array.map passes the index when this function is used as a unary callback.
+  const signal = typeof signalOrIndex === 'number' ? undefined : signalOrIndex;
+  signal?.throwIfAborted();
   const fields: Record<string, Json> = {
     name: tool.name,
     description: tool.description ?? '',
@@ -24,7 +32,7 @@ export async function toolDigest(tool: McpTool): Promise<Digest> {
     const value = tool[key];
     if (value !== undefined) fields[key] = value as Json;
   }
-  return sha256(canonicalJson(fields));
+  return sha256(canonicalJson(fields), signal);
 }
 
 /**

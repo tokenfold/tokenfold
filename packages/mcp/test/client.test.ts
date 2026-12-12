@@ -8,6 +8,7 @@ import {
   ApprovalCatalog,
   type AuthProvider,
   type JsonRpcMessage,
+  LEGACY_VERSIONS,
   McpClient,
   McpError,
   McpHttpError,
@@ -15,6 +16,9 @@ import {
   McpTimeoutError,
   type McpTool,
   McpToolset,
+  META_KEYS,
+  MODERN_VERSIONS,
+  PROTOCOL_VERSIONS,
   StaticTokenAuth,
   StreamableHttpTransport,
   ToolNamer,
@@ -87,6 +91,25 @@ describe('McpClient against the SDK server', () => {
     authorizer: null,
   });
 
+  it('uses one snapshot of the approval configuration when adapting tools', async () => {
+    const client = connected(handler);
+    let reads = 0;
+    const approval = new ApprovalCatalog();
+    const set = new McpToolset(client, {
+      server: 'demo',
+      get approval() {
+        reads++;
+        return approval;
+      },
+    });
+    try {
+      assert.deepEqual(await set.tools(), []);
+      assert.equal(reads, 1);
+    } finally {
+      await client.close();
+    }
+  });
+
   for (const era of ['modern', 'legacy'] as const) {
     it(`connects, lists and calls tools (${era})`, async () => {
       const client = connected(handler, era);
@@ -105,11 +128,84 @@ describe('McpClient against the SDK server', () => {
       assert.deepEqual(result.content, [{ type: 'text', text: 'echo: hi' }]);
       const failed = await client.callTool('fail', {});
       assert.equal(failed.isError, true);
-      assert.match(JSON.stringify(failed.content), /disk full/);
+      assert.deepEqual(failed.content, [{ type: 'text', text: 'The tool failed.' }]);
       await client.ping();
       await client.close();
     });
   }
+
+  it('keeps the authorizer supplied at construction', async () => {
+    let checks = 0;
+    const options = {
+      name: 'guarded',
+      version: '1',
+      tools: [],
+      authorizer: async () => {
+        checks++;
+        return false;
+      },
+    };
+    const server = new McpServerHandler(options);
+    options.authorizer = async () => false;
+    try {
+      assert.equal((await server.fetch(new Request(URL_))).status, 401);
+      assert.equal(checks, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('stops waiting for authorization when the request is aborted', async () => {
+    const controller = new AbortController();
+    const verdict = Promise.withResolvers<boolean>();
+    let checks = 0;
+    await using server = new McpServerHandler({
+      name: 'guarded',
+      version: '1',
+      tools: [],
+      authorizer: async () => {
+        checks++;
+        return verdict.promise;
+      },
+    });
+    const request = new Request(URL_, { signal: controller.signal });
+    const pending = server.fetch(request);
+    controller.abort(new Error('request cancelled'));
+    try {
+      await assert.rejects(pending, /request cancelled/);
+      await assert.rejects(server.fetch(request), /request cancelled/);
+      assert.equal(checks, 1);
+    } finally {
+      verdict.resolve(true);
+    }
+  });
+
+  it('ends the response when a tool ignores its deadline', async () => {
+    const late = Promise.withResolvers<string>();
+    const slow = new FunctionTool({
+      name: 'slow',
+      description: 'Returns after its deadline',
+      input: s.object({}),
+      run: () => late.promise,
+    });
+    const server = new McpServerHandler({
+      name: 'timed',
+      version: '1',
+      tools: [slow],
+      authorizer: null,
+      toolTimeoutMs: 5,
+    });
+    const client = connected(server);
+    try {
+      const result = await client.callTool('slow', {}, { timeoutMs: 2_000 });
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.content, [{ type: 'text', text: 'The tool call timed out.' }]);
+    } finally {
+      late.resolve('late');
+      await client.close();
+      await server.close();
+    }
+  });
 
   it('prefers the modern revision when the server offers it', async () => {
     const client = connected(handler);
@@ -1241,6 +1337,26 @@ describe('fail-closed defaults', () => {
     }
   });
 
+  it('keeps the configured endpoint and reserves credentials on individual requests', async () => {
+    const urls: string[] = [];
+    await using transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async (url) => {
+        urls.push(String(url));
+        return new Response(null, { status: 204 });
+      },
+    });
+    transport.url.pathname = '/changed';
+    const message = { jsonrpc: '2.0', method: 'ping', id: 1 } as const;
+    await transport.send(message, { signal: signal() });
+    for (const name of ['Authorization', 'Cookie', 'Proxy-Authorization', 'Mcp-Session-Id']) {
+      const options = { signal: signal(), headers: { [name]: 'reserved' } };
+      await assert.rejects(transport.send(message, options), TypeError);
+      await assert.rejects(transport.openStream(options), TypeError);
+    }
+    assert.deepEqual(urls, [URL_]);
+  });
+
   it('refuses to follow redirects, so the bearer token never leaves the origin', async () => {
     // `manual`, not `error`: Cloudflare Workers rejects `error`. A redirect answer is refused.
     for (const answer of [
@@ -1365,6 +1481,608 @@ it('applies a call deadline while waiting for its first connection', async () =>
   } finally {
     clearTimeout(watchdog);
     release.resolve();
+    await client.close();
+  }
+});
+
+it('rejects malformed JSON-RPC envelopes at the HTTP boundary', async () => {
+  for (const fields of [
+    { method: 'ping', id: {} },
+    { id: 1, result: {}, error: { code: 1, message: 'failed' } },
+    { id: 1, error: { code: 1 } },
+    { id: 1, error: { code: 0.5, message: 'failed' } },
+    { id: 1, method: 'ping', result: {} },
+    { id: 1, method: false, result: {} },
+  ]) {
+    await using transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () => Response.json({ jsonrpc: '2.0', ...fields }),
+    });
+    await assert.rejects(
+      transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() }),
+      McpProtocolError,
+    );
+  }
+});
+
+it('protects protocol constants shared across clients from writes', () => {
+  for (const versions of [LEGACY_VERSIONS, MODERN_VERSIONS, PROTOCOL_VERSIONS])
+    assert.equal(Reflect.set(versions, '0', versions[0]), false);
+  assert.equal(Reflect.set(META_KEYS, 'clientInfo', META_KEYS.clientInfo), false);
+});
+
+it('refuses to return static credentials for a cancelled request', async () => {
+  const signal = AbortSignal.abort(new Error('cancel token'));
+  await assert.rejects(new StaticTokenAuth('sample').token(signal), (e) => e === signal.reason);
+});
+
+it('bounds the serialized tool result including structured content at the server', async () => {
+  const tool = new FunctionTool({
+    name: 'sized',
+    description: 'Returns a sized result',
+    input: s.object({ large: s.boolean() }),
+    run: async ({ large }) => ({
+      content: [{ type: 'text', text: 'ok' }],
+      structured: { value: large ? '🙂'.repeat(256) : 'small' },
+    }),
+  });
+  await using server = new McpServerHandler({
+    name: 'sized',
+    version: '1',
+    authorizer: null,
+    tools: [tool],
+    maxResultBytes: 1024,
+  });
+  await using client = connected(server);
+  assert.deepEqual((await client.callTool('sized', { large: false })).structuredContent, {
+    value: 'small',
+  });
+  const result = await client.callTool('sized', { large: true });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent, undefined);
+});
+
+it('cancels tool digest work and supports using toolDigest as a map callback', async () => {
+  const tool = { name: 'echo', inputSchema: { type: 'object' as const } };
+  const reason = new Error('cancel digest');
+  await assert.rejects(toolDigest(tool, AbortSignal.abort(reason)), (error) => error === reason);
+  assert.deepEqual(await Promise.all([tool, tool].map(toolDigest)), [
+    await toolDigest(tool),
+    await toolDigest(tool),
+  ]);
+});
+
+for (const action of ['reset', 'close'] as const) {
+  it(`ignores a pending session assignment after ${action}`, async () => {
+    const started = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Response>();
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () => {
+        started.resolve();
+        return response.promise;
+      },
+    });
+    const sent = transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() });
+    await started.promise;
+    if (action === 'close') await transport.close();
+    else transport.resetSession();
+    response.resolve(
+      new Response(null, { status: 204, headers: { 'mcp-session-id': 'previous' } }),
+    );
+    await sent;
+    assert.equal(transport.sessionId, undefined);
+  });
+}
+
+it('discards a 401 response when the refresh callback cannot be read', async () => {
+  let cancelled = false;
+  const failure = new Error('refresh unavailable');
+  const auth = {
+    token: async () => 'sample',
+    get onUnauthorized(): never {
+      throw failure;
+    },
+  };
+  const transport = new StreamableHttpTransport({
+    url: URL_,
+    auth,
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 401 },
+      ),
+  });
+  await assert.rejects(
+    transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() }),
+    (error) => error === failure,
+  );
+  assert.equal(cancelled, true);
+});
+
+it('retries a 401 only after an explicit refresh in the current session generation', async () => {
+  for (const reset of [false, true]) {
+    let calls = 0;
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      auth: {
+        token: async () => 'sample',
+        onUnauthorized: async () => {
+          if (reset) transport.resetSession();
+          return reset ? true : ('not refreshed' as unknown as boolean);
+        },
+      },
+      fetch: async () => {
+        calls++;
+        return new Response(null, { status: 401 });
+      },
+    });
+    await assert.rejects(
+      transport.send({ jsonrpc: '2.0', method: 'ping', id: 1 }, { signal: signal() }),
+      McpHttpError,
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+it('bounds client shutdown and forwards cancellation to the transport', async () => {
+  for (const cancel of [true, false]) {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    let received: AbortSignal | undefined;
+    const client = new McpClient({
+      requestTimeoutMs: 10,
+      transport: {
+        sessionId: undefined,
+        resetSession() {},
+        send: async () => [],
+        close: async (signal?: AbortSignal) => {
+          received = signal;
+          entered.resolve();
+          await release.promise;
+        },
+      },
+    });
+    const pending = client.close(controller.signal);
+    await entered.promise;
+    if (cancel) controller.abort(new Error('stop close'));
+    const timer = setTimeout(() => release.resolve(), 100);
+    try {
+      await assert.rejects(pending, (error) =>
+        cancel ? error === controller.signal.reason : error instanceof McpTimeoutError,
+      );
+      assert.equal(received?.aborted, true);
+    } finally {
+      clearTimeout(timer);
+      release.resolve();
+    }
+  }
+});
+
+it('cancels a pending session DELETE and clears the local session', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let deletion: AbortSignal | null | undefined;
+  const transport = new StreamableHttpTransport({
+    url: URL_,
+    fetch: async (_input, init) => {
+      if (init?.method === 'DELETE') {
+        deletion = init.signal;
+        entered.resolve();
+        await release.promise;
+      }
+      return new Response(null, { status: 204, headers: { 'mcp-session-id': 'sample' } });
+    },
+  });
+  await transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() });
+  const controller = new AbortController();
+  const closing = transport.close(controller.signal);
+  await entered.promise;
+  controller.abort();
+  try {
+    assert.equal(deletion?.aborted, true);
+    await assert.rejects(closing, (error) => error === controller.signal.reason);
+    assert.equal(transport.sessionId, undefined);
+  } finally {
+    release.resolve();
+    await closing.catch(() => undefined);
+  }
+});
+
+it('uses the configured best-effort DELETE timeout', async () => {
+  assert.throws(() => new StreamableHttpTransport({ url: URL_, closeTimeoutMs: 0 }), RangeError);
+  const release = Promise.withResolvers<void>();
+  let deletion: AbortSignal | null | undefined;
+  const transport = new StreamableHttpTransport({
+    url: URL_,
+    closeTimeoutMs: 10,
+    fetch: async (_input, init) => {
+      if (init?.method === 'DELETE') {
+        deletion = init.signal;
+        await release.promise;
+      }
+      return new Response(null, { status: 204, headers: { 'mcp-session-id': 'sample' } });
+    },
+  });
+  await transport.send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() });
+  const timer = setTimeout(() => release.resolve(), 250);
+  try {
+    await transport.close();
+    assert.equal(deletion?.aborted, true);
+    assert.equal(transport.sessionId, undefined);
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+  }
+});
+
+it('refuses invalid token results before constructing credentials or sending a request', async () => {
+  const message = { jsonrpc: '2.0', method: 'ping' } as const;
+  let calls = 0;
+  let coerced = false;
+  for (const token of [
+    null,
+    '',
+    'private\nvalue',
+    'private\0value',
+    'private🐈',
+    {
+      toString() {
+        coerced = true;
+        return 'private';
+      },
+    },
+  ]) {
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      auth: { token: async () => token as never },
+      fetch: async () => {
+        calls++;
+        return new Response(null, { status: 202 });
+      },
+    });
+    await assert.rejects(
+      transport.send(message, { signal: signal() }),
+      (error) => error instanceof McpProtocolError && !error.message.includes('private'),
+    );
+  }
+  assert.equal(calls, 0);
+  assert.equal(coerced, false);
+});
+
+it('sanitizes request serialization failures before fetch', async () => {
+  const cause = new McpProtocolError('private request payload');
+  const fail = (): never => {
+    throw cause;
+  };
+  const transport = new StreamableHttpTransport({
+    url: URL_,
+    fetch: async () => assert.fail('unexpected fetch'),
+  });
+  for (const params of [
+    {
+      get value() {
+        return fail();
+      },
+    },
+    { toJSON: fail },
+  ]) {
+    await assert.rejects(
+      transport.send(
+        { jsonrpc: '2.0', method: 'ping', params: params as never },
+        { signal: signal() },
+      ),
+      (error) =>
+        error instanceof McpProtocolError &&
+        error.cause === cause &&
+        !error.message.includes('private'),
+    );
+  }
+});
+
+it('accepts parameterized MCP media types and rejects lookalike types', async () => {
+  const send = (type: string) =>
+    new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () =>
+        new Response('{"jsonrpc":"2.0","id":1,"result":{}}', { headers: { 'content-type': type } }),
+    }).send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: signal() });
+  assert.deepEqual(await send('Application/JSON; charset=utf-8'), [
+    { jsonrpc: '2.0', id: 1, result: {} },
+  ]);
+  await assert.rejects(send('application/jsonp'), McpProtocolError);
+  const transport = new StreamableHttpTransport({
+    url: URL_,
+    fetch: async () => new Response('', { headers: { 'content-type': 'text/event-stream-extra' } }),
+  });
+  await assert.rejects(transport.openStream({ signal: signal() }), McpProtocolError);
+});
+
+it('reports failed JSON and SSE response bodies without exposing reader diagnostics', async () => {
+  const cause = new Error('private upstream response body');
+  for (const type of ['application/json', 'text/event-stream']) {
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.error(cause);
+            },
+          }),
+          { headers: { 'content-type': type } },
+        ),
+    });
+    await assert.rejects(
+      async () => {
+        const replies = await transport.send(
+          { jsonrpc: '2.0', id: 1, method: 'ping' },
+          { signal: signal() },
+        );
+        for await (const _ of replies) assert.fail('unexpected reply');
+      },
+      (error) =>
+        error instanceof McpHttpError &&
+        error.code === 'network' &&
+        error.cause === cause &&
+        !error.message.includes('private'),
+    );
+  }
+});
+
+it('releases an SSE body when its iterator is returned before or during a read', async () => {
+  for (const started of [false, true]) {
+    const controller = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          entered.resolve();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      fetch: async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+    });
+    const stream = await transport.openStream({ signal: controller.signal });
+    assert.ok(stream);
+    const iterator = stream[Symbol.asyncIterator]();
+    const pending = started ? iterator.next() : undefined;
+    if (pending) await entered.promise;
+    try {
+      const closed = await Promise.race([
+        iterator.return?.().then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 50)),
+      ]);
+      assert.equal(closed, true);
+      assert.equal(cancelled, true);
+      if (pending) assert.equal((await pending).done, true);
+    } finally {
+      controller.abort();
+      await pending?.catch(() => undefined);
+    }
+  }
+});
+
+function discoveryClient(
+  replies: (id: string | number) => import('../src/transport.ts').Replies,
+  options: Partial<Omit<ConstructorParameters<typeof McpClient>[0], 'transport'>> = {},
+): McpClient {
+  return new McpClient({
+    era: 'modern',
+    ...options,
+    transport: {
+      sessionId: undefined,
+      resetSession() {},
+      async close() {},
+      async send(message) {
+        return replies('id' in message ? (message.id ?? 0) : 0);
+      },
+    },
+  });
+}
+
+it('validates custom transport envelopes before connecting or delivering notifications', async () => {
+  for (const invalid of [
+    { method: 'notifications/tools/list_changed' },
+    { jsonrpc: '2.0', id: 1, result: { supportedVersions: ['2026-07-28'] }, method: 'ping' },
+    {
+      get jsonrpc(): never {
+        throw new Error('private transport payload');
+      },
+    },
+  ]) {
+    const client = discoveryClient((id) => [
+      invalid as never,
+      { jsonrpc: '2.0', id, result: { supportedVersions: ['2026-07-28'] } },
+    ]);
+    let notifications = 0;
+    client.onToolsChanged(() => notifications++);
+    try {
+      await assert.rejects(
+        client.connect(),
+        (e) => e instanceof McpProtocolError && !e.message.includes('private'),
+      );
+      assert.equal(notifications, 0);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+it('enforces a per-request message limit before dispatching excess notifications', async () => {
+  const notice = { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } as const;
+  const client = discoveryClient(
+    (id) => [notice, notice, { jsonrpc: '2.0', id, result: { supportedVersions: ['2026-07-28'] } }],
+    { maxReplyMessages: 1 },
+  );
+  let notifications = 0;
+  client.onToolsChanged(() => notifications++);
+  try {
+    await assert.rejects(client.connect(), McpProtocolError);
+    assert.equal(notifications, 1);
+  } finally {
+    await client.close();
+  }
+});
+
+it('keeps a valid custom transport reply when its iterator cleanup fails', async () => {
+  let returned = 0;
+  const client = discoveryClient((id) => ({
+    [Symbol.iterator]() {
+      return {
+        next: () => ({
+          done: false,
+          value: { jsonrpc: '2.0', id, result: { supportedVersions: ['2026-07-28'] } } as const,
+        }),
+        return() {
+          returned++;
+          throw new Error('private cleanup diagnostic');
+        },
+      };
+    },
+  }));
+  try {
+    assert.equal((await client.connect()).era, 'modern');
+    assert.equal(returned, 1);
+  } finally {
+    await client.close();
+  }
+});
+
+it('rejects malformed transport iterator flags before reading message data', async () => {
+  const client = discoveryClient(() => ({
+    [Symbol.iterator]() {
+      return { next: () => ({ done: 'invalid', value: null }) as never };
+    },
+  }));
+  try {
+    await assert.rejects(client.connect(), /invalid iterator result/);
+  } finally {
+    await client.close();
+  }
+});
+
+it('sanitizes errors raised while opening or inspecting a custom reply iterator', async () => {
+  const cause = new Error('private reader detail');
+  const fail = (): never => {
+    throw cause;
+  };
+  for (const source of [
+    { [Symbol.iterator]: fail },
+    {
+      [Symbol.iterator]: () => ({
+        next: () => ({
+          get done() {
+            return fail();
+          },
+        }),
+      }),
+    },
+    {
+      [Symbol.iterator]: () => ({
+        next: () => ({
+          done: false,
+          get value() {
+            return fail();
+          },
+        }),
+      }),
+    },
+  ]) {
+    const client = discoveryClient(() => source as never);
+    try {
+      await assert.rejects(
+        client.connect(),
+        (e) => e instanceof McpProtocolError && e.cause === cause && !e.message.includes('private'),
+      );
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+it('honors exact custom message byte and reply-count limits', async () => {
+  const reply = {
+    jsonrpc: '2.0',
+    id: 1,
+    result: { supportedVersions: ['2026-07-28'], name: '界' },
+  } as const;
+  const bytes = new TextEncoder().encode(JSON.stringify(reply)).length;
+  for (const maxMessageBytes of [bytes, bytes - 1]) {
+    const client = discoveryClient(() => [structuredClone(reply) as never], {
+      maxMessageBytes,
+      maxReplyMessages: 1,
+    });
+    try {
+      if (maxMessageBytes === bytes) assert.equal((await client.connect()).era, 'modern');
+      else await assert.rejects(client.connect(), McpProtocolError);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+it('guards lookup of the progress observer without skipping a tool call', async () => {
+  const server = new FakeLegacyServer();
+  await using client = new McpClient({
+    era: 'legacy',
+    transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+  });
+  let reads = 0;
+  const reply = await client.callTool(
+    'echo',
+    {},
+    {
+      get onProgress(): never {
+        reads++;
+        throw new Error('private observer detail');
+      },
+    },
+  );
+  assert.equal(reads, 1);
+  assert.deepEqual(reply.structuredContent, { n: 1 });
+});
+
+it('bounds tool and prompt arguments and sanitizes unreadable fields before transport I/O', async () => {
+  let sends = 0;
+  const client = discoveryClient(
+    () => {
+      sends++;
+      return [];
+    },
+    { maxMessageBytes: 100 },
+  );
+  const cause = new Error('private argument detail');
+  try {
+    for (const invoke of [
+      (args: Record<string, string>) => client.callTool('echo', args),
+      (args: Record<string, string>) => client.getPrompt('echo', args),
+    ]) {
+      await assert.rejects(
+        invoke({
+          get text(): never {
+            throw cause;
+          },
+        }),
+        (e) => e instanceof McpProtocolError && !e.message.includes('private'),
+      );
+      await assert.rejects(invoke([] as never), /arguments must be an object/i);
+      await assert.rejects(invoke({ text: '界'.repeat(40) }), McpProtocolError);
+    }
+    assert.equal(sends, 0);
+  } finally {
     await client.close();
   }
 });

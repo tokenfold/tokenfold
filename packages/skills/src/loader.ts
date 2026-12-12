@@ -110,7 +110,7 @@ export class SkillLoader {
     let ignoreBytes: Uint8Array | undefined;
     let ignore: GitignoreMatcher | undefined;
     if (listed.includes('.gitignore')) {
-      const bytes = await this.#read(at('.gitignore'), signal);
+      const bytes = await this.#read(at('.gitignore'), this.limits.fileBytes, signal);
       if (!bytes) return fail('not_found', 'The listed file disappeared.', at('.gitignore'));
       if (bytes.length > this.limits.fileBytes)
         return fail('file_too_large', `.gitignore is larger than ${this.limits.fileBytes} bytes.`);
@@ -164,9 +164,9 @@ export class SkillLoader {
     return this.#loadFiles(dir, entry, [entry], [], signal);
   }
 
-  async #read(path: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+  async #read(path: string, limit: number, signal?: AbortSignal): Promise<Uint8Array | undefined> {
     try {
-      return await readBytes(this.#source, path, signal);
+      return await readBytes(this.#source, path, limit, signal);
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof SkillError && error.code === 'not_found') return undefined;
@@ -187,10 +187,10 @@ export class SkillLoader {
     let entryBytes: Uint8Array | undefined;
     for (const path of paths.sort()) {
       const full = joinPath(root, path);
-      const bytes =
-        path === '.gitignore' && ignoreBytes ? ignoreBytes : await this.#read(full, signal);
-      if (!bytes) return failure('not_found', 'The file was not found.', full, diagnostics);
       const limit = path === entry ? this.limits.skillBytes : this.limits.fileBytes;
+      const bytes =
+        path === '.gitignore' && ignoreBytes ? ignoreBytes : await this.#read(full, limit, signal);
+      if (!bytes) return failure('not_found', 'The file was not found.', full, diagnostics);
       if (bytes.length > limit)
         return failure(
           'file_too_large',
@@ -207,7 +207,7 @@ export class SkillLoader {
           diagnostics,
         );
       const content = path === entry ? new Uint8Array(bytes) : bytes;
-      files.set(path, await sha256(content));
+      files.set(path, await sha256(content, signal));
       if (path === entry) entryBytes = content;
     }
     signal?.throwIfAborted();
@@ -228,7 +228,7 @@ export class SkillLoader {
       dir: root,
       entry,
       files,
-      digest: await skillDigest(files),
+      digest: await skillDigest(files, signal),
       body: parsed.body,
     });
     signal?.throwIfAborted();

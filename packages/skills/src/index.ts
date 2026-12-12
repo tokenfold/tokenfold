@@ -1,18 +1,20 @@
 export { splitArguments, withArguments } from './arguments.ts';
 export {
   BUNDLE_SCHEMA,
-  BundleBuilder,
   type BundleManifest,
-  type BundleSignature,
-  BundleSigner,
   type BundleTrust,
+  buildBundle,
   type ManifestSkill,
   type OpenBundleOptions,
   parseManifest,
-  SIGNATURE_SCHEMA,
   SkillBundle,
-  verifyBundleSignature,
 } from './bundle.ts';
+export {
+  type BundleSignature,
+  BundleSigner,
+  SIGNATURE_SCHEMA,
+  verifyBundleSignature,
+} from './bundle-signer.ts';
 export { skillDigest } from './digests.ts';
 export { SkillError } from './errors.ts';
 export {

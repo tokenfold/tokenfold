@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import {
+  AllowAllPolicy,
   type ApprovalAnswer,
   GateChain,
   GrantCache,
@@ -84,4 +85,89 @@ it('applies steering backpressure, acknowledges a batch and rejects undelivered 
   const undelivered = queue.push(message);
   queue.close();
   await assert.rejects(undelivered, { code: 'steer_not_delivered' });
+});
+
+it('honors cancellation while reading a policy verdict or approval answer', async () => {
+  for (const stage of ['policy', 'approval'] as const) {
+    const controller = new AbortController();
+    const reason = new Error('approval cancelled');
+    const grants = new GrantCache();
+    let approvals = 0;
+    const gate = new PolicyGate({
+      grants,
+      policy: {
+        decide: async () => ({
+          get ask() {
+            if (stage === 'policy') controller.abort(reason);
+            return { prompt: 'Read?' };
+          },
+        }),
+      },
+      approver: {
+        approve: async () => {
+          approvals++;
+          return {
+            approved: true,
+            get grant() {
+              controller.abort(reason);
+              return { ttlMs: 60_000 };
+            },
+          };
+        },
+      },
+    });
+    await assert.rejects(gate.check(call, controller.signal), (e) => e === reason);
+    assert.equal(approvals, stage === 'policy' ? 0 : 1);
+    assert.equal(grants.has(call.name), false);
+  }
+});
+
+it('stops the chain when reading a gate decision cancels the run', async () => {
+  const controller = new AbortController();
+  const reason = new Error('cancelled');
+  let calls = 0;
+  const chain = new GateChain([
+    {
+      check: async () => ({
+        get allow(): true {
+          controller.abort(reason);
+          return true;
+        },
+      }),
+    },
+    {
+      check: async () => {
+        calls++;
+        return { allow: true };
+      },
+    },
+  ]);
+  await assert.rejects(chain.check(call, controller.signal), (error) => error === reason);
+  assert.equal(calls, 0);
+});
+
+it('honors cancellation for direct users of the built-in policies', async () => {
+  const reason = new Error('cancel decision');
+  const aborted = AbortSignal.abort(reason);
+  for (const policy of [new AllowAllPolicy(), new ToolRulesPolicy({ otherwise: 'allow' })])
+    await assert.rejects(policy.decide(call, undefined, aborted), (error) => error === reason);
+});
+
+it('keeps existing grants when the clock cannot supply a finite expiry', () => {
+  let now = 100;
+  const grants = new GrantCache({
+    maxGrants: 1,
+    clock: {
+      now: () => now,
+      sleep: async () => {},
+    },
+  });
+  grants.grant('one', 1000);
+  now = Infinity;
+  assert.throws(() => grants.grant('two', 1000), RangeError);
+  now = 100;
+  assert.equal(grants.has('one'), true);
+  assert.equal(grants.has('two'), false);
+  now = -Infinity;
+  assert.equal(grants.has('one'), false);
 });

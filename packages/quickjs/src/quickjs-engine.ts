@@ -1,8 +1,20 @@
 // A `ScriptEngine` on QuickJS compiled to WebAssembly (quickjs-wasi). Adapted from the QuickJS
 // engines of felix (the VM bridge) and pi (the seeded clock and randomness); see the README.
 
-import type { ScriptEngine, ScriptHost, ScriptRunOptions } from '@tokenfold/runtime';
-import { type Json, raceAbort, requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
+import {
+  type ScriptEngine,
+  type ScriptHost,
+  type ScriptRunOptions,
+  ScriptToolDenialError,
+} from '@tokenfold/runtime';
+import {
+  type Json,
+  raceAbort,
+  requireInteger,
+  SystemClock,
+  safeCall,
+  TokenfoldError,
+} from '@tokenfold/util';
 import { type JSValueHandle, QuickJS } from 'quickjs-wasi';
 
 /** A script's own failure, as `Name: message (line L:C)`. */
@@ -260,16 +272,20 @@ export class QuickJsEngine implements ScriptEngine {
             inFlight--;
             if (!alive) return;
             checkActive();
-            vm.hostToHandle(toJson(value)).consume((handle) => promise.resolve(handle));
+            try {
+              vm.hostToHandle(toJson(value)).consume((handle) => promise.resolve(handle));
+            } catch (cause) {
+              throw new ScriptError('The tool result could not be serialized.', { cause });
+            }
             drain();
           },
           (error: unknown) => {
             inFlight--;
             if (!alive) return;
             checkActive();
-            vm.newError(error instanceof Error ? error.message : String(error)).consume((handle) =>
-              promise.reject(handle),
-            );
+            vm.newError(
+              error instanceof ScriptToolDenialError ? error.message : 'The tool call failed.',
+            ).consume((handle) => promise.reject(handle));
             drain();
           },
         )
@@ -293,7 +309,7 @@ export class QuickJsEngine implements ScriptEngine {
           ? dumped[0]
           : dumped.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' ');
       checkActive();
-      host.print(output);
+      safeCall(() => host.print(output), []);
       return vm.undefined;
     };
 

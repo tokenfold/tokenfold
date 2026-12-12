@@ -1,4 +1,4 @@
-import { Glob } from '@tokenfold/util';
+import { Glob, requireInteger } from '@tokenfold/util';
 import type {
   Constraint,
   DecisionRequest,
@@ -29,10 +29,15 @@ const matchesAny = (globs: readonly Glob[], value: string): boolean =>
  * The built-in engine, with Cedar's semantics: deny by default, any matching `forbid` wins, an
  * `escalate` needs approval even when a `permit` also matches, and a constraint that cannot be
  * evaluated (its input missing or of the wrong type) is an error, which the policy turns into a
- * denial. Documents are compiled once and cached per document object.
+ * denial. Compiled glob patterns are reused across evaluations.
  */
 export class RuleEngine implements PolicyEngine {
-  readonly #compiled = new WeakMap<PolicyDocument, Compiled>();
+  readonly #patterns = new Map<string, Glob>();
+  readonly #maxPatterns: number;
+
+  constructor(options: { maxPatterns?: number } = {}) {
+    this.#maxPatterns = requireInteger(options.maxPatterns ?? 1024, 'maxPatterns', { min: 1 });
+  }
 
   evaluate(doc: PolicyDocument, request: DecisionRequest): EngineVerdict {
     const compiled = this.#compile(doc);
@@ -108,30 +113,35 @@ export class RuleEngine implements PolicyEngine {
   }
 
   #compile(doc: PolicyDocument): Compiled {
-    const cached = this.#compiled.get(doc);
-    if (cached !== undefined) return cached;
-    const compiled: Compiled = {
+    return {
       rules: doc.rules.map((rule) => ({
         rule,
-        tools: rule.tools.map((g) => new Glob(g)),
-        agents: rule.agents?.map((g) => new Glob(g)),
-        onBehalfOf: rule.onBehalfOf?.map((g) => new Glob(g)),
+        tools: rule.tools.map((g) => this.#glob(g)),
+        agents: rule.agents?.map((g) => this.#glob(g)),
+        onBehalfOf: rule.onBehalfOf?.map((g) => this.#glob(g)),
         denyGlobs: new Map(
           (rule.constraints ?? [])
             .filter((c) => c.kind === 'deny_glob')
             .map((c) => [
               c.id,
-              c.values.map(
-                (g) => new Glob(g, { ignoreCase: c.kind === 'deny_glob' && c.ignoreCase === true }),
-              ),
+              c.values.map((g) => this.#glob(g, c.kind === 'deny_glob' && c.ignoreCase === true)),
             ]),
         ),
       })),
-      revokedAgents: (doc.revoked?.agents ?? []).map((g) => new Glob(g)),
-      revokedTools: (doc.revoked?.tools ?? []).map((g) => new Glob(g)),
+      revokedAgents: (doc.revoked?.agents ?? []).map((g) => this.#glob(g)),
+      revokedTools: (doc.revoked?.tools ?? []).map((g) => this.#glob(g)),
     };
-    this.#compiled.set(doc, compiled);
-    return compiled;
+  }
+
+  #glob(pattern: string, ignoreCase = false): Glob {
+    const key = (ignoreCase ? 'i' : 's') + pattern;
+    const cached = this.#patterns.get(key);
+    if (cached !== undefined) return cached;
+    const glob = new Glob(pattern, { ignoreCase });
+    if (this.#patterns.size >= this.#maxPatterns)
+      this.#patterns.delete(this.#patterns.keys().next().value!);
+    this.#patterns.set(key, glob);
+    return glob;
   }
 }
 

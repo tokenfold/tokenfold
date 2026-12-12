@@ -1,14 +1,14 @@
 // OpenTelemetry GenAI semantic conventions over structural types: anything shaped like a
 // `@tokenfold/ai` model or `@tokenfold/agent` observer works, without importing either package.
 
-import { clip, requireInteger } from '@tokenfold/util';
+import { clip, requireInteger, safeCall } from '@tokenfold/util';
 import type { Counter, Histogram } from './meter.ts';
-import type { Span } from './span.ts';
+import { errorType, recordErrorType, type Span } from './span.ts';
 import type { Tracer } from './tracer.ts';
 import type { SpanContext } from './types.ts';
 
 /** GenAI attribute and metric names. */
-export const GenAI = {
+const names = {
   OPERATION: 'gen_ai.operation.name',
   PROVIDER: 'gen_ai.provider.name',
   REQUEST_MODEL: 'gen_ai.request.model',
@@ -34,14 +34,16 @@ export const GenAI = {
   METRIC_OPERATION_DURATION: 'gen_ai.client.operation.duration',
 } as const;
 
+export const GenAI: typeof names = Object.freeze(names);
+
 /** Token-count bucket bounds the conventions recommend for `gen_ai.client.token.usage`. */
-export const TOKEN_BOUNDARIES: readonly number[] = [
+export const TOKEN_BOUNDARIES: readonly number[] = Object.freeze([
   1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864,
-];
+]);
 /** Duration bucket bounds, in seconds, for `gen_ai.client.operation.duration`. */
-export const DURATION_BOUNDARIES: readonly number[] = [
+export const DURATION_BOUNDARIES: readonly number[] = Object.freeze([
   0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
-];
+]);
 
 /** Token usage as `@tokenfold/ai` reports it. */
 export interface UsageLike {
@@ -149,48 +151,61 @@ export class TracedModel<M extends ModelLike> {
       [GenAI.PROVIDER]: this.provider,
       [GenAI.REQUEST_MODEL]: this.id,
     };
-    const span = this.#tracer.startSpan({
-      name: `chat ${this.id}`,
-      kind: 'client',
-      ...(parent === undefined ? {} : { parent }),
-      attributes: {
-        ...base,
-        [GenAI.REQUEST_MAX_TOKENS]: r.maxOutputTokens,
-        [GenAI.REQUEST_TEMPERATURE]: r.temperature,
-        [GenAI.CONVERSATION_ID]: this.#options.conversationId,
-      },
-    });
+    let span: Span;
+    try {
+      span = this.#tracer.startSpan({
+        name: `chat ${this.id}`,
+        kind: 'client',
+        ...(parent === undefined ? {} : { parent }),
+        attributes: {
+          ...base,
+          [GenAI.REQUEST_MAX_TOKENS]: r.maxOutputTokens,
+          [GenAI.REQUEST_TEMPERATURE]: r.temperature,
+          [GenAI.CONVERSATION_ID]: this.#options.conversationId,
+        },
+      });
+    } catch {
+      yield* this.#inner.stream(request as never) as AsyncIterable<EventOf<M>>;
+      return;
+    }
     const started = performance.now();
-    let errorType: string | undefined;
+    let failureType: string | undefined;
     let reported: UsageLike | undefined;
     try {
       for await (const event of this.#inner.stream(request as never) as AsyncIterable<EventOf<M>>) {
-        const e = event as ModelEventLike;
-        if (e.type === 'usage' && e.usage !== undefined) reported = { ...e.usage };
-        if (e.type === 'done') {
-          if (e.message?.stopReason !== undefined)
-            span.setAttribute(GenAI.RESPONSE_FINISH_REASONS, [e.message.stopReason]);
-          if (e.message?.model !== undefined)
-            span.setAttribute(GenAI.RESPONSE_MODEL, e.message.model);
-          const usage = e.usage ?? reported;
-          if (usage !== undefined) {
-            span.setAttributes(usageAttributes(usage));
-            this.#tokens.record(usage.inputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'input' });
-            this.#tokens.record(usage.outputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'output' });
+        safeCall(() => {
+          const e = event as ModelEventLike;
+          if (e.type === 'usage' && e.usage !== undefined) reported = { ...e.usage };
+          if (e.type === 'done') {
+            if (e.message?.stopReason !== undefined)
+              span.setAttribute(GenAI.RESPONSE_FINISH_REASONS, [e.message.stopReason]);
+            if (e.message?.model !== undefined)
+              span.setAttribute(GenAI.RESPONSE_MODEL, e.message.model);
+            const usage = e.usage ?? reported;
+            if (usage !== undefined) {
+              span.setAttributes(usageAttributes(usage));
+              this.#tokens.record(usage.inputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'input' });
+              this.#tokens.record(usage.outputTokens, { ...base, [GenAI.TOKEN_TYPE]: 'output' });
+            }
           }
-        }
+        }, []);
         yield event;
       }
     } catch (error) {
-      errorType = error instanceof Error ? error.name : typeof error;
-      span.recordError(error);
+      const type = errorType(error);
+      failureType = type;
+      safeCall(() => recordErrorType(span, type), []);
       throw error;
     } finally {
-      this.#duration.record((performance.now() - started) / 1000, {
-        ...base,
-        [GenAI.ERROR_TYPE]: errorType,
-      });
-      span.end();
+      safeCall(
+        () =>
+          this.#duration.record((performance.now() - started) / 1000, {
+            ...base,
+            [GenAI.ERROR_TYPE]: failureType,
+          }),
+        [],
+      );
+      safeCall(() => span.end(), []);
     }
   }
 }

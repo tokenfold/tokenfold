@@ -1,6 +1,7 @@
 import {
   Agent,
   type AgentOptions,
+  awaitCheckpoint,
   type Checkpointer,
   PendingCheckpointError,
   type RunResult,
@@ -16,16 +17,13 @@ import {
   TokenfoldError,
 } from '@tokenfold/util';
 import type { Compactor } from './compactor.ts';
+import { copyMessage } from './copy-message.ts';
+import { GateChain } from './gate-chain.ts';
+import type { GrantCache } from './grant-cache.ts';
 import { interruptedResult } from './interrupted-result.ts';
-import {
-  type Approver,
-  GateChain,
-  type GrantCache,
-  PolicyGate,
-  type Principal,
-  type ToolPolicy,
-} from './policy.ts';
-import type { SessionStore } from './session-store.ts';
+import type { Approver, Principal, ToolPolicy } from './policy.ts';
+import { PolicyGate } from './policy-gate.ts';
+import { MemorySessionStore, type SessionStore } from './session-store.ts';
 import { SteerQueue } from './steer-queue.ts';
 import { SystemPromptBuilder } from './system-prompt.ts';
 
@@ -48,6 +46,8 @@ export interface HarnessOptions {
   readonly compactor?: Compactor;
   /** Follow-ups and steering messages that may wait at once. Defaults to 8 each. */
   readonly maxPending?: number;
+  /** Most historical messages accepted from one store read. Defaults to the memory store capacity or 100,000. */
+  readonly maxRestoredMessages?: number;
   readonly steeringMode?: 'one-at-a-time' | 'all';
   /** Names the conversation in each call's `operationId`, such as a thread id. */
   readonly operationScope?: string;
@@ -83,6 +83,7 @@ export class Harness {
   readonly #steers: SteerQueue;
   readonly #clock: Clock;
   readonly #maxPending: number;
+  readonly #maxRestoredMessages: number;
   readonly #pending: Task[] = [];
   #active: AbortController | undefined;
   #closed = false;
@@ -93,9 +94,14 @@ export class Harness {
     if (options.approver !== undefined && options.policy === undefined) {
       throw new TypeError('An approver needs a policy to ask it.');
     }
-    this.#o = options;
+    this.#o = { ...options };
     this.#clock = options.clock ?? new SystemClock();
     this.#maxPending = requireInteger(options.maxPending ?? 8, 'maxPending', { min: 1, max: 1000 });
+    this.#maxRestoredMessages = requireInteger(
+      options.maxRestoredMessages ??
+        (this.#o.store instanceof MemorySessionStore ? this.#o.store.maxMessages : 100_000),
+      'maxRestoredMessages',
+    );
     this.#steers = new SteerQueue({
       maxQueued: this.#maxPending,
       ...(options.steeringMode === undefined ? {} : { mode: options.steeringMode }),
@@ -136,15 +142,7 @@ export class Harness {
 
   /** Runs a prompt now. Refuses while another prompt is running or queued. */
   prompt(input: Input, signal?: AbortSignal): Promise<RunResult> {
-    if (this.#active !== undefined || this.#pending.length > 0) {
-      return Promise.reject(
-        new TokenfoldError(
-          'busy',
-          'A prompt is already running. Use followUp to queue one, or steer to talk to it.',
-        ),
-      );
-    }
-    return this.#enqueue(input, signal);
+    return this.#enqueue(input, signal, true);
   }
 
   /** Runs a prompt after the running one (and any queued before it) finishes. */
@@ -161,9 +159,10 @@ export class Harness {
   }
 
   /** Delivers a message to the running prompt at its next turn. Resolves when delivered. */
-  steer(input: Input): Promise<void> {
+  steer(input: Input, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#closed) return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
-    return this.#steers.push(toUser(input));
+    return this.#steers.push(typeof input === 'string' ? toUser(input) : input, signal);
   }
 
   /** Stops the running prompt and cancels queued follow-ups. */
@@ -183,12 +182,28 @@ export class Harness {
     this.close();
   }
 
-  #enqueue(input: Input | undefined, signal: AbortSignal | undefined): Promise<RunResult> {
-    if (this.#closed) return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
-    if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.#active !== undefined && this.#pending.length >= this.#maxPending) {
-      return Promise.reject(new TokenfoldError('queue_full', 'Too many prompts are waiting.'));
-    }
+  #enqueue(
+    input: Input | undefined,
+    signal: AbortSignal | undefined,
+    exclusive = false,
+  ): Promise<RunResult> {
+    const refused = (): Promise<never> | undefined => {
+      if (this.#closed)
+        return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
+      if (signal?.aborted) return Promise.reject(signal.reason);
+      if (exclusive && (this.#active !== undefined || this.#pending.length > 0))
+        return Promise.reject(
+          new TokenfoldError(
+            'busy',
+            'A prompt is already running. Use followUp to queue one, or steer to talk to it.',
+          ),
+        );
+      if (this.#active !== undefined && this.#pending.length >= this.#maxPending)
+        return Promise.reject(new TokenfoldError('queue_full', 'Too many prompts are waiting.'));
+      return undefined;
+    };
+    const before = refused();
+    if (before) return before;
     const { promise, resolve, reject } = Promise.withResolvers<RunResult>();
     const onAbort = (): void => {
       const index = this.#pending.indexOf(task);
@@ -201,7 +216,9 @@ export class Harness {
         ? undefined
         : typeof input === 'string'
           ? toUser(input)
-          : structuredClone(toUser(input));
+          : toUser(copyMessage(() => input));
+    const after = refused();
+    if (after) return after;
     const task: Task = { input: message, signal, resolve, reject, onAbort };
     this.#pending.push(task);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -257,7 +274,22 @@ export class Harness {
     const { store } = this.#o;
     const saved = await raceAbort(store.read(signal), signal);
     signal.throwIfAborted();
-    const messages = [...saved];
+    if (!Array.isArray(saved))
+      throw new TokenfoldError(
+        'invalid_session',
+        'The session store must return an array of messages.',
+      );
+    const count = saved.length;
+    if (!Number.isSafeInteger(count) || count < 0 || count > this.#maxRestoredMessages)
+      throw new TokenfoldError(
+        'session_full',
+        `The transcript exceeds the restoration limit of ${this.#maxRestoredMessages} messages.`,
+      );
+    const messages: Message[] = [];
+    for (let i = 0; i < count; i++) {
+      messages.push(copyMessage(() => saved[i]!));
+      signal.throwIfAborted();
+    }
     const open = Agent.unresolvedCalls(messages);
     let resume = false;
     const replayInterrupted = this.#o.replayInterrupted === true && input === undefined;
@@ -268,12 +300,12 @@ export class Harness {
         continue;
       }
       const result = interruptedResult(call.id, safe);
-      await store.append(result, signal);
+      await awaitCheckpoint(store.append(result, signal), signal);
       signal.throwIfAborted();
       messages.push(result);
     }
     if (input !== undefined) {
-      await store.append(input, signal);
+      await awaitCheckpoint(store.append(input, signal), signal);
       signal.throwIfAborted();
       messages.push(input);
     } else if (!resume) {

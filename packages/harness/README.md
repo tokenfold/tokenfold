@@ -36,7 +36,7 @@ For a runnable two-prompt example, see [Carry a conversation across prompts](../
 |---|---|
 | `prompt(input)` | Runs now. Refuses with `busy` while another prompt runs or waits |
 | `followUp(input)` | Queues a prompt to run after the current one |
-| `steer(input)` | Delivers a message to the running prompt at its next turn. Resolves once delivered; rejects if the prompt ends first |
+| `steer(input, signal?)` | Delivers a message to the running prompt at its next turn. Resolves once delivered. Aborting its signal withdraws a queued message and frees its slot. |
 | `resume()` | Runs again on the saved conversation without a new message, for a turn that failed partway |
 | `stop()` | Stops the running prompt and cancels queued follow-ups |
 | `close()` | Stops everything and refuses further prompts (also `await using`) |
@@ -46,18 +46,28 @@ as "outcome unknown", so the model knows to check before repeating it. With
 `replayInterrupted: true`, `resume()` instead runs the replay-safe calls again.
 
 Stopping a prompt releases a pending session read. If a transcript append has already
-started, the harness keeps the session busy until it settles. An agent checkpoint that
-outlasts its signal rejects the active prompt with `PendingCheckpointError`. A later
+started, the harness keeps the session busy until it settles. A transcript write that
+outlasts cancellation rejects the active prompt with `PendingCheckpointError`. This includes
+saving the initial user message and recording interrupted tool results. A later
 `resume()` reads the stored transcript after settlement. Queued follow-ups and steering messages retain the
-content they had when submitted.
+content they had when submitted. Direct users of `SteerQueue.push(message, signal?)` can withdraw a queued message by aborting its signal. Disposing the queue rejects outstanding receipts.
 
 ## Sessions
+
+`MemorySessionStore.close()` and async disposal release the transcript, operation IDs, and saved compaction. Subsequent session operations reject with code `closed`. The application owns the store and can close it independently of the harness.
+
+Set `maxRestoredMessages` on the harness to bound the number of historical messages accepted before starting a run. The default is the memory store’s configured capacity, or 100,000 for a custom store.
+
+The store validates each restored or appended message after copying it. A malformed message rejects with `invalid_message` before it can consume an operation ID.
 
 `SessionStore` is four methods: `read`, `append`, `readCompaction` and `writeCompaction`. It is
 append-only, and messages are never rewritten. Implement it over your database and check it with
 `sessionStoreConformance` from `@tokenfold/harness/testing`.
 
 ## Compaction
+
+Cancelling compaction stops the caller’s wait. A pending summary write keeps its place until
+storage settles, so a retry uses the last committed summary.
 
 `Compactor` keeps the conversation within the model's context window, in two steps:
 
@@ -69,7 +79,7 @@ append-only, and messages are never rewritten. Implement it over your database a
    cut never separates a tool call from its result.
 
 The stored transcript is never rewritten. Kept replies made against the full history lose their
-provider signatures, since those no longer match the context. A `retain` function can keep
+provider signatures, since those no longer match the context. Retention considers the newest `maxRetainedKeys` keys (default 1,024) and selects up to `maxRetainedChars` characters of text (default 65,536). A `retain` function can keep
 chosen results, such as loaded skill instructions, verbatim after the summary.
 `compactNow(signal, focus)` compacts on request (`/compact`).
 
@@ -100,3 +110,5 @@ approval only for the same tool, subject, tenant and delegated principal. With n
 `ask` without a cached grant is a denial.
 Policy fails closed: a policy or approver that throws stops the run, and the call doesn't run. When
 the agent also has its own `gate`, the policy runs first, and an edited input is what the gate sees.
+
+Direct calls to `AllowAllPolicy.decide` and `ToolRulesPolicy.decide` accept an optional cancellation signal as their third argument.

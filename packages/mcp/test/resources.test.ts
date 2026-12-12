@@ -683,3 +683,147 @@ for (const check of mcpTransportConformance(
   () => new StreamableHttpTransport({ url: URL_, fetch: new LegacyServer().fetch }),
 ))
   it(check.name, check.run);
+
+for (const era of ['legacy', 'modern'] as const) {
+  for (const phase of ['opening', 'reading'] as const) {
+    it(`stops ${era} listening while the transport is ${phase} and closes its iterator`, async () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      const stream: AsyncIterable<never> = {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              entered.resolve();
+              await release.promise;
+              return { done: true, value: undefined };
+            },
+            async return() {
+              closed.resolve();
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      };
+      const open = async () => {
+        if (phase === 'opening') {
+          entered.resolve();
+          await release.promise;
+        }
+        return stream;
+      };
+      const server = era === 'legacy' ? new LegacyServer() : new ModernServer();
+      const transport = new StreamableHttpTransport({ url: URL_, fetch: server.fetch });
+      const send = transport.send.bind(transport);
+      transport.send = (message, options) =>
+        'method' in message && message.method === 'subscriptions/listen'
+          ? open()
+          : send(message, options);
+      transport.openStream = open;
+      await using client = new McpClient({ era, transport });
+      const stop = new AbortController();
+      const listening = client.listen({ signal: stop.signal });
+      await entered.promise;
+      stop.abort();
+      try {
+        assert.equal(
+          await Promise.race([listening, new Promise((r) => setTimeout(r, 0))]),
+          'aborted',
+        );
+      } finally {
+        release.resolve();
+        await listening;
+      }
+      await closed.promise;
+    });
+  }
+}
+
+it('stops listening during a reconnect delay even when the clock ignores cancellation', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const server = new LegacyServer();
+  server.streams.push(503);
+  await using client = server.client({
+    clock: {
+      now: () => 0,
+      sleep: async () => {
+        entered.resolve();
+        await release.promise;
+      },
+    },
+  });
+  const stop = new AbortController();
+  const listening = client.listen({ signal: stop.signal });
+  await entered.promise;
+  stop.abort();
+  try {
+    assert.equal(await Promise.race([listening, new Promise((r) => setTimeout(r, 0))]), 'aborted');
+  } finally {
+    release.resolve();
+    await listening;
+  }
+});
+
+it('checks the watch limit before reading resources and enforces the configured listener limit', async () => {
+  let reads = 0;
+  const resources = ['file:///one', 'file:///two'];
+  Object.defineProperty(resources, 0, {
+    get() {
+      reads++;
+      return 'file:///one';
+    },
+  });
+  const server = new LegacyServer();
+  await using client = server.client({ maxWatchedResources: 1, maxListeners: 1 });
+  await assert.rejects(client.listen({ resources }), /at most 1/);
+  assert.equal(reads, 0);
+  const remove = client.onResourcesChanged(() => {});
+  assert.throws(() => client.onResourcesChanged(() => {}), RangeError);
+  remove();
+  client.onResourcesChanged(() => {});
+  assert.throws(() => server.client({ maxListeners: -1 }), RangeError);
+  assert.throws(() => server.client({ maxWatchedResources: -1 }), RangeError);
+});
+
+it('guards lookup of the open observer without dropping the notification stream', async () => {
+  const server = new LegacyServer();
+  const pipe = new Pipe();
+  server.streams.push(pipe);
+  await using client = server.client();
+  const stop = new AbortController();
+  client.onToolsChanged(() => stop.abort());
+  pipe.send(note('notifications/tools/list_changed'));
+  assert.equal(
+    await client.listen({
+      signal: stop.signal,
+      get onOpen(): never {
+        throw new Error('observer unavailable');
+      },
+    }),
+    'aborted',
+  );
+});
+
+it('rejects unreadable legacy stream events before delivering notifications', async () => {
+  const cause = new Error('private event detail');
+  const server = new LegacyServer();
+  const transport = new StreamableHttpTransport({ url: URL_, fetch: server.fetch });
+  transport.openStream = async () =>
+    (async function* () {
+      yield {
+        get id(): string {
+          throw cause;
+        },
+        message: { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } as const,
+      };
+    })();
+  await using client = new McpClient({ era: 'legacy', transport });
+  let notifications = 0;
+  client.onToolsChanged(() => notifications++);
+  await assert.rejects(
+    client.listen({ reconnect: { maxAttempts: 1, initialDelayMs: 1 } }),
+    (e) => e instanceof McpProtocolError && e.cause === cause && !e.message.includes('private'),
+  );
+  assert.equal(notifications, 0);
+});

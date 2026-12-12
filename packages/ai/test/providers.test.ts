@@ -643,6 +643,16 @@ describe('GeminiModel', () => {
   });
 
   it('maps stream errors', async () => {
+    const privateStatus = [{ error: { status: 'private diagnostic' } }];
+    await assert.rejects(
+      collect(
+        create(() => sseResponse(privateStatus)).model.stream({ messages: [], signal: signal() }),
+      ),
+      (e: unknown) =>
+        e instanceof ProviderError &&
+        e.code === 'stream_error' &&
+        !e.message.includes('private diagnostic'),
+    );
     const busy = [{ error: { code: 503, status: 'UNAVAILABLE', message: 'try later' } }];
     await assert.rejects(
       collect(create(() => sseResponse(busy)).model.stream({ messages: [], signal: signal() })),
@@ -717,6 +727,23 @@ describe('BedrockModel', () => {
     sessionToken: 'TOKEN',
   });
   const model = 'us.anthropic.claude-sonnet-4-5-20250929-v1:0';
+
+  it('enforces the configured event limit for binary Bedrock frames', async () => {
+    const run = (maxEventBytes: number) =>
+      complete(
+        new BedrockModel({
+          model,
+          region: 'us-east-1',
+          apiKey: 'k',
+          maxEventBytes,
+          fetch: fakeFetch(() => eventStreamResponse(bedrockReply)).fetch,
+        }),
+        { messages: [], signal: signal() },
+      );
+    const largest = Math.max(...bedrockReply.map((frame) => frame.length));
+    await run(largest);
+    for (const limit of [1, largest - 1]) await assert.rejects(run(limit), /bad frame length/);
+  });
 
   it('signs with SigV4, encodes the model id, and parses the event stream', async () => {
     const fake = fakeFetch(() => eventStreamResponse(bedrockReply));
@@ -1025,6 +1052,7 @@ describe('BedrockModel', () => {
     for (const [kind, retryable] of [
       ['InternalServerException', true],
       ['ValidationException', false],
+      ['private diagnostic', false],
     ] as const) {
       const exception = encodeEventStreamMessage(
         { ':message-type': 'exception', ':exception-type': kind },
@@ -1061,6 +1089,43 @@ describe('BedrockModel', () => {
 });
 
 describe('SigV4Signer', () => {
+  it('guards acquisition and malformed credential fields before signing', async () => {
+    const cause = new Error('private credential diagnostic');
+    const secret = 'private credential value';
+    for (const credentials of [
+      () => {
+        throw cause;
+      },
+      async () => {
+        throw cause;
+      },
+      () => ({ accessKeyId: 'id', secretAccessKey: 'key', sessionToken: `${secret}\ninvalid` }),
+      () => ({
+        accessKeyId: 'id',
+        secretAccessKey: 'key',
+        get sessionToken(): string {
+          throw cause;
+        },
+      }),
+    ]) {
+      const signer = new SigV4Signer({ region: 'us-east-1', service: 'bedrock', credentials });
+      await assert.rejects(
+        signer.sign({
+          method: 'GET',
+          url: 'https://example.com',
+          headers: new Headers(),
+          body: '',
+        }),
+        (e) =>
+          e instanceof Error &&
+          'code' in e &&
+          e.code === 'invalid_credentials' &&
+          !e.message.includes('private') &&
+          e.cause !== undefined,
+      );
+    }
+  });
+
   it('matches the AWS get-vanilla test vector', async () => {
     const signer = new SigV4Signer({
       region: 'us-east-1',
@@ -1347,5 +1412,33 @@ describe('Model conformance', () => {
   };
   for (const [name, create] of Object.entries(suites)) {
     for (const check of modelConformance(create)) it(`${name}: ${check.name}`, () => check.run());
+  }
+});
+
+it('forwards Bedrock model cancellation to AWS credential acquisition', async () => {
+  const started = Promise.withResolvers<AbortSignal | undefined>();
+  const release = Promise.withResolvers<{ accessKeyId: string; secretAccessKey: string }>();
+  const controller = new AbortController();
+  const model = new BedrockModel({
+    model: 'sample',
+    region: 'us-east-1',
+    credentials: (signal?: AbortSignal) => {
+      started.resolve(signal);
+      return release.promise;
+    },
+    fetch: () => {
+      throw new Error('unexpected fetch');
+    },
+  });
+  const pending = model
+    .stream({ messages: [userMessage('hello')], signal: controller.signal })
+    .next();
+  const received = await started.promise;
+  controller.abort();
+  try {
+    await assert.rejects(pending, (e) => e === controller.signal.reason);
+    assert.equal(received, controller.signal);
+  } finally {
+    release.resolve({ accessKeyId: 'sample', secretAccessKey: 'sample' });
   }
 });

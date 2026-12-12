@@ -12,6 +12,7 @@ import {
 import type { DurableStep, DurableTranscript, PromptLock } from './durable.ts';
 import { WorkspaceError } from './errors.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
+import type { Shell } from './shell.ts';
 import type { WebSearchProvider } from './web-search.ts';
 import type { Workspace } from './workspace.ts';
 
@@ -640,6 +641,47 @@ export function webSearchProviderConformance(
           return;
         }
         throw new Error('Provider ignored an aborted signal.');
+      },
+    },
+  ];
+}
+
+/** Supply a successful command whose output starts with four ASCII bytes. */
+export function shellConformance(
+  create: () => Shell,
+  command: string | readonly string[],
+): ConformanceCase[] {
+  return [
+    {
+      name: 'caps combined output even when the progress observer throws',
+      async run() {
+        const result = await create().exec(command, {
+          timeoutMs: 5000,
+          maxOutputBytes: 3,
+          onOutput() {
+            throw new Error('observer failed');
+          },
+        });
+        if (
+          result.exitCode !== 0 ||
+          result.timedOut ||
+          !result.truncated ||
+          new TextEncoder().encode(result.output).length !== 3
+        )
+          throw new Error('Shell did not cap output at three bytes.');
+      },
+    },
+    {
+      name: 'rejects a cancelled command with the abort reason',
+      async run() {
+        const signal = AbortSignal.abort(new Error('cancelled'));
+        try {
+          await create().exec(command, { timeoutMs: 5000, maxOutputBytes: 4, signal });
+        } catch (error) {
+          if (error === signal.reason) return;
+          throw error;
+        }
+        throw new Error('Shell ignored cancellation.');
       },
     },
   ];

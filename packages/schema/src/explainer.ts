@@ -122,7 +122,7 @@ export class Explainer {
   #walkRef(ref: string, base: string, v: unknown, path: string, out: ValidationIssue[]): void {
     const target = this.#c.r.resolve(ref, base);
     if (target.node === false && this.#c.r.isUnresolved(ref, base)) {
-      this.#add(out, { path, keyword: '$ref', message: `unresolved reference ${ref}` });
+      this.#add(out, { path, keyword: '$ref', message: 'unresolved schema reference' });
       return;
     }
     if (!isSchemaObject(target.node) || typeof v !== 'object' || v === null) {

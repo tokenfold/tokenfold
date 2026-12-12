@@ -20,24 +20,34 @@ import {
   StreamableHttpTransport,
   toolDigest,
 } from '@tokenfold/mcp';
+import { MemoryTokenStore } from '@tokenfold/mcp/oauth';
 import { McpServerHandler } from '@tokenfold/mcp/server';
-import { mcpTransportConformance } from '@tokenfold/mcp/testing';
+import { mcpTransportConformance, tokenStoreConformance } from '@tokenfold/mcp/testing';
 import {
   DecisionLog,
+  DenyAllApprover,
   Enforcer,
   EnforcerToolPolicy,
   MemoryDecisionSink,
   Policy,
+  RuleEngine,
 } from '@tokenfold/policy';
+import {
+  decisionSinkConformance,
+  policyApproverConformance,
+  policyEngineConformance,
+} from '@tokenfold/policy/testing';
 import { QuickJsEngine } from '@tokenfold/quickjs';
 import {
   FilteredWorkspace,
+  MemoryShell,
   MemoryWebSearchProvider,
   MemoryWorkspace,
   ReadUrlTool,
   WebSearchTool,
   WorkspaceToolkit,
 } from '@tokenfold/runtime';
+import { shellConformance } from '@tokenfold/runtime/testing';
 import { s } from '@tokenfold/schema';
 import { MemorySkillSource, SkillLoader, SkillRegistry, SkillTool } from '@tokenfold/skills';
 import { skillSourceConformance } from '@tokenfold/skills/testing';
@@ -84,6 +94,14 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
   passed.push(`${Object.keys(ENTRY_POINTS).length} entry points load`);
 
   const adapterChecks = [
+    ...policyEngineConformance(() => new RuleEngine()),
+    ...policyApproverConformance(() => new DenyAllApprover()),
+    ...decisionSinkConformance(() => {
+      const sink = new MemoryDecisionSink();
+      return { sink, read: () => sink.records };
+    }),
+    ...shellConformance(() => new MemoryShell([{ command: 'sample', output: 'abcde' }]), 'sample'),
+    ...tokenStoreConformance(() => new MemoryTokenStore()),
     ...skillSourceConformance((files) => new MemorySkillSource(files)),
     ...mcpTransportConformance(
       () =>
@@ -97,7 +115,7 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
     ),
   ];
   for (const probe of adapterChecks) await probe.run();
-  passed.push('skill source and MCP transport conformance');
+  passed.push('decision sink, shell, skill source, token store and MCP transport conformance');
 
   check(canonicalJson({ b: 1, a: [true, null] }) === '{"a":[true,null],"b":1}', 'canonicalJson');
   passed.push('util and schema');

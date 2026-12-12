@@ -1,6 +1,7 @@
 import type { SteeringSource } from '@tokenfold/agent';
 import type { UserMessage } from '@tokenfold/ai';
 import { requireInteger, requireOneOf, TokenfoldError } from '@tokenfold/util';
+import { copyMessage } from './copy-message.ts';
 
 interface Steer {
   readonly message: UserMessage;
@@ -16,7 +17,7 @@ export class SteerQueue implements SteeringSource {
   readonly maxQueued: number;
   #mode: 'one-at-a-time' | 'all';
   #queue: Steer[] = [];
-  #open = false;
+  #run: object | undefined;
 
   constructor(options: { maxQueued: number; mode?: 'one-at-a-time' | 'all' }) {
     this.maxQueued = requireInteger(options.maxQueued, 'maxQueued');
@@ -33,7 +34,7 @@ export class SteerQueue implements SteeringSource {
 
   /** Accept steering for a run that has started. */
   open(): void {
-    this.#open = true;
+    this.#run ??= {};
   }
 
   /** The run ended: anything not delivered is refused. */
@@ -43,23 +44,44 @@ export class SteerQueue implements SteeringSource {
       'The run ended before the message was delivered.',
     ),
   ): void {
-    this.#open = false;
+    this.#run = undefined;
     for (const steer of this.#queue.splice(0)) steer.reject(reason);
   }
 
   /** Queues a message; resolves when it is handed to the run, rejects if the run ends first. */
-  push(message: UserMessage): Promise<void> {
-    if (!this.#open)
-      return Promise.reject(
-        new TokenfoldError('not_running', 'There is no running prompt to steer.'),
-      );
-    if (this.#queue.length >= this.maxQueued)
-      return Promise.reject(
-        new TokenfoldError('queue_full', 'Too many steering messages are waiting.'),
-      );
+  async push(message: UserMessage, signal?: AbortSignal): Promise<void> {
+    const run = this.#run;
+    const check = (): void => {
+      signal?.throwIfAborted();
+      if (!run || this.#run !== run)
+        throw new TokenfoldError('not_running', 'There is no running prompt to steer.');
+      if (this.#queue.length >= this.maxQueued)
+        throw new TokenfoldError('queue_full', 'Too many steering messages are waiting.');
+    };
+    check();
+    const saved = copyMessage(() => message);
+    if (saved?.role !== 'user' || !Array.isArray(saved.content))
+      throw new TypeError('A prompt must be text or a user message.');
+    check();
     const { promise, resolve, reject } = Promise.withResolvers<void>();
-    this.#queue.push({ message: structuredClone(message), resolve, reject });
-    return promise;
+    const entry = { message: saved, resolve, reject };
+    const onAbort = (): void => {
+      const index = this.#queue.indexOf(entry);
+      if (index < 0) return;
+      this.#queue.splice(index, 1);
+      reject(signal?.reason);
+    };
+    this.#queue.push(entry);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      await promise;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   async take(signal?: AbortSignal): Promise<readonly UserMessage[]> {

@@ -112,18 +112,17 @@ export class Resolver {
       try {
         fragment = decodeURIComponent(uri.slice(doc.length + 1));
       } catch (cause) {
-        throw new SchemaError(`Invalid $ref ${ref}`, '', { cause });
+        throw new SchemaError('Invalid percent encoding in $ref fragment', '', { cause });
       }
     }
     const root = this.#resources.has(doc) ? this.#resources.get(doc) : this.#load(doc);
     if (root === undefined) {
-      throw new SchemaError(`Unresolved $ref ${ref}: no schema is registered for ${doc}`);
+      throw new SchemaError('Unresolved $ref: no registered document');
     }
     if (fragment === '') return { node: root, base: doc };
-    if (fragment.startsWith('/')) return this.#pointer(root, doc, fragment, ref);
+    if (fragment.startsWith('/')) return this.#pointer(root, doc, fragment);
     const target = this.#anchors.get(`${doc}#${fragment}`);
-    if (target === undefined)
-      throw new SchemaError(`Unresolved $ref ${ref}: no anchor ${fragment}`);
+    if (target === undefined) throw new SchemaError('Unresolved $ref: anchor not found');
     return { node: target, base: this.baseOf.get(target) ?? doc };
   }
 
@@ -163,7 +162,7 @@ export class Resolver {
     return schema;
   }
 
-  #pointer(root: unknown, base: string, fragment: string, ref: string): Resolved {
+  #pointer(root: unknown, base: string, fragment: string): Resolved {
     let node = root;
     let b = base;
     for (const raw of fragment.split('/').slice(1)) {
@@ -172,7 +171,8 @@ export class Resolver {
         typeof node === 'object' && node !== null && Object.hasOwn(node, key)
           ? (node as SchemaObject)[key]
           : undefined;
-      if (node === undefined) throw new SchemaError(`Unresolved $ref ${ref}`);
+      if (node === undefined)
+        throw new SchemaError('Unresolved $ref: JSON Pointer target not found');
       if (typeof node === 'object' && node !== null) b = this.baseOf.get(node) ?? b;
     }
     return { node, base: b };
