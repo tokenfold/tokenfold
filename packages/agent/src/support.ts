@@ -172,7 +172,7 @@ export function settleAfterStop<T>(
   if (signal.aborted) onStop();
   else signal.addEventListener('abort', onStop, { once: true });
   return Promise.race([work, stopped.promise]).finally(() => {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
     signal.removeEventListener('abort', onStop);
   });
 }
