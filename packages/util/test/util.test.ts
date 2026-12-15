@@ -437,7 +437,7 @@ describe('Semaphore', () => {
     assert.equal(semaphore.running, 0);
   });
 
-  it('stops reading map input when the waiting queue fills', async () => {
+  it('maps past a small waiting queue without filling it', async () => {
     const semaphore = new Semaphore({ limit: 1, maxWaiting: 1 });
     const read: number[] = [];
     let closed = false;
@@ -451,11 +451,8 @@ describe('Semaphore', () => {
         closed = true;
       }
     }
-    await assert.rejects(
-      semaphore.map(items(), async (i) => i),
-      (e: unknown) => e instanceof TokenfoldError && e.code === 'queue_full',
-    );
-    assert.deepEqual(read, [0, 1, 2]);
+    assert.deepEqual(await semaphore.map(items(), async (i) => i), [0, 1, 2, 3]);
+    assert.deepEqual(read, [0, 1, 2, 3]);
     assert.equal(closed, true);
   });
 
@@ -637,4 +634,188 @@ describe('option checks', () => {
     assert.equal(requireOneOf('b', 'mode', ['a', 'b'] as const), 'b');
     assert.throws(() => requireOneOf('c', 'mode', ['a', 'b']), /mode must be one of: a, b/);
   });
+});
+
+it('cancels SHA-256 before starting and while awaiting WebCrypto', async () => {
+  const reason = new Error('cancel digest');
+  await assert.rejects(sha256('value', AbortSignal.abort(reason)), (error) => error === reason);
+  const controller = new AbortController();
+  const pending = sha256('value', controller.signal);
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+});
+
+it('disposes pending manual sleeps and detaches their abort listeners', async () => {
+  const clock = new ManualClock();
+  const controller = new AbortController();
+  const pending = [clock.sleep(5, controller.signal), clock.sleep(20)];
+  const closed = (e: unknown): boolean => e instanceof TokenfoldError && e.code === 'closed';
+  const settled = Promise.all(pending.map((sleep) => assert.rejects(sleep, closed)));
+  await clock[Symbol.asyncDispose]();
+  clock.close();
+  assert.equal(clock.pending, 0);
+  controller.abort();
+  await settled;
+  await assert.rejects(clock.sleep(0), closed);
+  await assert.rejects(clock.sleep(1, controller.signal), (e) => e === controller.signal.reason);
+});
+
+it('bounds real clock timers and cancels pending waits when disposed', async () => {
+  const clock = new SystemClock({ maxPending: 1 });
+  const controller = new AbortController();
+  const first = clock.sleep(60_000, controller.signal);
+  try {
+    await assert.rejects(clock.sleep(0), { code: 'queue_full' });
+  } finally {
+    controller.abort();
+    await assert.rejects(first, (e) => e === controller.signal.reason);
+  }
+  await clock.sleep(0);
+  const pending = assert.rejects(clock.sleep(60_000), { code: 'closed' });
+  await clock[Symbol.asyncDispose]();
+  await pending;
+  clock.close();
+  await assert.rejects(clock.sleep(0), { code: 'closed' });
+  assert.throws(() => new SystemClock({ maxPending: -1 }), RangeError);
+});
+
+it('keeps queue contents and hides callback text when sizing an item fails', () => {
+  const cause = new Error('private item content');
+  const queue = new BoundedQueue<string>({
+    maxItems: 1,
+    sizeOf(item) {
+      if (item === 'bad') throw cause;
+      return item.length;
+    },
+  });
+  queue.push('kept');
+  assert.throws(
+    () => queue.push('bad'),
+    (e) =>
+      e instanceof TokenfoldError &&
+      e.code === 'size_failed' &&
+      e.cause === cause &&
+      !e.message.includes('private'),
+  );
+  assert.equal(queue.dropped, 0);
+  assert.deepEqual(queue.drain(), ['kept']);
+});
+
+it('releases waiting semaphore tasks on close and lets running work finish', async () => {
+  const pool = new Semaphore({ limit: 1 });
+  const gate = Promise.withResolvers<void>();
+  const first = pool.run(() => gate.promise);
+  let calls = 0;
+  const task = async () => ++calls;
+  const queued = pool.run(task);
+  try {
+    pool.close();
+    assert.equal(pool.waiting, 0);
+    assert.equal(pool.running, 1);
+    await assert.rejects(queued, { code: 'closed' });
+    await pool[Symbol.asyncDispose]();
+    await assert.rejects(pool.run(task), { code: 'closed' });
+    await assert.rejects(pool.map([], task), { code: 'closed' });
+  } finally {
+    gate.resolve();
+    await first;
+  }
+  assert.equal(pool.running, 0);
+  assert.equal(calls, 0);
+});
+
+it('refuses semaphore work handed a slot just before disposal', async () => {
+  const pool = new Semaphore({ limit: 1 });
+  const gate = Promise.withResolvers<void>();
+  const first = pool.run(() => gate.promise);
+  let ran = false;
+  const waiting = pool.run(async () => {
+    ran = true;
+  });
+  gate.resolve();
+  await first;
+  pool.close();
+  await assert.rejects(waiting, { code: 'closed' });
+  assert.equal(ran, false);
+  assert.equal(pool.running, 0);
+});
+
+it('discards buffered items on disposal and rejects a push closed during sizing', async () => {
+  const queue = new BoundedQueue<number>({
+    maxItems: 2,
+    sizeOf(value) {
+      if (value === 4) queue.close();
+      return 1;
+    },
+  });
+  for (const value of [1, 2, 3]) queue.push(value);
+  assert.throws(() => queue.push(4), { code: 'closed' });
+  await queue[Symbol.asyncDispose]();
+  assert.equal(queue.length, 0);
+  assert.equal(queue.size, 0);
+  assert.equal(queue.dropped, 3);
+  assert.deepEqual(queue.drain(), []);
+  assert.throws(() => queue.push(5), { code: 'closed' });
+});
+
+it('sanitizes canonical JSON property and reflection failures', () => {
+  const cause = new TokenfoldError('private', 'private getter detail');
+  const fail = (): never => {
+    throw cause;
+  };
+  for (const value of [
+    {
+      get key() {
+        return fail();
+      },
+    },
+    new Proxy({}, { ownKeys: fail }),
+    new Proxy([], { get: fail }),
+  ]) {
+    assert.throws(
+      () => canonicalJson(value),
+      (e) =>
+        e instanceof TokenfoldError &&
+        e.code === 'invalid_json' &&
+        e.cause === cause &&
+        !e.message.includes('private'),
+    );
+  }
+});
+
+it('bounds canonical JSON by encoded bytes and configurable depth', () => {
+  const shared = { key: '界' };
+  const value = [shared, shared, '\n'];
+  const expected = JSON.stringify(value);
+  const bytes = new TextEncoder().encode(expected).length;
+  assert.equal(canonicalJson(value, { maxBytes: bytes, maxDepth: 2 }), expected);
+  const oversized = (e: unknown): boolean =>
+    e instanceof TokenfoldError && e.code === 'json_too_large';
+  assert.throws(() => canonicalJson(value, { maxBytes: bytes - 1 }), oversized);
+  assert.throws(() => canonicalJson(value, { maxDepth: 1 }), /nesting/);
+  for (const text of ['"', '\\', '\n', '\u0001', 'é', '界', '🐈', '\ud800']) {
+    const encoded = JSON.stringify(text);
+    const length = new TextEncoder().encode(encoded).length;
+    assert.equal(canonicalJson(text, { maxBytes: length }), encoded);
+    assert.throws(() => canonicalJson(text, { maxBytes: length - 1 }), oversized);
+  }
+  const wide = new Array<Json>(100);
+  Object.defineProperty(wide, 0, {
+    get() {
+      assert.fail('oversized array read');
+    },
+  });
+  assert.throws(() => canonicalJson(wide, { maxBytes: 10 }), oversized);
+  assert.throws(() => canonicalJson(null, { maxBytes: -1 }), RangeError);
+});
+
+it('reads a queue snapshot in FIFO order after eviction without draining it', () => {
+  const queue = new BoundedQueue<number>({ maxItems: 3 });
+  for (const item of [1, 2, 3, 4]) queue.push(item);
+  const snapshot = queue.toArray();
+  assert.deepEqual(snapshot, [2, 3, 4]);
+  snapshot.pop();
+  queue.push(5);
+  assert.deepEqual(snapshot, [2, 3]);
+  assert.deepEqual(queue.toArray(), queue.drain());
 });

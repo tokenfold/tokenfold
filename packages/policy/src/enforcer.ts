@@ -1,14 +1,19 @@
 import {
   type Clock,
   canonicalJson,
+  type Digest,
   Glob,
   isJsonObject,
   type Json,
+  type JsonObject,
   raceAbort,
   requireInteger,
   SystemClock,
+  sha256,
 } from '@tokenfold/util';
 import type { DecisionLog } from './decision-log.ts';
+import { LIMITS } from './document.ts';
+import { DecisionLogError } from './errors.ts';
 import { deniedDecision, type Policy } from './policy.ts';
 import type { PolicyPrincipal } from './tool-policy.ts';
 import type {
@@ -19,6 +24,7 @@ import type {
   DecisionRequest,
   FinalOutcome,
   PolicyApprover,
+  RecordedApproval,
 } from './types.ts';
 
 /** Agents and tools revoked since the policy was loaded, checked before and after an approval wait. */
@@ -45,6 +51,25 @@ export interface EnforcerOptions {
   readonly clock?: Clock;
   /** Most time-limited grants remembered. Defaults to 1,000. */
   readonly maxGrants?: number;
+  /** Most dynamic revocation patterns per list. Defaults to 100. */
+  readonly maxRevocationPatterns?: number;
+}
+
+/** Builds the request for an approver's edited arguments, so they can be evaluated again. */
+export type EditedRequestMapper = (args: JsonObject) => DecisionRequest;
+
+export interface EnforceOptions {
+  /** The call's arguments, shown to the approver. */
+  readonly args?: Json;
+  /** Scopes time-limited grants to who the call is for. */
+  readonly principal?: PolicyPrincipal;
+  readonly signal?: AbortSignal;
+  /**
+   * Builds the request for arguments an approver edited. It must keep the agent and tool. Defaults
+   * to the original request with its inputs taken from the edited arguments' top-level strings
+   * and numbers. A mapper that throws denies the call.
+   */
+  readonly mapArgs?: EditedRequestMapper;
 }
 
 export interface Enforcement {
@@ -53,7 +78,16 @@ export interface Enforcement {
   readonly code: string;
   readonly decision: Decision;
   readonly approval?: ApprovalOutcome;
+  /** The policy's decision on the approver's edited arguments, when there were any. */
+  readonly edit?: Decision;
   readonly record: DecisionRecord;
+}
+
+interface Escalation {
+  readonly allowed: boolean;
+  readonly code: string;
+  readonly approval?: ApprovalOutcome;
+  readonly edit?: Decision;
 }
 
 /**
@@ -71,8 +105,9 @@ export class Enforcer {
   readonly #shadow: Policy | undefined;
   readonly #revocationSource: RevocationSource | undefined;
   readonly #clock: Clock;
-  readonly #grants = new Map<string, number>();
+  readonly #grants = new Map<string, { issued: number; expiry: number }>();
   readonly #maxGrants: number;
+  readonly #maxRevocationPatterns: number;
 
   constructor(options: EnforcerOptions) {
     const { policy, log, approver, shadow, revoked } = options;
@@ -88,6 +123,11 @@ export class Enforcer {
       { min: 1 },
     );
     this.#maxGrants = requireInteger(options.maxGrants ?? 1000, 'maxGrants', { min: 1 });
+    this.#maxRevocationPatterns = requireInteger(
+      options.maxRevocationPatterns ?? LIMITS.globsPerList,
+      'maxRevocationPatterns',
+      { min: 1 },
+    );
     this.#policy = policy;
     this.#log = log;
     this.#approver = approver;
@@ -96,10 +136,7 @@ export class Enforcer {
     this.#clock = options.clock ?? new SystemClock();
   }
 
-  async enforce(
-    request: DecisionRequest,
-    options: { args?: Json; principal?: PolicyPrincipal; signal?: AbortSignal } = {},
-  ): Promise<Enforcement> {
+  async enforce(request: DecisionRequest, options: EnforceOptions = {}): Promise<Enforcement> {
     const policy = this.#policy;
     const identity = grantIdentity(options.principal);
     const args = structuredClone(options.args);
@@ -113,6 +150,7 @@ export class Enforcer {
     let allowed = decision.outcome === 'allow';
     let code = decision.code;
     let approval: ApprovalOutcome | undefined;
+    let edit: Decision | undefined;
 
     let key: string | undefined;
     const revokedNow = this.#revoked(recorded);
@@ -128,7 +166,14 @@ export class Enforcer {
         identity === undefined
           ? undefined
           : JSON.stringify([recorded.agent, recorded.tool, recorded.onBehalfOf, ...identity]);
-      ({ allowed, code, approval } = await this.#escalate(decision, recorded, key, args, signal));
+      ({ allowed, code, approval, edit } = await this.#escalate(
+        decision,
+        recorded,
+        key,
+        args,
+        options.mapArgs,
+        signal,
+      ));
     }
 
     if (signal.aborted) {
@@ -140,7 +185,7 @@ export class Enforcer {
     const finalCode = this.mode === 'shadow' ? `shadow:${code}` : code;
     const body: DecisionBody = {
       schema: 'tokenfold.decision.v1',
-      ts: this.#clock.now(),
+      ts: this.#timestamp(),
       mode: this.mode,
       request: recorded,
       requestValid: problem === undefined,
@@ -148,7 +193,8 @@ export class Enforcer {
       final,
       finalCode,
       ...(shadow === undefined ? {} : { shadow }),
-      ...(approval === undefined ? {} : { approval: withoutArgs(approval) }),
+      ...(approval === undefined ? {} : { approval: await recordedApproval(approval) }),
+      ...(edit === undefined ? {} : { edit }),
     };
     const ttl = approval?.grant?.ttlMs;
     const expiresAt =
@@ -161,18 +207,40 @@ export class Enforcer {
         : undefined;
     const record = await this.#log.append(body, signal.aborted ? undefined : signal);
     if (final === 'allow') signal.throwIfAborted();
-    if (key !== undefined && expiresAt !== undefined && expiresAt > this.#clock.now()) {
+    if (key !== undefined && expiresAt !== undefined && this.#unexpired(body.ts, expiresAt)) {
       if (!this.#grants.has(key) && this.#grants.size >= this.#maxGrants)
         this.#grants.delete(this.#grants.keys().next().value!);
-      this.#grants.set(key, expiresAt);
+      this.#grants.set(key, { issued: body.ts, expiry: expiresAt });
     }
     return {
       allowed: final === 'allow',
       code: finalCode,
       decision,
       ...(approval === undefined ? {} : { approval }),
+      ...(edit === undefined ? {} : { edit }),
       record,
     };
+  }
+
+  #timestamp(): number {
+    try {
+      const now = this.#clock.now();
+      if (!Number.isFinite(now)) throw new RangeError('Expected a finite timestamp.');
+      return now;
+    } catch (cause) {
+      throw new DecisionLogError('audit_clock_failed', 'The audit timestamp is unavailable.', {
+        cause,
+      });
+    }
+  }
+
+  #unexpired(issued: number, expiry: number): boolean {
+    try {
+      const now = this.#timestamp();
+      return Number.isFinite(expiry) && issued <= now && now < expiry;
+    } catch {
+      return false;
+    }
   }
 
   async #escalate(
@@ -180,43 +248,92 @@ export class Enforcer {
     request: DecisionRequest,
     key: string | undefined,
     args: Json | undefined,
+    mapArgs: EditedRequestMapper | undefined,
     signal: AbortSignal,
-  ): Promise<{ allowed: boolean; code: string; approval?: ApprovalOutcome }> {
+  ): Promise<Escalation> {
     if (key !== undefined) {
-      const until = this.#grants.get(key);
-      if (until !== undefined) {
-        if (until > this.#clock.now()) return { allowed: true, code: 'approval_granted_earlier' };
+      const grant = this.#grants.get(key);
+      if (grant !== undefined) {
+        if (this.#unexpired(grant.issued, grant.expiry))
+          return { allowed: true, code: 'approval_granted_earlier' };
         this.#grants.delete(key);
       }
     }
     const approver = this.#approver;
     if (approver === undefined) return { allowed: false, code: 'approval_unavailable' };
     let approval: ApprovalOutcome;
-    const timeout = AbortSignal.timeout(this.approvalTimeoutMs);
+    const lifetime = new AbortController();
+    const waiting = AbortSignal.any([signal, lifetime.signal]);
+    const elapsed = Symbol();
+    const clockFailed = Symbol();
     try {
-      const waiting = AbortSignal.any([signal, timeout]);
-      approval = structuredClone(
-        await raceAbort(
-          approver.approve(
-            { ...structuredClone({ decision, request }), ...(args === undefined ? {} : { args }) },
-            waiting,
-          ),
-          waiting,
-        ),
+      const start = this.#clock.now();
+      if (!Number.isFinite(start)) return { allowed: false, code: 'approval_error' };
+      const deadline = this.#clock.sleep(this.approvalTimeoutMs, waiting).then(
+        () => elapsed,
+        () => clockFailed,
       );
+      const answer = approver.approve(
+        { ...structuredClone({ decision, request }), ...(args === undefined ? {} : { args }) },
+        waiting,
+      );
+      const result = await raceAbort(Promise.race([answer, deadline]), waiting);
       waiting.throwIfAborted();
+      if (typeof result === 'symbol')
+        return { allowed: false, code: result === elapsed ? 'approval_timeout' : 'approval_error' };
+      approval = structuredClone(result);
       if (!validApproval(approval)) return { allowed: false, code: 'approval_error' };
+      const duration = this.#clock.now() - start;
+      if (!Number.isFinite(duration) || duration < 0)
+        return { allowed: false, code: 'approval_error' };
+      if (duration >= this.approvalTimeoutMs) return { allowed: false, code: 'approval_timeout' };
     } catch {
-      if (signal.aborted) return { allowed: false, code: 'approval_cancelled' };
-      // A timeout is a denial, and so is an approver that fails.
-      return { allowed: false, code: timeout.aborted ? 'approval_timeout' : 'approval_error' };
+      return { allowed: false, code: signal.aborted ? 'approval_cancelled' : 'approval_error' };
+    } finally {
+      lifetime.abort();
     }
     if (!approval.approved) return { allowed: false, code: 'approval_declined', approval };
     // The wait may have been long: a revocation made meanwhile still applies.
     const revoked = this.#revoked(request);
     if (revoked !== undefined)
       return { allowed: false, code: `${revoked}_during_approval`, approval };
-    return { allowed: true, code: 'approved', approval };
+    if (approval.args === undefined) return { allowed: true, code: 'approved', approval };
+    // Edited arguments are a new request: they run only if the policy allows them, or escalates
+    // them under exactly the rules the approver just approved.
+    const edit = this.#decideEdit(request, approval.args, mapArgs);
+    const accepted =
+      edit.outcome === 'allow' ||
+      (edit.outcome === 'escalate' &&
+        edit.code === decision.code &&
+        sameIds(edit.ruleIds, decision.ruleIds));
+    return accepted
+      ? { allowed: true, code: 'approved', approval, edit }
+      : { allowed: false, code: 'approval_edit_denied', approval, edit };
+  }
+
+  #decideEdit(
+    original: DecisionRequest,
+    args: JsonObject,
+    mapArgs: EditedRequestMapper | undefined,
+  ): Decision {
+    const policy = this.#policy;
+    try {
+      const mapped =
+        mapArgs === undefined
+          ? { ...original, inputs: scalarInputs(args) }
+          : mapArgs(structuredClone(args));
+      const { request, problem } = policy.recordable(mapped);
+      if (problem !== undefined) return deniedDecision(policy.digest, problem[0], [problem[1]]);
+      if (request.agent !== original.agent || request.tool !== original.tool)
+        return deniedDecision(policy.digest, 'edit_changed_identity', [
+          'The edited request names a different agent or tool.',
+        ]);
+      return policy.decide(request);
+    } catch {
+      return deniedDecision(policy.digest, 'invalid_edit', [
+        'The edited arguments could not be evaluated.',
+      ]);
+    }
   }
 
   #revoked(request: DecisionRequest): string | undefined {
@@ -238,7 +355,12 @@ export class Enforcer {
         const patterns = current[key];
         if (patterns === undefined) continue;
         if (!Array.isArray(patterns)) return 'revocation_check_failed';
-        for (const pattern of patterns) {
+        const count: number = patterns.length;
+        if (!Number.isSafeInteger(count) || count < 0 || count > this.#maxRevocationPatterns)
+          return 'revocation_check_failed';
+        for (let index = 0; index < count; index++) {
+          if (!Object.hasOwn(patterns, index)) return 'revocation_check_failed';
+          const pattern: unknown = patterns[index];
           if (typeof pattern !== 'string') return 'revocation_check_failed';
           if (new Glob(pattern).matches(value)) return code;
         }
@@ -264,6 +386,29 @@ function grantIdentity(
   } catch {
     return undefined;
   }
+}
+
+/** Top-level string and number values, as `EnforcerToolPolicy`'s default mapper offers them. */
+export function scalarInputs(args: JsonObject): Record<string, string | number> {
+  const inputs: Record<string, string | number> = Object.create(null);
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value === 'string' || typeof value === 'number') inputs[key] = value;
+  }
+  return inputs;
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((id, i) => id === right[i]);
+}
+
+/** The approval as logged. Hashing is not cancelled: an aborted call is still recorded. */
+async function recordedApproval(approval: ApprovalOutcome): Promise<RecordedApproval> {
+  const argsDigest: Digest | undefined =
+    approval.args === undefined ? undefined : await sha256(canonicalJson(approval.args));
+  return { ...withoutArgs(approval), ...(argsDigest === undefined ? {} : { argsDigest }) };
 }
 
 function withoutArgs(approval: ApprovalOutcome): Omit<ApprovalOutcome, 'args'> {
@@ -294,12 +439,14 @@ function validApproval(approval: ApprovalOutcome): boolean {
     return false;
   const { args, grant } = approval;
   if (args !== undefined) {
-    if (!isJsonObject(args)) return false;
+    if (!isJsonObject(args) || grant?.ttlMs !== undefined) return false;
     canonicalJson(args);
   }
   return (
     grant === undefined ||
     (isJsonObject(grant) &&
+      (Object.getPrototypeOf(grant) === Object.prototype ||
+        Object.getPrototypeOf(grant) === null) &&
       (grant.once === undefined || typeof grant.once === 'boolean') &&
       (grant.ttlMs === undefined || (Number.isSafeInteger(grant.ttlMs) && grant.ttlMs > 0)))
   );

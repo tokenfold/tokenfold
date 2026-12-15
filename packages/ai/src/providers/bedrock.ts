@@ -3,18 +3,24 @@ import {
   base64Encode,
   isJsonObject,
   type JsonObject,
+  randomId,
+  requireInteger,
   requireOneOf,
 } from '@tokenfold/util';
-import { EventStreamDecoder } from '../aws/event-stream.ts';
+import { DEFAULT_FRAME_BYTES, decodeFrames } from '../aws/event-stream.ts';
 import { type AwsCredentialsProvider, SigV4Signer } from '../aws/sigv4.ts';
-import { BaseModel, type BaseModelOptions, type ProviderRequest } from '../base-model.ts';
-import { wireCallId } from '../call-ids.ts';
 import {
-  ContextOverflowError,
-  InvalidResponseError,
-  ProviderError,
-  RateLimitError,
-} from '../errors.ts';
+  BaseModel,
+  type BaseModelOptions,
+  checkBaseUrl,
+  checkCredential,
+  type ProviderRequest,
+} from '../base-model.ts';
+import { wireCallId } from '../call-ids.ts';
+import { ContextOverflowError } from '../errors/context-overflow-error.ts';
+import { InvalidResponseError } from '../errors/invalid-response-error.ts';
+import { ProviderError } from '../errors/provider-error.ts';
+import { RateLimitError } from '../errors/rate-limit-error.ts';
 import { forModel, messageText, parseToolArguments, sanitizeText } from '../messages.ts';
 import type {
   AssistantMessage,
@@ -47,7 +53,7 @@ export interface BedrockOptions extends BaseModelOptions {
   credentials?: AwsCredentialsProvider;
   /** A Bedrock API key, sent as a bearer token instead of signing. */
   apiKey?: string;
-  /** Defaults to `https://bedrock-runtime.{region}.amazonaws.com`. */
+  /** Defaults to `https://bedrock-runtime.{region}.amazonaws.com`. HTTPS, except a server on this machine. */
   endpoint?: string;
   /** Output limit when a request sets none. Defaults to `info.maxOutputTokens`, else 8192. */
   maxOutputTokens?: number;
@@ -57,7 +63,6 @@ export interface BedrockOptions extends BaseModelOptions {
 
 const EMPTY = '<empty>';
 const CUT_OFF = 'The reply was cut off by the output limit before this call was complete.';
-const MAX_CALL_CHARS = 1_000_000;
 const RETRYABLE = new Set([
   'throttlingException',
   'internalServerException',
@@ -110,10 +115,14 @@ export class BedrockModel extends BaseModel {
   readonly #apiKey: string | undefined;
   readonly #maxOutputTokens: number;
   readonly #cache: JsonObject | undefined;
-  readonly #events = new EventStreamDecoder();
+  readonly #maxFrameBytes: number;
 
   constructor(options: BedrockOptions) {
     super(options);
+    this.#maxFrameBytes = Math.min(
+      options.maxEventBytes ?? DEFAULT_FRAME_BYTES,
+      options.maxResponseBytes ?? Number.MAX_SAFE_INTEGER,
+    );
     const region = arnRegion(options.model) ?? options.region;
     if (region === undefined || !/^[a-z]{2}(-[a-z]+)+-\d$/.test(region)) {
       throw new TypeError('region must be an AWS region such as us-east-1.');
@@ -122,23 +131,22 @@ export class BedrockModel extends BaseModel {
     if ((options.credentials === undefined) === (options.apiKey === undefined)) {
       throw new TypeError('Give exactly one of credentials or apiKey.');
     }
-    if (
-      options.apiKey !== undefined &&
-      (typeof options.apiKey !== 'string' || options.apiKey === '')
-    ) {
-      throw new TypeError('apiKey must be a non-empty string.');
-    }
-    this.#apiKey = options.apiKey;
+    this.#apiKey =
+      options.apiKey === undefined ? undefined : checkCredential(options.apiKey, 'apiKey');
     this.#signer =
       options.credentials === undefined
         ? undefined
         : new SigV4Signer({ region, service: 'bedrock', credentials: options.credentials });
-    const endpoint = (
-      options.endpoint ?? `https://bedrock-runtime.${region}.amazonaws.com`
-    ).replace(/\/+$/, '');
-    if (!endpoint.startsWith('https://')) throw new TypeError('endpoint must use HTTPS.');
+    const endpoint = checkBaseUrl(
+      options.endpoint ?? `https://bedrock-runtime.${region}.amazonaws.com`,
+      'endpoint',
+    );
     this.#url = `${endpoint}/model/${encodeURIComponent(this.id)}/converse-stream`;
-    this.#maxOutputTokens = options.maxOutputTokens ?? this.info.maxOutputTokens ?? 8192;
+    this.#maxOutputTokens = requireInteger(
+      options.maxOutputTokens ?? this.info.maxOutputTokens ?? 8192,
+      'maxOutputTokens',
+      { min: 1 },
+    );
     const retention = requireOneOf(options.cacheRetention ?? 'short', 'cacheRetention', [
       'none',
       'short',
@@ -204,13 +212,18 @@ export class BedrockModel extends BaseModel {
     return { url: this.#url, headers, body };
   }
 
-  protected override async finalize(url: string, headers: Headers, body: string): Promise<Headers> {
+  protected override async finalize(
+    url: string,
+    headers: Headers,
+    body: string,
+    signal?: AbortSignal,
+  ): Promise<Headers> {
     if (this.#apiKey !== undefined) {
       const out = new Headers(headers);
       out.set('authorization', `Bearer ${this.#apiKey}`);
       return out;
     }
-    return this.#signer!.sign({ method: 'POST', url, headers, body });
+    return this.#signer!.sign({ method: 'POST', url, headers, body }, signal);
   }
 
   protected async *parse(
@@ -221,24 +234,20 @@ export class BedrockModel extends BaseModel {
     const decoder = new TextDecoder();
     let stop: string | undefined;
     let usage: Usage | undefined;
-    for await (const frame of this.#events.decode(body, request.signal)) {
+    let calls = 0;
+    for await (const frame of decodeFrames(body, this.#maxFrameBytes, request.signal)) {
       const messageType = frame.headers[':message-type'];
       if (messageType === 'exception') {
-        const kind = String(frame.headers[':exception-type'] ?? '');
-        const name = kind.charAt(0).toLowerCase() + kind.slice(1);
-        const detail = decoder.decode(frame.payload);
-        if (
-          name === 'validationException' &&
-          /too long|too many input tokens|context/i.test(detail)
-        ) {
-          throw new ContextOverflowError(this.provider);
-        }
-        if (name === 'throttlingException') throw new RateLimitError(this.provider);
-        throw new ProviderError(
-          this.provider,
-          RETRYABLE.has(name) ? 'unavailable' : 'stream_error',
-          `${this.provider}: the stream reported an error${kind ? ` (${kind.slice(0, 64)})` : ''}.`,
-          { retryable: RETRYABLE.has(name) },
+        throw this.#streamError(
+          String(frame.headers[':exception-type'] ?? ''),
+          decoder.decode(frame.payload),
+        );
+      }
+      if (messageType === 'error') {
+        // An error frame carries its code and message in headers instead of the payload.
+        throw this.#streamError(
+          String(frame.headers[':error-code'] ?? ''),
+          String(frame.headers[':error-message'] ?? ''),
         );
       }
       if (messageType !== 'event') continue;
@@ -250,16 +259,22 @@ export class BedrockModel extends BaseModel {
       }
       if (!isJsonObject(event)) continue;
       const type = String(frame.headers[':event-type'] ?? '');
-      const index = typeof event.contentBlockIndex === 'number' ? event.contentBlockIndex : -1;
       if (type === 'contentBlockStart') {
+        const index = this.#blockIndex(event.contentBlockIndex, blocks);
         const start = isJsonObject(event.start) ? event.start : {};
         if (isJsonObject(start.toolUse)) {
-          const id = String(start.toolUse.toolUseId ?? '');
+          if (++calls > this.maxToolCalls) {
+            throw new InvalidResponseError(this.provider, 'too many tool calls.');
+          }
+          // A call without an id gets one, so its result can be matched and the transcript reloads.
+          const given = start.toolUse.toolUseId;
+          const id = typeof given === 'string' && given !== '' ? given : `call_${randomId()}`;
           const name = String(start.toolUse.name ?? '');
           blocks.set(index, { kind: 'tool', id, name, input: '' });
           yield { type: 'tool_call_delta', index, id, name, text: '' };
         }
       } else if (type === 'contentBlockDelta') {
+        const index = this.#blockIndex(event.contentBlockIndex, blocks);
         const delta = isJsonObject(event.delta) ? event.delta : {};
         let block = blocks.get(index);
         if (typeof delta.text === 'string') {
@@ -291,7 +306,7 @@ export class BedrockModel extends BaseModel {
             throw new InvalidResponseError(this.provider, 'tool input for no tool use.');
           const piece = typeof delta.toolUse.input === 'string' ? delta.toolUse.input : '';
           block.input += piece;
-          if (block.input.length > MAX_CALL_CHARS)
+          if (block.input.length > this.maxToolCallChars)
             throw new InvalidResponseError(this.provider, 'tool call arguments are too large.');
           if (piece !== '')
             yield { type: 'tool_call_delta', index, id: block.id, name: block.name, text: piece };
@@ -336,12 +351,39 @@ export class BedrockModel extends BaseModel {
       } else {
         const parsed = cut
           ? { arguments: {}, argumentsError: CUT_OFF }
-          : parseToolArguments(block.input || '{}');
+          : parseToolArguments(block.input || '{}', this.maxToolCallChars);
         content.push({ type: 'tool_call', id: block.id, name: block.name, ...parsed });
       }
     }
     const message: AssistantMessage = { role: 'assistant', content, stopReason, model: this.id };
     yield { type: 'done', message, ...(usage === undefined ? {} : { usage }) };
+  }
+
+  /** A content block index: a non-negative integer, and a new block only while under the limit. */
+  #blockIndex(value: unknown, blocks: ReadonlyMap<number, Block>): number {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new InvalidResponseError(this.provider, 'an invalid content block index.');
+    }
+    if (!blocks.has(value) && blocks.size >= this.maxContentBlocks) {
+      throw new InvalidResponseError(this.provider, 'too many content blocks.');
+    }
+    return value;
+  }
+
+  /** The error for an exception or error frame. Its message is read only to classify it. */
+  #streamError(kind: string, detail: string): ProviderError {
+    const name = kind.charAt(0).toLowerCase() + kind.slice(1);
+    if (name === 'validationException' && /too long|too many input tokens|context/i.test(detail)) {
+      return new ContextOverflowError(this.provider);
+    }
+    if (name === 'throttlingException') return new RateLimitError(this.provider);
+    const retryable = RETRYABLE.has(name);
+    return new ProviderError(
+      this.provider,
+      retryable ? 'unavailable' : 'stream_error',
+      `${this.provider}: the stream reported an error.`,
+      { retryable },
+    );
   }
 }
 

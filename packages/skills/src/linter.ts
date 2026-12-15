@@ -1,7 +1,7 @@
+import { requireInteger } from '@tokenfold/util';
 import type { Skill } from './skill.ts';
 import type { Diagnostic } from './types.ts';
 
-const MAX_BODY_LINES = 500;
 const FILE_REFERENCE = /(?:^|[\s(`'"])((?:scripts|references|assets)\/[A-Za-z0-9._/-]+)/g;
 
 /**
@@ -9,11 +9,21 @@ const FILE_REFERENCE = /(?:^|[\s(`'"])((?:scripts|references|assets)\/[A-Za-z0-9
  * findings are warnings; a skill that loaded is usable.
  */
 export class SkillLinter {
+  readonly #maxDiagnostics: number;
+  readonly #maxBodyLines: number;
+
+  constructor(options: { maxDiagnostics?: number; maxBodyLines?: number } = {}) {
+    this.#maxDiagnostics = requireInteger(options.maxDiagnostics ?? 100, 'maxDiagnostics', {
+      min: 1,
+    });
+    this.#maxBodyLines = requireInteger(options.maxBodyLines ?? 500, 'maxBodyLines', { min: 1 });
+  }
+
   lint(skill: Skill): Diagnostic[] {
     const out: Diagnostic[] = [];
     const path = skill.dir === '' ? skill.entry : `${skill.dir}/${skill.entry}`;
     const warn = (code: string, message: string): void => {
-      out.push({ level: 'warning', code, message, path });
+      if (out.length < this.#maxDiagnostics) out.push({ level: 'warning', code, message, path });
     };
     const description = skill.description;
     if (description.length < 40)
@@ -24,10 +34,14 @@ export class SkillLinter {
     if (!/\bwhen\b|\buse (?:it|this)\b|\bfor\b/i.test(description)) {
       warn('no_trigger', 'The description does not say when to use the skill.');
     }
+    if (out.length === this.#maxDiagnostics) return out;
     const body = skill.body();
-    const lines = body.split('\n').length;
-    if (lines > MAX_BODY_LINES)
+    let lines = 1;
+    for (let index = body.indexOf('\n'); index !== -1; index = body.indexOf('\n', index + 1))
+      lines++;
+    if (lines > this.#maxBodyLines)
       warn('long_body', `The instructions are ${lines} lines; move detail into references/ files.`);
+    if (out.length === this.#maxDiagnostics) return out;
     const files = skill.files;
     for (const match of body.matchAll(FILE_REFERENCE)) {
       const referenced = match[1]!.replace(/[.,;:)]+$/, '');
@@ -36,6 +50,7 @@ export class SkillLinter {
           'missing_file',
           `The instructions mention ${referenced}, which the skill does not contain.`,
         );
+      if (out.length === this.#maxDiagnostics) break;
     }
     return out;
   }

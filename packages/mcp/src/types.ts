@@ -1,13 +1,17 @@
 import type { Json, JsonObject } from '@tokenfold/util';
 
 /** Protocol revisions this client speaks, newest first. */
-export const PROTOCOL_VERSIONS: readonly string[] = ['2026-07-28', '2025-11-25', '2025-06-18'];
+export const PROTOCOL_VERSIONS: readonly string[] = Object.freeze([
+  '2026-07-28',
+  '2025-11-25',
+  '2025-06-18',
+]);
 
 /** Revisions with a per-request envelope and no session (`server/discover` instead of `initialize`). */
-export const MODERN_VERSIONS: readonly string[] = ['2026-07-28'];
+export const MODERN_VERSIONS: readonly string[] = Object.freeze(['2026-07-28']);
 
 /** Revisions with the `initialize` handshake and an optional session. */
-export const LEGACY_VERSIONS: readonly string[] = ['2025-11-25', '2025-06-18'];
+export const LEGACY_VERSIONS: readonly string[] = Object.freeze(['2025-11-25', '2025-06-18']);
 
 /** Envelope `_meta` keys of the modern revision. */
 export const META_KEYS: {
@@ -15,12 +19,12 @@ export const META_KEYS: {
   readonly clientInfo: string;
   readonly clientCapabilities: string;
   readonly serverInfo: string;
-} = {
+} = Object.freeze({
   protocolVersion: 'io.modelcontextprotocol/protocolVersion',
   clientInfo: 'io.modelcontextprotocol/clientInfo',
   clientCapabilities: 'io.modelcontextprotocol/clientCapabilities',
   serverInfo: 'io.modelcontextprotocol/serverInfo',
-};
+});
 
 export type RequestId = string | number;
 

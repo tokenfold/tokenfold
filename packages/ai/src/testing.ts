@@ -1,6 +1,11 @@
 // Test helpers: a scripted model and a conformance suite every `Model` implementation should pass.
 // No test framework is imported; the suite returns cases for whichever runner the caller uses.
 
+import { BoundedQueue, requireInteger, TokenfoldError } from '@tokenfold/util';
+import { type ConformanceCase, conformanceCases } from '@tokenfold/util/testing';
+
+export type { ConformanceCase } from '@tokenfold/util/testing';
+
 import { parseMessage, userMessage } from './messages.ts';
 import type {
   AssistantMessage,
@@ -54,35 +59,62 @@ export function toolCallReply(
   };
 }
 
+function copyRequest({ signal, ...data }: ModelRequest): ModelRequest {
+  return { ...structuredClone(data), signal };
+}
+
 /**
- * A model that replays scripted replies in order and records every request it receives. Replies
+ * A model that replays scripted replies in order and retains its most recent requests. Replies
  * may be a list or a function of the request. It honors the request's abort signal.
  */
 export class ScriptedModel implements Model {
   readonly id: string;
   readonly provider = 'scripted';
   readonly info: ModelInfo;
-  readonly requests: ModelRequest[] = [];
+  readonly #requests: BoundedQueue<ModelRequest>;
+  #calls = 0;
   readonly #replies:
     | readonly ScriptedReply[]
     | ((request: ModelRequest, call: number) => ScriptedReply);
 
   constructor(
     replies: readonly ScriptedReply[] | ((request: ModelRequest, call: number) => ScriptedReply),
-    options: { id?: string; info?: ModelInfo } = {},
+    options: { id?: string; info?: ModelInfo; maxRequests?: number } = {},
   ) {
+    this.#requests = new BoundedQueue({ maxItems: options.maxRequests ?? 10_000 });
     this.#replies = replies;
     this.id = options.id ?? 'scripted-model';
     this.info = options.info ?? {};
   }
 
+  /** Detached request data with the original cancellation signal. */
+  get requests(): ModelRequest[] {
+    return this.#requests.toArray().map(copyRequest);
+  }
+
+  close(): void {
+    this.#requests.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
+
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+    if (!(request?.signal instanceof AbortSignal))
+      throw new TypeError('request.signal is required.');
     request.signal.throwIfAborted();
-    const call = this.requests.length;
-    this.requests.push(request);
+    const snapshot = copyRequest(request);
+    request.signal.throwIfAborted();
+    this.#requests.push(snapshot);
+    const call = this.#calls++;
     const reply =
       typeof this.#replies === 'function' ? this.#replies(request, call) : this.#replies[call];
-    if (reply === undefined) throw new Error(`ScriptedModel has no reply for call ${call + 1}.`);
+    if (reply === undefined)
+      throw new TokenfoldError(
+        'script_exhausted',
+        `ScriptedModel has no reply for call ${call + 1}.`,
+      );
     for (const event of reply.events ?? []) {
       await Promise.resolve();
       request.signal.throwIfAborted();
@@ -94,41 +126,48 @@ export class ScriptedModel implements Model {
   }
 }
 
-/** One conformance check: throws when the model breaks the `Model` contract. */
-export interface ConformanceCase {
-  readonly name: string;
-  run(): Promise<void>;
-}
-
 /**
  * Checks that hold for every `Model`: `create` returns a model set up to answer a plain user
  * message successfully (a real provider pointed at a fake `fetch`, for example).
  */
-export function modelConformance(create: () => Model): ConformanceCase[] {
+export function modelConformance(
+  create: () => Model,
+  options: { readonly maxEvents?: number; readonly timeoutMs?: number } = {},
+): ConformanceCase[] {
+  const maxEvents = requireInteger(options.maxEvents ?? 10_000, 'maxEvents', { min: 1 });
+  const timeoutMs = requireInteger(options.timeoutMs ?? 5000, 'timeoutMs', {
+    min: 1,
+    max: 2_147_483_647,
+  });
   const request = (signal: AbortSignal): ModelRequest => ({
     messages: [userMessage('Say hello.')],
     signal,
   });
   const fail = (message: string): never => {
-    throw new Error(`Model contract: ${message}`);
+    throw new TokenfoldError('conformance_failed', `Model contract: ${message}`);
   };
-  return [
+  const probes: { name: string; run(signal: AbortSignal): Promise<void> }[] = [
     {
       name: 'ends with exactly one done event, last',
-      async run() {
-        const events: ModelEvent[] = [];
-        for await (const event of create().stream(request(new AbortController().signal))) {
-          events.push(event);
+      async run(signal) {
+        let seen = 0;
+        let done = 0;
+        let last: ModelEvent['type'] | undefined;
+        for await (const event of create().stream(request(signal))) {
+          if (++seen > maxEvents) fail('too many events');
+          last = event.type;
+          if (last === 'done') done++;
         }
-        const done = events.filter((e) => e.type === 'done');
-        if (done.length !== 1) fail(`expected one done event, got ${done.length}`);
-        if (events.at(-1)?.type !== 'done') fail('done must be the last event');
+        if (done !== 1) fail(`expected one done event, got ${done}`);
+        if (last !== 'done') fail('done must be the last event');
       },
     },
     {
       name: 'the done message is an assistant message that round-trips through parseMessage',
-      async run() {
-        for await (const event of create().stream(request(new AbortController().signal))) {
+      async run(signal) {
+        let seen = 0;
+        for await (const event of create().stream(request(signal))) {
+          if (++seen > maxEvents) fail('too many events');
           if (event.type !== 'done') continue;
           if (event.message.role !== 'assistant') fail('done.message must be an assistant message');
           parseMessage(JSON.parse(JSON.stringify(event.message)));
@@ -154,9 +193,11 @@ export function modelConformance(create: () => Model): ConformanceCase[] {
     },
     {
       name: 'honors cancellation between streamed events',
-      async run() {
+      async run(signal) {
         const controller = new AbortController();
-        const iterator = create().stream(request(controller.signal))[Symbol.asyncIterator]();
+        const iterator = create()
+          .stream(request(AbortSignal.any([signal, controller.signal])))
+          [Symbol.asyncIterator]();
         try {
           const first = await iterator.next();
           if (first.done || first.value.type === 'done') return;
@@ -174,6 +215,21 @@ export function modelConformance(create: () => Model): ConformanceCase[] {
       },
     },
     {
+      name: 'rejects a request without an abort signal',
+      async run() {
+        const bare = { messages: [userMessage('Say hello.')] } as unknown as ModelRequest;
+        try {
+          for await (const _ of create().stream(bare)) {
+            fail('no event may arrive without a signal');
+          }
+        } catch (error) {
+          if (!(error instanceof TypeError)) fail('a missing signal must be a TypeError');
+          return;
+        }
+        fail('must reject a request without a signal');
+      },
+    },
+    {
       name: 'identifies itself',
       async run() {
         const model = create();
@@ -184,4 +240,5 @@ export function modelConformance(create: () => Model): ConformanceCase[] {
       },
     },
   ];
+  return conformanceCases(probes, { timeoutMs });
 }

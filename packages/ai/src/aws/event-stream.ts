@@ -30,6 +30,8 @@ function invalid(message: string): TokenfoldError {
   return new TokenfoldError('invalid_event_stream', `Invalid event stream: ${message}.`);
 }
 
+export const DEFAULT_FRAME_BYTES: number = 16 * 1024 * 1024;
+
 /**
  * Decodes an AWS event stream into messages. Each frame is a 12-byte prelude (total length, headers
  * length, the prelude's CRC32), typed headers, a payload and the frame's CRC32. Both checksums are
@@ -39,7 +41,7 @@ export class EventStreamDecoder {
   readonly maxFrameBytes: number;
 
   constructor(options: { maxFrameBytes?: number } = {}) {
-    const max = options.maxFrameBytes ?? 16 * 1024 * 1024;
+    const max = options.maxFrameBytes ?? DEFAULT_FRAME_BYTES;
     if (!Number.isInteger(max) || max < 16)
       throw new RangeError('maxFrameBytes must be an integer of at least 16.');
     this.maxFrameBytes = max;
@@ -49,44 +51,52 @@ export class EventStreamDecoder {
     body: ReadableStream<Uint8Array>,
     signal?: AbortSignal,
   ): AsyncGenerator<EventStreamMessage> {
-    const prelude = new Uint8Array(12);
-    let frame = prelude;
-    let filled = 0;
-    let headersLength = 0;
-    for await (const chunk of readChunks(body, signal)) {
-      let offset = 0;
-      while (offset < chunk.length) {
-        signal?.throwIfAborted();
-        const count = Math.min(frame.length - filled, chunk.length - offset);
-        frame.set(chunk.subarray(offset, offset + count), filled);
-        filled += count;
-        offset += count;
-        if (filled !== frame.length) continue;
-        const view = new DataView(frame.buffer);
-        if (frame === prelude) {
-          const total = view.getUint32(0);
-          headersLength = view.getUint32(4);
-          if (crc32(prelude.subarray(0, 8)) !== view.getUint32(8))
-            throw invalid('prelude checksum mismatch');
-          if (total < 16 || total > this.maxFrameBytes || headersLength > total - 16)
-            throw invalid('bad frame length');
-          frame = new Uint8Array(total);
-          frame.set(prelude);
-          continue;
-        }
-        const end = frame.length - 4;
-        if (crc32(frame.subarray(0, end)) !== view.getUint32(end))
-          throw invalid('frame checksum mismatch');
-        yield {
-          headers: readHeaders(frame.subarray(12, 12 + headersLength)),
-          payload: frame.slice(12 + headersLength, end),
-        };
-        filled = 0;
-        frame = prelude;
-      }
-    }
-    if (filled > 0) throw invalid('the stream ended inside a frame');
+    yield* decodeFrames(body, this.maxFrameBytes, signal);
   }
+}
+
+export async function* decodeFrames(
+  body: ReadableStream<Uint8Array>,
+  maxFrameBytes: number,
+  signal?: AbortSignal,
+): AsyncGenerator<EventStreamMessage> {
+  const prelude = new Uint8Array(12);
+  let frame = prelude;
+  let filled = 0;
+  let headersLength = 0;
+  for await (const chunk of readChunks(body, signal)) {
+    let offset = 0;
+    while (offset < chunk.length) {
+      signal?.throwIfAborted();
+      const count = Math.min(frame.length - filled, chunk.length - offset);
+      frame.set(chunk.subarray(offset, offset + count), filled);
+      filled += count;
+      offset += count;
+      if (filled !== frame.length) continue;
+      const view = new DataView(frame.buffer);
+      if (frame === prelude) {
+        const total = view.getUint32(0);
+        headersLength = view.getUint32(4);
+        if (crc32(prelude.subarray(0, 8)) !== view.getUint32(8))
+          throw invalid('prelude checksum mismatch');
+        if (total < 16 || total > maxFrameBytes || headersLength > total - 16)
+          throw invalid('bad frame length');
+        frame = new Uint8Array(total);
+        frame.set(prelude);
+        continue;
+      }
+      const end = frame.length - 4;
+      if (crc32(frame.subarray(0, end)) !== view.getUint32(end))
+        throw invalid('frame checksum mismatch');
+      yield {
+        headers: readHeaders(frame.subarray(12, 12 + headersLength)),
+        payload: frame.slice(12 + headersLength, end),
+      };
+      filled = 0;
+      frame = prelude;
+    }
+  }
+  if (filled > 0) throw invalid('the stream ended inside a frame');
 }
 
 function readHeaders(bytes: Uint8Array): Record<string, HeaderValue> {

@@ -1,5 +1,6 @@
-import type { Digest } from '@tokenfold/util';
+import { type Digest, isDigest } from '@tokenfold/util';
 import { withArguments } from './arguments.ts';
+import { skillPathProblem } from './paths.ts';
 import type { Activation, FileDigests, Frontmatter, SkillMeta } from './types.ts';
 
 const SKILL_NAME: RegExp = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -33,7 +34,7 @@ export interface SkillInit {
   readonly description: string;
   readonly activation: Activation;
   readonly fields: Frontmatter;
-  /** Where the skill lives in its source. */
+  /** Where the skill lives in its source: `''` or a relative path that `skillPathProblem` accepts. */
   readonly dir: string;
   /** The file with the frontmatter and instructions. Defaults to `SKILL.md`; `<name>.md` for a single-file skill. */
   readonly entry?: string;
@@ -75,8 +76,16 @@ export class Skill implements SkillMeta {
     }
     if (!validActivation(activation)) throw new TypeError(ACTIVATION_REQUIREMENT);
     if (!SKILL_FILE.test(entry)) throw new TypeError(`Skill ${name} has an invalid entry.`);
+    if (typeof dir !== 'string' || (dir !== '' && skillPathProblem(dir) !== undefined))
+      throw new TypeError(`Skill ${name} has an invalid directory.`);
+    if (!isDigest(digest)) throw new TypeError(`Skill ${name} has an invalid digest.`);
     this.#files = new Map(files);
     if (!this.#files.has(entry)) throw new TypeError(`Skill ${name} has no ${entry} digest.`);
+    for (const [path, fileDigest] of this.#files) {
+      if (typeof path !== 'string' || skillPathProblem(path) !== undefined)
+        throw new TypeError(`Skill ${name} has an invalid file path.`);
+      if (!isDigest(fileDigest)) throw new TypeError(`Skill ${name} has an invalid file digest.`);
+    }
     this.name = name;
     this.description = description;
     this.activation = activation;

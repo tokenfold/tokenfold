@@ -9,8 +9,9 @@ import type { Check, JsonSchema, Result, StandardSchemaV1, ValidationIssue } fro
  * nested deeply enough to exhaust the stack fails with a `depth` issue instead.
  */
 export class Validator<T = unknown> implements StandardSchemaV1<unknown, T> {
-  /** The schema as given; never modified. */
-  readonly schema: JsonSchema;
+  /** A copy of the schema used to compile the validator. */
+  declare readonly schema: JsonSchema;
+  readonly #schema: JsonSchema;
   readonly '~standard': StandardSchemaV1<unknown, T>['~standard'];
   readonly #check: Check;
   readonly #compiler: Compiler;
@@ -19,7 +20,12 @@ export class Validator<T = unknown> implements StandardSchemaV1<unknown, T> {
 
   /** @internal Use `SchemaCompiler.compile`. */
   constructor(schema: JsonSchema, compiler: Compiler, maxIssues: number) {
-    this.schema = schema;
+    this.#schema = schema;
+    Object.defineProperty(this, 'schema', {
+      enumerable: true,
+      configurable: true,
+      get: () => structuredClone(this.#schema),
+    });
     this.#compiler = compiler;
     this.#check = compiler.root();
     this.#maxIssues = maxIssues;
@@ -53,7 +59,7 @@ export class Validator<T = unknown> implements StandardSchemaV1<unknown, T> {
   validate(value: unknown): Result<T> {
     try {
       if (this.#check(value)) return { ok: true, value: value as T };
-      this.#explainer ??= new Explainer(this.#compiler, this.schema, this.#maxIssues);
+      this.#explainer ??= new Explainer(this.#compiler, this.#schema, this.#maxIssues);
       return { ok: false, issues: this.#explainer.issues(value) };
     } catch (error) {
       const issue =

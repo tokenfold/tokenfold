@@ -1,8 +1,16 @@
 import { parseRetryAfter } from '@tokenfold/ai';
 import { SseDecoder } from '@tokenfold/ai/sse';
-import { isJsonObject, raceAbort, readChunks, requireInteger } from '@tokenfold/util';
-import type { AuthProvider } from './auth.ts';
-import { McpHttpError, McpProtocolError } from './errors.ts';
+import {
+  isJsonObject,
+  raceAbort,
+  readChunks,
+  requireInteger,
+  TokenfoldError,
+} from '@tokenfold/util';
+import { type AuthProvider, validBearerToken } from './auth.ts';
+import { stringifyBounded } from './bounded-json.ts';
+import { McpHttpError } from './errors/mcp-http-error.ts';
+import { McpProtocolError } from './errors/mcp-protocol-error.ts';
 import type { JsonRpcMessage } from './types.ts';
 
 /** The messages a server sends back for one message, in order. */
@@ -44,7 +52,7 @@ export interface McpTransport {
   readonly sessionId: string | undefined;
   /** Forgets the session, so the next exchange starts a new one. */
   resetSession(): void;
-  close(): Promise<void>;
+  close(signal?: AbortSignal): Promise<void>;
 }
 
 export interface StreamableHttpOptions {
@@ -55,6 +63,8 @@ export interface StreamableHttpOptions {
   readonly fetch?: typeof fetch;
   /** Maximum UTF-8 bytes in a JSON request, JSON response, or SSE data payload. Defaults to 16 MiB. */
   readonly maxMessageBytes?: number;
+  /** Longest wait for best-effort session deletion. Defaults to 5 seconds. */
+  readonly closeTimeoutMs?: number;
 }
 
 const SESSION_HEADER = 'mcp-session-id';
@@ -84,16 +94,22 @@ export function checkEndpoint(value: string | URL, name = 'url'): URL {
  * to refresh before the request fails.
  */
 export class StreamableHttpTransport implements McpTransport {
-  readonly url: URL;
+  readonly #endpoint: string;
   readonly maxMessageBytes: number;
+  readonly #closeTimeoutMs: number;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #auth: AuthProvider | undefined;
   readonly #fetch: typeof fetch;
   readonly #sse: SseDecoder;
   #sessionId: string | undefined;
+  #sessionGeneration = 0;
+  #closed = false;
 
   constructor(options: StreamableHttpOptions) {
-    this.url = checkEndpoint(options.url);
+    this.#closeTimeoutMs = requireInteger(options.closeTimeoutMs ?? 5000, 'closeTimeoutMs', {
+      min: 1,
+    });
+    this.#endpoint = checkEndpoint(options.url).href;
     this.maxMessageBytes = requireInteger(
       options.maxMessageBytes ?? 16 * 1024 * 1024,
       'maxMessageBytes',
@@ -101,14 +117,16 @@ export class StreamableHttpTransport implements McpTransport {
         min: 1024,
       },
     );
-    for (const name of Object.keys(options.headers ?? {})) {
-      if (FORBIDDEN_HEADERS.test(name)) throw new TypeError(`headers may not set ${name}.`);
-    }
     this.#headers = { ...options.headers };
+    checkHeaders(this.#headers);
     this.#auth = options.auth;
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
     // A one-line SSE payload also has room for its `data: ` prefix.
     this.#sse = new SseDecoder({ maxEventBytes: this.maxMessageBytes + 6 });
+  }
+
+  get url(): URL {
+    return new URL(this.#endpoint);
   }
 
   get sessionId(): string | undefined {
@@ -116,21 +134,19 @@ export class StreamableHttpTransport implements McpTransport {
   }
 
   resetSession(): void {
+    this.#sessionGeneration++;
     this.#sessionId = undefined;
   }
 
   async send(message: JsonRpcMessage, options: SendOptions): Promise<Replies> {
-    const body = JSON.stringify(message);
-    checkMessageSize(body, this.maxMessageBytes);
+    options.signal.throwIfAborted();
+    this.#checkOpen();
+    const body = stringifyBounded(message, this.maxMessageBytes);
     const response = await this.#request(options, body);
     const type = contentType(response);
     if (!response.ok) {
       // The modern revision sends JSON-RPC errors with a matching HTTP status: read those as replies.
-      if (
-        response.status !== 401 &&
-        type.startsWith('application/json') &&
-        response.body !== null
-      ) {
+      if (response.status !== 401 && type === 'application/json' && response.body !== null) {
         const replies = await this.#json(response.body, options.signal).catch(() => {
           options.signal.throwIfAborted();
           return [];
@@ -145,18 +161,20 @@ export class StreamableHttpTransport implements McpTransport {
       cancelBody(response.body);
       return [];
     }
-    if (type.startsWith('text/event-stream'))
+    if (type === 'text/event-stream')
       return this.#events(response.body, options.signal, (message) => message);
-    if (type.startsWith('application/json')) return this.#json(response.body, options.signal);
+    if (type === 'application/json') return this.#json(response.body, options.signal);
     cancelBody(response.body);
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
   /** Opens the GET stream. A 405 means the server offers none. */
   async openStream(options: StreamOptions): Promise<AsyncIterable<StreamEvent> | undefined> {
+    options.signal.throwIfAborted();
+    this.#checkOpen();
     const response = await this.#request(options);
     const type = contentType(response);
-    if (response.ok && response.body !== null && type.startsWith('text/event-stream')) {
+    if (response.ok && response.body !== null && type === 'text/event-stream') {
       return this.#events(response.body, options.signal, (message, id) =>
         id === undefined ? { message } : { message, id },
       );
@@ -168,26 +186,42 @@ export class StreamableHttpTransport implements McpTransport {
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
-  /** Ends the session on the server, best effort. */
-  async close(): Promise<void> {
+  /**
+   * Ends the session on the server, best effort, and refuses later sends. Exchanges already in
+   * flight finish. Safe to call more than once.
+   */
+  async close(caller?: AbortSignal): Promise<void> {
+    this.#closed = true;
     const session = this.#sessionId;
-    this.#sessionId = undefined;
+    this.resetSession();
+    caller?.throwIfAborted();
     if (session === undefined) return;
     try {
-      const signal = AbortSignal.timeout(5000);
+      const timeout = AbortSignal.timeout(this.#closeTimeoutMs);
+      const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
       const headers = await this.#requestHeaders({}, signal);
       headers.set(SESSION_HEADER, session);
       const response = await this.#fetchChecked({ method: 'DELETE', headers, signal });
       cancelBody(response.body);
     } catch {
+      caller?.throwIfAborted();
       // The server forgets idle sessions on its own.
     }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  #checkOpen(): void {
+    if (this.#closed) throw new McpProtocolError('the transport is closed.');
   }
 
   /** Sends a request; on 401 the `auth` provider gets one chance to refresh before it is sent again. */
   async #request(options: StreamOptions, body?: string): Promise<Response> {
     const { signal } = options;
     signal.throwIfAborted();
+    const generation = this.#sessionGeneration;
     for (let attempt = 0; ; attempt++) {
       const headers = await this.#requestHeaders(options.headers ?? {}, signal);
       headers.set(
@@ -203,23 +237,29 @@ export class StreamableHttpTransport implements McpTransport {
         body: body ?? null,
       });
       const sentSession = headers.get(SESSION_HEADER) ?? undefined;
+      const current = generation === this.#sessionGeneration && sentSession === this.#sessionId;
       if (response.status === 404 && sentSession !== undefined) {
         cancelBody(response.body);
-        if (this.#sessionId === sentSession) this.resetSession();
+        if (current) this.resetSession();
         throw new McpHttpError(404, 'session_expired');
       }
-      if (body !== undefined && response.ok && sentSession === this.#sessionId) {
+      if (body !== undefined && response.ok && current) {
         const session = response.headers.get(SESSION_HEADER);
         if (session !== null && /^[\x21-\x7e]{1,256}$/.test(session)) this.#sessionId = session;
       }
-      if (attempt > 0 || response.status !== 401 || !this.#auth?.onUnauthorized) return response;
+      if (attempt > 0 || response.status !== 401 || !current || !this.#auth) return response;
       try {
         const refreshed = await raceAbort(
-          Promise.resolve(this.#auth.onUnauthorized(response, signal)),
+          Promise.resolve(this.#auth.onUnauthorized?.(response, signal)),
           signal,
         );
         signal.throwIfAborted();
-        if (!refreshed) return response;
+        if (
+          refreshed !== true ||
+          generation !== this.#sessionGeneration ||
+          sentSession !== this.#sessionId
+        )
+          return response;
       } finally {
         cancelBody(response.body);
       }
@@ -234,7 +274,7 @@ export class StreamableHttpTransport implements McpTransport {
   async #fetchResponse(init: RequestInit & { signal: AbortSignal }): Promise<Response> {
     let response: Response;
     try {
-      response = await this.#fetch(this.url, { ...init, redirect: 'manual' });
+      response = await this.#fetch(new URL(this.#endpoint), { ...init, redirect: 'manual' });
     } catch (cause) {
       throw new McpHttpError(0, 'network', { cause });
     }
@@ -250,11 +290,18 @@ export class StreamableHttpTransport implements McpTransport {
     extra: Readonly<Record<string, string>>,
     signal: AbortSignal,
   ): Promise<Headers> {
-    const headers = new Headers({ ...this.#headers, ...extra });
+    const headers = new Headers(this.#headers);
+    const protocolHeaders = { ...extra };
+    checkHeaders(protocolHeaders);
+    for (const [name, value] of Object.entries(protocolHeaders)) headers.set(name, value);
     if (this.#sessionId !== undefined) headers.set(SESSION_HEADER, this.#sessionId);
     if (!this.#auth) return headers;
     const token = await raceAbort(Promise.resolve(this.#auth.token(signal)), signal);
-    if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
+    if (token !== undefined) {
+      if (!validBearerToken(token))
+        throw new McpProtocolError('the auth provider returned an invalid bearer token.');
+      headers.set('authorization', `Bearer ${token}`);
+    }
     return headers;
   }
 
@@ -262,7 +309,7 @@ export class StreamableHttpTransport implements McpTransport {
     const decoder = new TextDecoder();
     let text = '';
     let bytes = 0;
-    for await (const chunk of readChunks(body, signal)) {
+    for await (const chunk of readChunks(checkedBody(body, signal), signal)) {
       bytes += chunk.byteLength;
       checkMessageSize(bytes, this.maxMessageBytes);
       text += decoder.decode(chunk, { stream: true });
@@ -277,22 +324,51 @@ export class StreamableHttpTransport implements McpTransport {
     project: (message: JsonRpcMessage, id?: string) => T,
   ): AsyncIterable<T> {
     // An unopened reply still belongs to the request. Once reading starts, the decoder owns cancellation.
+    const lifetime = new AbortController();
+    const active = AbortSignal.any([signal, lifetime.signal]);
     const cancel = (): void => cancelBody(body);
-    if (signal.aborted) cancel();
-    else signal.addEventListener('abort', cancel, { once: true });
-    const events = this.#sse.decode(body, signal);
+    if (active.aborted) cancel();
+    else active.addEventListener('abort', cancel, { once: true });
+    const decoder = this.#sse;
     const max = this.maxMessageBytes;
-    return (async function* () {
-      signal.removeEventListener('abort', cancel);
-      for await (const event of events) {
-        checkMessageSize(event.data, max);
-        const id = event.id !== undefined && event.id.length <= 256 ? event.id : undefined;
-        for (const message of messages(event.data)) {
-          signal.throwIfAborted();
-          yield project(message, id);
+    const events = (async function* () {
+      active.removeEventListener('abort', cancel);
+      active.throwIfAborted();
+      try {
+        for await (const event of decoder.decode(checkedBody(body, active), active)) {
+          checkMessageSize(event.data, max);
+          const id = event.id !== undefined && event.id.length <= 256 ? event.id : undefined;
+          for (const message of messages(event.data)) {
+            active.throwIfAborted();
+            yield project(message, id);
+          }
         }
+      } catch (cause) {
+        // An event over the decoder's limit is the server's fault, as for an oversized JSON reply.
+        if (cause instanceof TokenfoldError && cause.code === 'sse_event_too_large')
+          throw new McpProtocolError('the message is too large.', { cause });
+        if (!lifetime.signal.aborted || cause !== lifetime.signal.reason || signal.aborted)
+          throw cause;
       }
     })();
+    const iterator: AsyncGenerator<T, void> = {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      next: () => events.next(),
+      return(value) {
+        lifetime.abort();
+        return events.return(value);
+      },
+      throw(error) {
+        lifetime.abort();
+        return events.throw(error);
+      },
+      async [Symbol.asyncDispose]() {
+        await this.return();
+      },
+    };
+    return iterator;
   }
 }
 
@@ -330,12 +406,27 @@ function httpError(response: Response): McpHttpError {
   return new McpHttpError(status, code, { retryAfterMs });
 }
 
+/** Translate only upstream read failures, before the JSON or SSE parser receives any bytes. */
+function checkedBody(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  void body
+    .pipeTo(writable, { signal, preventAbort: true })
+    .catch((cause: unknown) =>
+      writable.abort(signal.aborted ? signal.reason : new McpHttpError(0, 'network', { cause })),
+    )
+    .catch(() => undefined);
+  return readable;
+}
+
 function cancelBody(body: ReadableStream<Uint8Array> | null): void {
   void body?.cancel().catch(() => undefined);
 }
 
 function contentType(response: Response): string {
-  return response.headers.get('content-type')?.toLowerCase() ?? '';
+  return response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
 }
 
 function* messages(text: string): Generator<JsonRpcMessage> {
@@ -353,19 +444,35 @@ function* messages(text: string): Generator<JsonRpcMessage> {
 export function toMessage(value: unknown): JsonRpcMessage {
   if (!isJsonObject(value) || value.jsonrpc !== '2.0')
     throw new McpProtocolError('a message is not JSON-RPC 2.0.');
-  const hasId = typeof value.id === 'string' || typeof value.id === 'number';
-  if (typeof value.method === 'string') {
+  const hasId = typeof value.id === 'string' || Number.isFinite(value.id);
+  if ('method' in value) {
+    if (
+      typeof value.method !== 'string' ||
+      ('id' in value && !hasId) ||
+      'result' in value ||
+      'error' in value
+    )
+      throw new McpProtocolError('invalid JSON-RPC request shape.');
     if (value.params !== undefined && !isJsonObject(value.params))
       throw new McpProtocolError('params must be an object.');
     return value as unknown as JsonRpcMessage;
   }
-  if (hasId && isJsonObject(value.result)) return value as unknown as JsonRpcMessage;
+  if (hasId && isJsonObject(value.result) && !('error' in value))
+    return value as unknown as JsonRpcMessage;
   if (
     (hasId || value.id === null) &&
+    !('result' in value) &&
     isJsonObject(value.error) &&
-    typeof value.error.code === 'number'
+    Number.isInteger(value.error.code) &&
+    typeof value.error.message === 'string'
   ) {
     return value as unknown as JsonRpcMessage;
   }
   throw new McpProtocolError('invalid JSON-RPC message shape.');
+}
+
+function checkHeaders(headers: Readonly<Record<string, string>>): void {
+  for (const name of Object.keys(headers)) {
+    if (FORBIDDEN_HEADERS.test(name)) throw new TypeError(`headers may not set ${name}.`);
+  }
 }

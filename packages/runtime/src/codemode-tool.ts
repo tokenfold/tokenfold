@@ -19,14 +19,18 @@ import {
   SystemClock,
   safeCall,
 } from '@tokenfold/util';
+import { CodemodeError } from './codemode-error.ts';
 import { integerOptions, requireMethods } from './options.ts';
 import type { ScriptEngine, ScriptHost } from './script-engine.ts';
+import { ScriptToolDenialError } from './script-tool-denial-error.ts';
 import { renderToolDeclarations } from './tool-declarations.ts';
 
 export interface CodemodeToolOptions {
   readonly engine: ScriptEngine;
   /** The tools a script may call. The code-mode tool itself is never among them. */
   readonly tools: ToolRegistry | readonly Tool[];
+  /** Registry capacity. Defaults to the supplied registry limit, or 10,000 for an array. */
+  readonly maxTools?: number;
   /**
    * Checks every call a script makes, as the agent checks the model's. Fails closed. Required: pass
    * the same gate the agent uses, or `null` to run script calls ungated on purpose. A missing gate
@@ -37,8 +41,16 @@ export interface CodemodeToolOptions {
   readonly maxCalls?: number;
   /** Most tool calls running at once. Defaults to 4. */
   readonly maxParallel?: number;
-  /** Most characters of printed output kept. Defaults to 20,000. */
+  /**
+   * Most characters of printed output kept. The returned value's text and an error's text are
+   * each cut to this length too. Defaults to 20,000.
+   */
   readonly maxOutputChars?: number;
+  /**
+   * Largest returned value, as UTF-8 JSON, attached as the result's `structured` output. A larger
+   * one is left out, and only its cut text is shown. Defaults to 1 MiB.
+   */
+  readonly maxStructuredBytes?: number;
   /** Seconds a script may run when it does not say. Defaults to 30. */
   readonly timeoutSeconds?: number;
   /** Most seconds a script may ask for. Defaults to 300. */
@@ -62,6 +74,7 @@ export class CodemodeTool extends BaseTool<Input> {
   readonly #maxCalls: number;
   readonly #maxParallel: number;
   readonly #maxOutputChars: number;
+  readonly #maxStructuredBytes: number;
   readonly #timeoutSeconds: number;
   readonly #maxTimeoutSeconds: number;
   readonly #clock: Clock;
@@ -69,8 +82,13 @@ export class CodemodeTool extends BaseTool<Input> {
   constructor(options: CodemodeToolOptions) {
     const name = options.name ?? 'run_script';
     const registry =
-      options.tools instanceof ToolRegistry ? options.tools : new ToolRegistry(options.tools);
+      options.tools instanceof ToolRegistry
+        ? options.tools
+        : new ToolRegistry(options.tools, options);
     const callable = registry.list().filter((tool) => tool.name !== name);
+    const scriptTools = new ToolRegistry(callable, {
+      maxTools: options.maxTools ?? registry.maxTools,
+    });
     super({
       name,
       description: [
@@ -89,7 +107,7 @@ export class CodemodeTool extends BaseTool<Input> {
       }),
     });
     this.#engine = requireMethods(options.engine, 'run');
-    this.#registry = new ToolRegistry(callable);
+    this.#registry = scriptTools;
     const { gate } = options;
     if (gate === undefined) throw new TypeError('gate is required. Pass a ToolGate or null.');
     this.#gate = gate === null ? null : requireMethods(gate, 'check');
@@ -97,6 +115,7 @@ export class CodemodeTool extends BaseTool<Input> {
     this.#maxCalls = limit('maxCalls', 50);
     this.#maxParallel = limit('maxParallel', 4, 1, 64);
     this.#maxOutputChars = limit('maxOutputChars', 20_000, 100);
+    this.#maxStructuredBytes = limit('maxStructuredBytes', 1024 * 1024);
     this.#maxTimeoutSeconds = limit('maxTimeoutSeconds', 300);
     this.#timeoutSeconds = limit('timeoutSeconds', 30, 1, this.#maxTimeoutSeconds);
     this.#clock = options.clock ?? new SystemClock();
@@ -113,7 +132,7 @@ export class CodemodeTool extends BaseTool<Input> {
     const seed = seedOf(ctx.operationId);
     const lifetime = new AbortController();
     const signal = AbortSignal.any([ctx.signal, lifetime.signal]);
-    const timeout = new Error(`The script ran past ${seconds} seconds.`);
+    const timeout = new CodemodeError('script_timeout', `The script ran past ${seconds} seconds.`);
     const checkActive = (active: AbortSignal): void => {
       if (this.#clock.now() >= deadline) lifetime.abort(timeout);
       active.throwIfAborted();
@@ -129,14 +148,16 @@ export class CodemodeTool extends BaseTool<Input> {
     const stopped = new AbortController();
     const stop = (): void => {
       if (stopped.signal.aborted || signal.aborted) return;
-      stopped.abort(new Error('The run is stopping; no further tools run.'));
+      stopped.abort(
+        new CodemodeError('run_stopping', 'The run is stopping; no further tools run.'),
+      );
       ctx.stopRun();
     };
     const host: ScriptHost = {
       tools: this.#registry.names,
       print: (value) => {
         if (cut || signal.aborted) return;
-        const text = typeof value === 'string' ? value : safeJson(value);
+        const text = typeof value === 'string' ? value : safeJson(value, this.#maxOutputChars);
         if (text.length === 0) return;
         const separator = printed.length === 0 ? 0 : 1;
         const remaining = Math.max(0, this.#maxOutputChars - printedChars - separator);
@@ -151,7 +172,12 @@ export class CodemodeTool extends BaseTool<Input> {
         if (signal.aborted) return Promise.reject(signal.reason);
         if (stopped.signal.aborted) return Promise.reject(stopped.signal.reason);
         if (++calls > this.#maxCalls)
-          return Promise.reject(new Error(`This script may call at most ${this.#maxCalls} tools.`));
+          return Promise.reject(
+            new CodemodeError(
+              'too_many_calls',
+              `This script may call at most ${this.#maxCalls} tools.`,
+            ),
+          );
         const index = calls;
         const active = AbortSignal.any([signal, callSignal, stopped.signal]);
         const sequential = this.#registry.get(name)?.traits?.sequential;
@@ -191,18 +217,32 @@ export class CodemodeTool extends BaseTool<Input> {
           : error instanceof Error
             ? error.message
             : String(error);
+      const message = clip(`Error: ${reason}`, this.#maxOutputChars);
       return {
-        content: [{ type: 'text', text: this.#report(printed, cut, `Error: ${reason}`) }],
+        content: [{ type: 'text', text: this.#report(printed, cut, message) }],
         isError: true,
       };
     } finally {
       lifetime.abort();
     }
-    const result =
-      returned === undefined || returned === null ? '' : `Returned: ${safeJson(returned)}`;
+    let structured = returned !== undefined;
+    let result = '';
+    if (returned !== undefined && returned !== null) {
+      let json: string | undefined;
+      try {
+        json = JSON.stringify(returned);
+      } catch {
+        json = undefined;
+      }
+      result = clip(`Returned: ${json ?? String(returned)}`, this.#maxOutputChars);
+      if (json === undefined || new TextEncoder().encode(json).length > this.#maxStructuredBytes) {
+        structured = false;
+        result += `\n[The returned value is larger than ${this.#maxStructuredBytes} bytes or not JSON; only its text is shown.]`;
+      }
+    }
     return {
       content: [{ type: 'text', text: this.#report(printed, cut, result) }],
-      ...(returned === undefined ? {} : { structured: returned }),
+      ...(structured ? { structured: returned } : {}),
     };
   }
 
@@ -218,10 +258,15 @@ export class CodemodeTool extends BaseTool<Input> {
     checkActive(signal);
     const tool = this.#registry.get(name);
     if (tool === undefined)
-      throw new Error(
-        `Unknown tool: ${name}. Available: ${this.#registry.names.join(', ') || 'none'}.`,
+      throw new CodemodeError(
+        'unknown_tool',
+        clip(
+          `Unknown tool: ${name}. Available: ${this.#registry.names.join(', ') || 'none'}.`,
+          this.#maxOutputChars,
+        ),
       );
-    if (!isJsonObject(args)) throw new Error(`${name} takes an object as input.`);
+    if (!isJsonObject(args))
+      throw new CodemodeError('invalid_input', `${name} takes an object as input.`);
     const parse = (value: JsonObject): JsonObject => {
       const copy = structuredClone(value);
       return tool.parse ? tool.parse(copy) : copy;
@@ -238,12 +283,16 @@ export class CodemodeTool extends BaseTool<Input> {
         checkActive(signal);
         // Fails closed: a gate that cannot decide stops the whole run, not only this script.
         stop();
-        throw new Error(`Tool approval failed for ${name}; the run is stopping.`, { cause: error });
+        throw new CodemodeError(
+          'approval_failed',
+          `Tool approval failed for ${name}; the run is stopping.`,
+          { cause: error },
+        );
       }
       checkActive(signal);
       if (!decision.allow) {
         if (decision.stop === true) stop();
-        throw new Error(decision.reason);
+        throw new ScriptToolDenialError(decision.reason);
       }
       if (decision.input !== undefined) input = parse(decision.input);
     }
@@ -264,7 +313,8 @@ export class CodemodeTool extends BaseTool<Input> {
     const text = output.content
       .map((part) => (part.type === 'text' ? part.text : `[image ${part.mimeType}]`))
       .join('');
-    if (output.isError === true) throw new Error(text || `${name} failed.`);
+    if (output.isError === true)
+      throw new CodemodeError('tool_failed', clip(text || `${name} failed.`, this.#maxOutputChars));
     return output.structured ?? text;
   }
 
@@ -275,11 +325,11 @@ export class CodemodeTool extends BaseTool<Input> {
   }
 }
 
-function safeJson(value: unknown): string {
+function safeJson(value: unknown, max: number): string {
   try {
-    return clip(JSON.stringify(value) ?? String(value), 100_000);
+    return clip(JSON.stringify(value) ?? String(value), max);
   } catch {
-    return String(value);
+    return clip(String(value), max);
   }
 }
 

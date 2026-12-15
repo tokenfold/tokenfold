@@ -3,15 +3,14 @@ import {
   BaseModel,
   type BaseModelOptions,
   checkBaseUrl,
+  checkCredential,
   type ProviderRequest,
 } from '../base-model.ts';
 import { wireCallId } from '../call-ids.ts';
-import {
-  ContextOverflowError,
-  InvalidResponseError,
-  ProviderError,
-  RateLimitError,
-} from '../errors.ts';
+import { ContextOverflowError } from '../errors/context-overflow-error.ts';
+import { InvalidResponseError } from '../errors/invalid-response-error.ts';
+import { ProviderError } from '../errors/provider-error.ts';
+import { RateLimitError } from '../errors/rate-limit-error.ts';
 import {
   forModel,
   messageText,
@@ -67,8 +66,6 @@ const EFFORT: Readonly<Record<ReasoningLevel, string>> = {
   xhigh: 'high',
   max: 'high',
 };
-const MAX_CALLS = 128;
-const MAX_CALL_CHARS = 1_000_000;
 const CUT_OFF = 'The reply was cut off by the output limit before this call was complete.';
 
 /**
@@ -87,13 +84,8 @@ export class ChatCompletionsModel extends BaseModel {
     super(options);
     this.provider = options.provider ?? 'openai-compatible';
     this.baseUrl = checkBaseUrl(options.baseUrl);
-    if (
-      options.apiKey !== undefined &&
-      (typeof options.apiKey !== 'string' || options.apiKey === '')
-    ) {
-      throw new TypeError('apiKey must be a non-empty string when set.');
-    }
-    this.#apiKey = options.apiKey;
+    this.#apiKey =
+      options.apiKey === undefined ? undefined : checkCredential(options.apiKey, 'apiKey');
     this.compat = {
       maxTokensField: options.compat?.maxTokensField ?? 'max_completion_tokens',
       streamUsage: options.compat?.streamUsage ?? true,
@@ -200,11 +192,11 @@ export class ChatCompletionsModel extends BaseModel {
         (v): v is string => typeof v === 'string' && v !== '',
       );
       if (thought !== undefined) {
-        const index = append(parts, 'reasoning', thought);
+        const index = this.#append(parts, 'reasoning', thought);
         yield { type: 'reasoning', index, text: thought };
       }
       if (typeof delta.content === 'string' && delta.content !== '') {
-        const index = append(parts, 'text', delta.content);
+        const index = this.#append(parts, 'text', delta.content);
         yield { type: 'text', index, text: delta.content };
       }
       if (Array.isArray(delta.tool_calls)) {
@@ -212,7 +204,7 @@ export class ChatCompletionsModel extends BaseModel {
           if (!isJsonObject(value))
             throw new InvalidResponseError(this.provider, 'a tool call fragment is not an object.');
           const slot = callSlot(calls, value, position);
-          if (!Number.isSafeInteger(slot) || slot < 0 || slot >= MAX_CALLS) {
+          if (!Number.isSafeInteger(slot) || slot < 0 || slot >= this.maxToolCalls) {
             throw new InvalidResponseError(this.provider, 'a tool call index is out of range.');
           }
           const call = calls.get(slot) ?? { name: '', arguments: '' };
@@ -224,7 +216,7 @@ export class ChatCompletionsModel extends BaseModel {
             call.name += fn.name;
           const piece = typeof fn.arguments === 'string' ? fn.arguments : '';
           call.arguments += piece;
-          if (call.arguments.length > MAX_CALL_CHARS) {
+          if (call.arguments.length > this.maxToolCallChars) {
             throw new InvalidResponseError(this.provider, 'tool call arguments are too large.');
           }
           yield {
@@ -261,7 +253,7 @@ export class ChatCompletionsModel extends BaseModel {
       .map(([, call]) => {
         const parsed = cut
           ? { arguments: {}, argumentsError: CUT_OFF }
-          : parseToolArguments(call.arguments);
+          : parseToolArguments(call.arguments, this.maxToolCallChars);
         const args =
           parsed.argumentsError === undefined && plan !== undefined
             ? plan.restore(call.name, parsed.arguments, this.strictTools)
@@ -290,6 +282,24 @@ export class ChatCompletionsModel extends BaseModel {
     yield { type: 'done', message, ...(usage === undefined ? {} : { usage }) };
   }
 
+  /** Appends a delta to the current part of its kind, starting a new part on a change. Returns the part index. */
+  #append(
+    parts: (TextBuilder | ReasoningBuilder)[],
+    type: 'text' | 'reasoning',
+    text: string,
+  ): number {
+    const last = parts.at(-1);
+    if (last !== undefined && last.type === type) {
+      last.text += text;
+      return parts.length - 1;
+    }
+    if (parts.length >= this.maxContentBlocks) {
+      throw new InvalidResponseError(this.provider, 'too many content blocks.');
+    }
+    parts.push({ type, text });
+    return parts.length - 1;
+  }
+
   #streamError(error: unknown): ProviderError {
     const row = isJsonObject(error) ? error : {};
     const code =
@@ -302,7 +312,7 @@ export class ChatCompletionsModel extends BaseModel {
     return new ProviderError(
       this.provider,
       retryable ? 'unavailable' : 'stream_error',
-      `${this.provider}: the stream reported an error${code ? ` (${code.slice(0, 64)})` : ''}.`,
+      `${this.provider}: the stream reported an error.`,
       { retryable },
     );
   }
@@ -315,21 +325,6 @@ interface TextBuilder {
 interface ReasoningBuilder {
   type: 'reasoning';
   text: string;
-}
-
-/** Appends a delta to the current part of its kind, starting a new part on a change. Returns the part index. */
-function append(
-  parts: (TextBuilder | ReasoningBuilder)[],
-  type: 'text' | 'reasoning',
-  text: string,
-): number {
-  const last = parts.at(-1);
-  if (last !== undefined && last.type === type) {
-    last.text += text;
-    return parts.length - 1;
-  }
-  parts.push({ type, text });
-  return parts.length - 1;
 }
 
 function mapStop(finish: string | undefined, hasCalls: boolean): StopReason | undefined {

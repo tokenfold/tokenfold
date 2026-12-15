@@ -74,10 +74,4 @@ export class MarkdownReporter implements Reporter {
     return `${lines.join('\n')}\n`;
   }
 }
-
-/** Pretty-printed JSON, for storage and other tools. */
-export class JsonReporter implements Reporter {
-  render(value: SuiteReport | Comparison): string {
-    return `${JSON.stringify(value, null, 2)}\n`;
-  }
-}
+export { JsonReporter } from './json-reporter.ts';

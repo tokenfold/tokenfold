@@ -1,5 +1,5 @@
 import { requireInteger, requireOneOf } from '@tokenfold/util';
-import type { BaseModelOptions } from '../base-model.ts';
+import { type BaseModelOptions, checkCredential } from '../base-model.ts';
 import type { ModelRequest } from '../types.ts';
 import { type ChatCompletionsCompat, ChatCompletionsModel } from './chat-completions.ts';
 
@@ -67,9 +67,7 @@ export class CloudflareAiModel extends ChatCompletionsModel {
     if (typeof options.accountId !== 'string' || !ACCOUNT_ID.test(options.accountId)) {
       throw new TypeError('accountId must be a Cloudflare account id (32 hexadecimal characters).');
     }
-    if (typeof options.apiToken !== 'string' || options.apiToken.trim() === '') {
-      throw new TypeError('apiToken must be a non-empty string.');
-    }
+    checkCredential(options.apiToken, 'apiToken');
     const workersAi = typeof options.model === 'string' && options.model.startsWith('@cf/');
     super({
       ...options,

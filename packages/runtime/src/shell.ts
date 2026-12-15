@@ -1,6 +1,6 @@
 import { BaseTool, type ToolContext, type ToolResult } from '@tokenfold/agent';
 import { s } from '@tokenfold/schema';
-import { raceAbort, safeCall } from '@tokenfold/util';
+import { type Clock, raceAbort, SystemClock, safeCall } from '@tokenfold/util';
 import { integerOptions, requireMethods } from './options.ts';
 
 export interface ExecOptions {
@@ -22,7 +22,7 @@ export interface ExecResult {
 }
 
 /**
- * Runs commands. Not every runtime can, so tokenfold ships no implementation: an app supplies one
+ * Runs commands. MemoryShell supplies fixtures. For real execution an app supplies a shell
  * over its sandbox, container or `child_process`. It must honor `timeoutMs`, `maxOutputBytes` and
  * the signal.
  */
@@ -41,6 +41,7 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
   readonly maxTimeoutMs: number;
   readonly maxOutputBytes: number;
   readonly #shell: Shell;
+  readonly #clock: Clock;
   readonly #cwd: string | undefined;
 
   constructor(
@@ -50,6 +51,7 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
       maxTimeoutMs?: number;
       maxOutputBytes?: number;
       cwd?: string;
+      clock?: Clock;
     } = {},
   ) {
     super({
@@ -58,6 +60,7 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
       input: SHELL_INPUT,
     });
     this.#shell = requireMethods(shell, 'exec');
+    this.#clock = options.clock ?? new SystemClock();
     this.#cwd = options.cwd;
     const limit = integerOptions(options);
     this.timeoutMs = limit('timeoutMs', 120_000);
@@ -70,25 +73,41 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
     ctx: ToolContext,
   ): Promise<ToolResult> {
     ctx.signal.throwIfAborted();
+    const timeoutMs = Math.min(input.timeout_ms ?? this.timeoutMs, this.maxTimeoutMs);
+    const lifetime = new AbortController();
+    const signal = AbortSignal.any([ctx.signal, lifetime.signal]);
+    let timedOut = false;
+    void this.#clock.sleep(timeoutMs, signal).then(
+      () => {
+        timedOut = true;
+        lifetime.abort();
+      },
+      (reason: unknown) => lifetime.abort(reason),
+    );
     let remaining = this.maxOutputBytes;
     let result: ExecResult;
     try {
       const pending = this.#shell.exec(input.command, {
-        timeoutMs: Math.min(input.timeout_ms ?? this.timeoutMs, this.maxTimeoutMs),
+        timeoutMs,
         maxOutputBytes: this.maxOutputBytes,
-        signal: ctx.signal,
+        signal,
         ...(this.#cwd === undefined ? {} : { cwd: this.#cwd }),
         onOutput: (chunk) => {
-          if (remaining === 0 || ctx.signal.aborted || typeof chunk !== 'string') return;
+          if (remaining === 0 || signal.aborted || typeof chunk !== 'string') return;
           const prefix = utf8Prefix(chunk, remaining);
           remaining = prefix.text.length < chunk.length ? 0 : remaining - prefix.bytes;
           if (prefix.text) safeCall(() => ctx.progress(prefix.text), []);
         },
       });
-      result = await raceAbort(pending, ctx.signal);
+      result = await raceAbort(pending, signal);
+      signal.throwIfAborted();
+    } catch (cause) {
       ctx.signal.throwIfAborted();
+      if (!timedOut) throw cause;
+      return { content: [{ type: 'text', text: '[The command timed out.]' }], isError: true };
     } finally {
       remaining = 0;
+      lifetime.abort();
     }
     if (
       !Number.isSafeInteger(result?.exitCode) ||
@@ -111,7 +130,7 @@ export class ShellTool extends BaseTool<{ command: string; timeout_ms?: number }
   }
 }
 
-function utf8Prefix(value: string, limit: number): { text: string; bytes: number } {
+export function utf8Prefix(value: string, limit: number): { text: string; bytes: number } {
   let bytes = 0;
   let end = 0;
   for (const char of value) {

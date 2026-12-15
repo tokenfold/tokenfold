@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { mcpTransportConformance } from '@tokenfold/mcp/testing';
+import { LoopbackTransport, mcpTransportConformance } from '@tokenfold/mcp/testing';
 import {
   type JsonRpcMessage,
   McpClient,
@@ -409,6 +409,18 @@ describe('McpClient prompts', () => {
     });
   });
 
+  it('validates familiar prompt content and preserves extension blocks', async () => {
+    const server = new LegacyServer();
+    const client = server.client();
+    for (const content of [{ type: 'text' }, { type: 'image', data: 'AA==' }]) {
+      server.results['prompts/get'] = () => ({ messages: [{ role: 'user', content }] });
+      await assert.rejects(client.getPrompt('p'), McpProtocolError);
+    }
+    const content = { type: 'extension', custom: true };
+    server.results['prompts/get'] = () => ({ messages: [{ role: 'user', content }] });
+    assert.deepEqual((await client.getPrompt('p')).messages[0]?.content, content);
+  });
+
   it('refuses unknown roles, too many messages and non-string arguments', async () => {
     const server = new LegacyServer();
     server.results['prompts/get'] = () => ({
@@ -679,7 +691,418 @@ describe('McpClient.listen with subscriptions/listen (2026-07-28)', () => {
   });
 });
 
-for (const check of mcpTransportConformance(
-  () => new StreamableHttpTransport({ url: URL_, fetch: new LegacyServer().fetch }),
-))
-  it(check.name, check.run);
+describe('StreamableHttpTransport conformance', () => {
+  for (const check of mcpTransportConformance(
+    () => new StreamableHttpTransport({ url: URL_, fetch: new LegacyServer().fetch }),
+  ))
+    it(check.name, check.run);
+});
+
+/** A loopback peer that answers ping and keeps a session stream open until it is aborted. */
+const loopbackPeer = (): LoopbackTransport =>
+  new LoopbackTransport({
+    sessionId: 'loopback-1',
+    handle: (message) =>
+      'id' in message && 'method' in message
+        ? [{ jsonrpc: '2.0', id: message.id, result: {} }]
+        : [],
+    stream: ({ signal }) =>
+      (async function* () {
+        yield { id: '1', message: { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } };
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      })() as AsyncIterable<never>,
+  });
+
+describe('LoopbackTransport conformance', () => {
+  for (const check of mcpTransportConformance(loopbackPeer)) it(check.name, check.run);
+});
+
+describe('LoopbackTransport', () => {
+  it('serves a client end to end, copying messages both ways', async () => {
+    const seen: JsonRpcMessage[] = [];
+    const transport = new LoopbackTransport({
+      handle: (message) => {
+        seen.push(message);
+        if (!('id' in message) || !('method' in message)) return [];
+        if (message.method === 'initialize')
+          return [
+            {
+              jsonrpc: '2.0',
+              id: message.id,
+              result: {
+                protocolVersion: '2025-11-25',
+                capabilities: {},
+                serverInfo: { name: 'loop', version: '1' },
+              },
+            },
+          ];
+        return [{ jsonrpc: '2.0', id: message.id, result: { tools: [] } }];
+      },
+    });
+    const client = new McpClient({ transport, era: 'legacy' });
+    assert.deepEqual(await client.listTools(), []);
+    assert.deepEqual(
+      seen.map((m) => ('method' in m ? m.method : '')),
+      ['initialize', 'notifications/initialized', 'tools/list'],
+    );
+    await client.close();
+    await assert.rejects(
+      transport.send(
+        { jsonrpc: '2.0', id: 9, method: 'ping' },
+        { signal: AbortSignal.timeout(1000) },
+      ),
+      McpProtocolError,
+    );
+  });
+
+  it('refuses malformed and oversized replies and validates its options', async () => {
+    const send = (reply: unknown) =>
+      new LoopbackTransport({ handle: () => [reply as JsonRpcMessage], maxMessageBytes: 1024 })
+        .send({ jsonrpc: '2.0', id: 1, method: 'ping' }, { signal: AbortSignal.timeout(1000) })
+        .then(async (replies) => {
+          for await (const _ of replies) {
+            // drain
+          }
+        });
+    await assert.rejects(send({ hello: 'world' }), /not JSON-RPC/);
+    await assert.rejects(
+      send({ jsonrpc: '2.0', id: 1, result: { x: 'y'.repeat(2000) } }),
+      /too large/,
+    );
+    assert.throws(() => new LoopbackTransport({} as never), TypeError);
+    assert.throws(() => new LoopbackTransport({ handle: () => [], maxMessages: 0 }), RangeError);
+  });
+});
+
+for (const era of ['legacy', 'modern'] as const) {
+  for (const phase of ['opening', 'reading'] as const) {
+    it(`stops ${era} listening while the transport is ${phase} and closes its iterator`, async () => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      const stream: AsyncIterable<never> = {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              entered.resolve();
+              await release.promise;
+              return { done: true, value: undefined };
+            },
+            async return() {
+              closed.resolve();
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      };
+      const open = async () => {
+        if (phase === 'opening') {
+          entered.resolve();
+          await release.promise;
+        }
+        return stream;
+      };
+      const server = era === 'legacy' ? new LegacyServer() : new ModernServer();
+      const transport = new StreamableHttpTransport({ url: URL_, fetch: server.fetch });
+      const send = transport.send.bind(transport);
+      transport.send = (message, options) =>
+        'method' in message && message.method === 'subscriptions/listen'
+          ? open()
+          : send(message, options);
+      transport.openStream = open;
+      await using client = new McpClient({ era, transport });
+      const stop = new AbortController();
+      const listening = client.listen({ signal: stop.signal });
+      await entered.promise;
+      stop.abort();
+      try {
+        assert.equal(
+          await Promise.race([listening, new Promise((r) => setTimeout(r, 0))]),
+          'aborted',
+        );
+      } finally {
+        release.resolve();
+        await listening;
+      }
+      await closed.promise;
+    });
+  }
+}
+
+it('stops listening during a reconnect delay even when the clock ignores cancellation', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const server = new LegacyServer();
+  server.streams.push(503);
+  await using client = server.client({
+    clock: {
+      now: () => 0,
+      sleep: async () => {
+        entered.resolve();
+        await release.promise;
+      },
+    },
+  });
+  const stop = new AbortController();
+  const listening = client.listen({ signal: stop.signal });
+  await entered.promise;
+  stop.abort();
+  try {
+    assert.equal(await Promise.race([listening, new Promise((r) => setTimeout(r, 0))]), 'aborted');
+  } finally {
+    release.resolve();
+    await listening;
+  }
+});
+
+it('checks the watch limit before reading resources and enforces the configured listener limit', async () => {
+  let reads = 0;
+  const resources = ['file:///one', 'file:///two'];
+  Object.defineProperty(resources, 0, {
+    get() {
+      reads++;
+      return 'file:///one';
+    },
+  });
+  const server = new LegacyServer();
+  await using client = server.client({ maxWatchedResources: 1, maxListeners: 1 });
+  await assert.rejects(client.listen({ resources }), /at most 1/);
+  assert.equal(reads, 0);
+  const remove = client.onResourcesChanged(() => {});
+  assert.throws(() => client.onResourcesChanged(() => {}), RangeError);
+  remove();
+  client.onResourcesChanged(() => {});
+  assert.throws(() => server.client({ maxListeners: -1 }), RangeError);
+  assert.throws(() => server.client({ maxWatchedResources: -1 }), RangeError);
+});
+
+it('guards lookup of the open observer without dropping the notification stream', async () => {
+  const server = new LegacyServer();
+  const pipe = new Pipe();
+  server.streams.push(pipe);
+  await using client = server.client();
+  const stop = new AbortController();
+  client.onToolsChanged(() => stop.abort());
+  pipe.send(note('notifications/tools/list_changed'));
+  assert.equal(
+    await client.listen({
+      signal: stop.signal,
+      get onOpen(): never {
+        throw new Error('observer unavailable');
+      },
+    }),
+    'aborted',
+  );
+});
+
+it('rejects unreadable legacy stream events before delivering notifications', async () => {
+  const cause = new Error('private event detail');
+  const server = new LegacyServer();
+  const transport = new StreamableHttpTransport({ url: URL_, fetch: server.fetch });
+  transport.openStream = async () =>
+    (async function* () {
+      yield {
+        get id(): string {
+          throw cause;
+        },
+        message: { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } as const,
+      };
+    })();
+  await using client = new McpClient({ era: 'legacy', transport });
+  let notifications = 0;
+  client.onToolsChanged(() => notifications++);
+  await assert.rejects(
+    client.listen({ reconnect: { maxAttempts: 1, initialDelayMs: 1 } }),
+    (e) => e instanceof McpProtocolError && e.cause === cause && !e.message.includes('private'),
+  );
+  assert.equal(notifications, 0);
+});
+
+describe('McpClient limits on server-sent traffic', () => {
+  it('reports an oversized server-sent event as a protocol error on send', async () => {
+    const pipe = new Pipe();
+    const transport = new StreamableHttpTransport({
+      url: URL_,
+      maxMessageBytes: 1024,
+      fetch: (async () =>
+        new Response(pipe.body, {
+          headers: { 'content-type': 'text/event-stream' },
+        })) as typeof fetch,
+    });
+    pipe.send({ jsonrpc: '2.0', id: 1, result: { text: 'x'.repeat(5000) } });
+    pipe.close();
+    await assert.rejects(
+      async () => {
+        for await (const _ of await transport.send(
+          { jsonrpc: '2.0', id: 1, method: 'ping' },
+          { signal: AbortSignal.timeout(5000) },
+        )) {
+          // drain
+        }
+      },
+      (error: unknown) => error instanceof McpProtocolError && /too large/.test(error.message),
+    );
+  });
+
+  it('stops listening on an oversized event instead of reconnecting', async () => {
+    const server = new LegacyServer();
+    const pipe = new Pipe();
+    server.streams.push(pipe, new Pipe(), new Pipe());
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({
+        url: URL_,
+        fetch: server.fetch,
+        maxMessageBytes: 1024,
+      }),
+      era: 'legacy',
+    });
+    const listening = client.listen({ reconnect: { initialDelayMs: 1, maxDelayMs: 2 } });
+    await until(() => server.received.some((r) => r.method === 'GET'), 'the stream');
+    pipe.send(note('notifications/message', { data: 'x'.repeat(5000) }));
+    await assert.rejects(listening, McpProtocolError);
+    assert.equal(server.received.filter((r) => r.method === 'GET').length, 1);
+    await client.close();
+  });
+
+  it('bounds concurrent replies to server requests and times them out', async () => {
+    const server = new LegacyServer();
+    const pipe = new Pipe();
+    server.streams.push(pipe);
+    let replies = 0;
+    let released = 0;
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      if (body !== undefined && !('method' in body)) {
+        replies++;
+        const signal = init?.signal;
+        return new Promise<Response>((_, reject) =>
+          signal?.addEventListener('abort', () => {
+            released++;
+            reject(signal.reason);
+          }),
+        );
+      }
+      return server.fetch(input, init);
+    };
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch }),
+      era: 'legacy',
+      requestTimeoutMs: 100,
+      maxPendingReplies: 2,
+    });
+    const listening = client.listen();
+    await until(() => server.received.some((r) => r.method === 'GET'), 'the stream');
+    for (let id = 1; id <= 5; id++)
+      pipe.send({ jsonrpc: '2.0', id: `s${id}`, method: 'sampling/createMessage', params: {} });
+    await until(() => replies === 2, 'two replies');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(replies, 2, 'requests past the cap are not answered');
+    await until(() => released === 2, 'the reply deadline');
+    pipe.send({ jsonrpc: '2.0', id: 's6', method: 'ping' });
+    await until(() => replies === 3, 'a reply after slots free up');
+    await client.close();
+    assert.equal(await listening, 'closed');
+    assert.throws(() => server.client({ maxPendingReplies: 0 }), RangeError);
+  });
+});
+
+it('bounds reply consumption while probing transport conformance', async () => {
+  const probes = mcpTransportConformance(
+    () => ({
+      send: async () => [
+        { jsonrpc: '2.0', method: 'notification' },
+        { jsonrpc: '2.0', id: 1, result: {} },
+      ],
+      sessionId: undefined,
+      resetSession() {},
+      async close() {},
+    }),
+    { maxReplyMessages: 1 },
+  );
+  await assert.rejects(probes[0]!.run(), { code: 'conformance_failed' });
+});
+
+it('releases a stalled reply iterator when a conformance run is cancelled', async () => {
+  const entered = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<IteratorResult<JsonRpcMessage>>();
+  let returned = false;
+  let closed = false;
+  const [probe] = mcpTransportConformance(() => ({
+    sessionId: undefined,
+    resetSession() {},
+    async close() {
+      closed = true;
+    },
+    async send() {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              entered.resolve();
+              return pending.promise;
+            },
+            async return() {
+              returned = true;
+              return { done: true as const, value: undefined };
+            },
+          };
+        },
+      };
+    },
+  }));
+  const controller = new AbortController();
+  const running = probe!.run(controller.signal);
+  await entered.promise;
+  controller.abort();
+  try {
+    await assert.rejects(running, (error) => error === controller.signal.reason);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(returned, true);
+    assert.equal(closed, true);
+  } finally {
+    pending.resolve({ done: true, value: undefined });
+  }
+});
+
+it('uses the per-run timeout while draining a transport reply', async () => {
+  const [probe] = mcpTransportConformance(
+    () => ({
+      sessionId: undefined,
+      resetSession() {},
+      async close() {},
+      async send() {
+        return (async function* () {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          yield { jsonrpc: '2.0' as const, id: 1, result: {} };
+        })();
+      },
+    }),
+    { timeoutMs: 5 },
+  );
+  await probe!.run(undefined, 1000);
+});
+
+it('checks the original ping ID even if a transport edits the request', async () => {
+  const [probe] = mcpTransportConformance(() => ({
+    sessionId: undefined,
+    resetSession() {},
+    async close() {},
+    async send(request) {
+      Reflect.set(request, 'id', 2);
+      return [{ jsonrpc: '2.0', id: 2, result: {} }];
+    },
+  }));
+  await assert.rejects(probe!.run(), { code: 'conformance_failed' });
+});
+
+it('requires a reply for the recovery ping after an aborted exchange', async () => {
+  const probes = mcpTransportConformance(() => ({
+    sessionId: undefined,
+    resetSession() {},
+    async close() {},
+    async send() {
+      return [{ jsonrpc: '2.0', id: 1, result: {} }];
+    },
+  }));
+  await assert.rejects(probes[2]!.run(), { code: 'conformance_failed' });
+});

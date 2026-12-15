@@ -1,14 +1,12 @@
+import { type ConformanceCase, conformanceCases } from '@tokenfold/util/testing';
 // Conformance checks for `Sink` implementations, and a text renderer for traces. No test framework
 // is imported; the cases run in whichever runner the caller uses.
 
+import { TokenfoldError } from '@tokenfold/util';
 import type { Batch, Sink } from './types.ts';
 
+export type { ConformanceCase } from '@tokenfold/util/testing';
 export { TraceRenderer } from './trace-renderer.ts';
-
-export interface ConformanceCase {
-  readonly name: string;
-  run(): Promise<void>;
-}
 
 /** A small, typical batch: a parent and child span and one counter series. */
 export function sampleBatch(): Batch {
@@ -60,33 +58,41 @@ export function sampleBatch(): Batch {
   };
 }
 
-/** Checks every `Sink` should pass. `create` returns a sink ready to export. */
-export function sinkConformance(create: () => Sink | Promise<Sink>): ConformanceCase[] {
+/**
+ * Checks every `Sink` should pass. `create` returns a sink ready to export. A failed check throws
+ * `TokenfoldError` with code `conformance_failed`.
+ */
+export function sinkConformance(
+  create: (signal?: AbortSignal) => Sink | Promise<Sink>,
+): ConformanceCase[] {
   const fail = (message: string): never => {
-    throw new Error(`Sink contract: ${message}`);
+    throw new TokenfoldError('conformance_failed', `Sink contract: ${message}`);
   };
-  return [
+  return conformanceCases([
     {
       name: 'exports an empty batch',
-      async run() {
-        const sink = await create();
-        await sink.export({ spans: [], metrics: [], droppedSpans: 0, droppedMetrics: 0 });
+      async run(signal) {
+        const sink = await create(signal);
+        signal.throwIfAborted();
+        await sink.export({ spans: [], metrics: [], droppedSpans: 0, droppedMetrics: 0 }, signal);
       },
     },
     {
       name: 'exports a typical batch without changing it',
-      async run() {
-        const sink = await create();
+      async run(signal) {
+        const sink = await create(signal);
+        signal.throwIfAborted();
         const batch = sampleBatch();
         const before = JSON.stringify(batch);
-        await sink.export(batch, new AbortController().signal);
+        await sink.export(batch, signal);
         if (JSON.stringify(batch) !== before) fail('export must not change the batch');
       },
     },
     {
       name: 'rejects with the abort reason when the signal is already aborted',
-      async run() {
-        const sink = await create();
+      async run(signal) {
+        const sink = await create(signal);
+        signal.throwIfAborted();
         const controller = new AbortController();
         controller.abort(new Error('stop'));
         let result: unknown;
@@ -105,5 +111,5 @@ export function sinkConformance(create: () => Sink | Promise<Sink>): Conformance
         fail('an aborted export must reject');
       },
     },
-  ];
+  ]);
 }

@@ -50,6 +50,28 @@ When a request has a `cacheKey`, it is sent as `x-session-affinity`. That routes
 the same Workers AI instance, so the prompt cache is reused. Set `sessionAffinity: false` to turn
 this off.
 
+All HTTP providers accept `maxResponseBytes` (default 64 MiB) for the successful response stream. Exceeding it raises a non-retryable `ProviderError` with code `response_too_large`. The separate `maxErrorBodyBytes` option controls how many bytes of a failed HTTP response are used for classification (default 16 KiB). Set it to zero to classify from HTTP status and headers alone.
+
+Every HTTP provider also bounds the reply it reads. A reply past a limit raises a non-retryable
+`ProviderError` with code `invalid_response`.
+
+| Option | Default | Bounds |
+|---|---|---|
+| `maxToolCallChars` | 1,000,000 | The JSON arguments of one tool call, in characters |
+| `maxToolCalls` | 128 | Tool calls in one reply |
+| `maxContentBlocks` | 512 | Content blocks (text, reasoning and tool calls) in one reply |
+| `maxRetryAfterMs` | 600,000 (10 minutes) | The delay taken from a `Retry-After` header |
+
+`parseRetryAfter(headers, now?, maxMs?)` takes the same cap as its third argument, and
+`parseToolArguments(raw, maxChars?)` takes the argument limit as its second.
+
+API keys and tokens must be visible ASCII (0x21 to 0x7E). Constructors throw a `TypeError` that names
+the option and leaves out the value. `checkCredential(value, name)` applies that check for your own
+providers. The `headers` option requires HTTP token names. Header values may not contain line breaks or NUL. When a request cannot
+be built, for example because a header value is refused, the stream fails with a `ProviderError`
+with code `request_failed`. It has no `cause`, because the runtime's message would quote the value.
+A tool call that arrives without an id gets a generated `call_…` id, so its result can be matched.
+
 ## Other providers
 
 | Import | Class | Credentials | Notes |
@@ -70,7 +92,13 @@ const bedrock = new BedrockModel({
 });
 ```
 
-Bedrock signs with WebCrypto, so it runs on every runtime without the AWS SDK.
+Bedrock applies `maxEventBytes` to each complete binary frame, including its headers and checksums. Its default frame limit is 16 MiB.
+
+Bedrock checks `endpoint` like every other base URL: HTTPS (plain HTTP only for localhost), with no
+credentials, query or fragment. Error frames (`:message-type: error`) map like exception frames:
+throttling is a `RateLimitError`, internal and unavailable errors are retryable, and the rest are not.
+
+Bedrock passes the model request signal to its credentials provider and to the protected `BaseModel.finalize` hook. Direct callers can pass a signal to `signer.sign(request, signal?)`. Bedrock signs with WebCrypto, so it runs on every runtime without the AWS SDK.
 
 ## Strict tool sampling
 
@@ -104,6 +132,8 @@ sent back to the model that produced it. A tool call whose arguments aren't a JS
 the output limit cut off, carries an `argumentsError` instead of throwing. An agent reports that
 error to the model and doesn't run the tool.
 
+Model conformance checks from `@tokenfold/ai/testing` accept caller cancellation via `run(signal?)`. Configure `maxEvents` (default 10,000) and `timeoutMs` (default 5,000) in the second argument to `modelConformance`.
+
 ## Retry, timeouts and fallback
 
 Cross-cutting behavior wraps any model:
@@ -120,13 +150,15 @@ const model = new RetryingModel(
 );
 ```
 
+A fallback chain accepts up to 64 models by default. Set `maxModels` in the second constructor argument to change the limit.
+
 Retry and fallback act only before the first event arrives. Once a reply has started streaming, an
 error passes through, so output the caller has already shown is never repeated. Retries honor a
 provider's `Retry-After`. `TimeoutModel` accepts an optional `clock` for testing deadlines.
 A timeout aborts the provider request and rejects the pending read even if the provider is still
 cleaning up. The first-event deadline includes provider stream setup. An empty stream is a
 retryable incomplete reply. Ending a retry or fallback stream early aborts the selected
-provider attempt. Provider payload hooks receive the request signal as their second argument.
+provider attempt. Provider payload hooks receive the request signal as their second argument. If a hook throws or rejects, the request stops before fetch with a `payload_error`. SigV4 credential acquisition and validation failures raise `invalid_credentials`. Both errors carry the cause and use a generic public message. If a retry jitter callback fails or returns a value outside [0, 1), the retry uses the capped backoff delay.
 
 ## Errors
 
@@ -143,6 +175,9 @@ could echo the prompt or a key.
 
 ## Testing
 
-`@tokenfold/ai/testing` provides `ScriptedModel`, which replays scripted replies and records every
-request, plus `textReply` and `toolCallReply`. It also exports `modelConformance(create)`: checks
-every `Model` implementation should pass, returned as plain cases for any test runner.
+`@tokenfold/ai/testing` provides `ScriptedModel`, which replays scripted replies, plus `textReply` and `toolCallReply`. It also exports `modelConformance(create)`: checks
+every `Model` implementation should pass, returned as plain cases for any test runner. One case
+checks that a request without an `AbortSignal` is rejected with a `TypeError`. Every built-in model and
+decorator passes the suite.
+
+`ScriptedModel(replies, { maxRequests })` retains the most recent 10,000 requests by default. Its `requests` getter copies the request data and preserves each original abort signal. Reply selection and callback indices count all calls, including evicted ones. An exhausted script rejects with `script_exhausted`. Closing or disposing the model releases its request history and later calls reject with `closed`.

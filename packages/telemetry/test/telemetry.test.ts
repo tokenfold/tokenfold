@@ -3,8 +3,10 @@ import { describe, it } from 'node:test';
 import { type Clock, ManualClock } from '@tokenfold/util';
 import {
   AgentTracer,
+  DURATION_BOUNDARIES,
   GenAI,
   type ModelEventLike,
+  TOKEN_BOUNDARIES,
   TracedModel,
   usageAttributes,
 } from '../src/genai.ts';
@@ -1072,6 +1074,75 @@ describe('GenAI', () => {
     );
   });
 
+  it('preserves an original failure whose error name cannot be read', async () => {
+    const { tracer, sink } = setup();
+    const failure = Object.defineProperty(new Error(), 'name', {
+      get() {
+        throw new Error('unavailable');
+      },
+    });
+    const traced = new TracedModel(
+      { id: 'm', provider: 'p', stream: () => events([], failure) },
+      tracer,
+    );
+    await assert.rejects(traced.stream(undefined as never).next(), (e) => e === failure);
+    await tracer.flush();
+    assert.equal(sink.spans[0]?.attributes['error.type'], 'Error');
+    assert.equal(sink.spans[0]?.status.code, 'error');
+  });
+
+  for (const phase of ['start', 'event', 'end'] as const) {
+    it(`delivers model output when telemetry fails at ${phase}`, async () => {
+      let unavailable = false;
+      const clock = new ManualClock();
+      const { tracer } = setup({
+        clock: {
+          now: () => {
+            if (unavailable) throw new Error('clock unavailable');
+            return clock.now();
+          },
+          sleep: (ms, signal) => clock.sleep(ms, signal),
+        },
+      });
+      const event: ModelEventLike = {
+        type: 'done',
+        get usage() {
+          if (phase === 'event') throw new Error('usage unavailable');
+          return { inputTokens: 5, outputTokens: 1 };
+        },
+      };
+      const traced = new TracedModel(
+        {
+          id: 'm',
+          provider: 'p',
+          async *stream() {
+            yield event;
+            unavailable = phase === 'end';
+          },
+        },
+        tracer,
+      );
+      unavailable = phase === 'start';
+      const stream = traced.stream(undefined as never);
+      assert.equal((await stream.next()).value, event);
+      assert.equal((await stream.next()).done, true);
+    });
+  }
+
+  it('keeps instance-supplied error names out of spans and metrics', async () => {
+    const { tracer, sink } = setup();
+    const failure = new TypeError();
+    failure.name = 'private-fixture-label';
+    const traced = new TracedModel(
+      { id: 'm', provider: 'p', stream: () => events([], failure) },
+      tracer,
+    );
+    await assert.rejects(traced.stream(undefined as never).next(), (error) => error === failure);
+    await tracer.flush();
+    assert.equal(sink.spans[0]?.attributes['error.type'], 'TypeError');
+    assert.doesNotMatch(JSON.stringify([sink.spans, sink.metrics]), /private-fixture-label/);
+  });
+
   it('marks failed model calls by error type and rethrows', async () => {
     const { tracer, sink } = setup();
     const model = {
@@ -1289,4 +1360,13 @@ describe('sink conformance', () => {
   for (const [name, create] of Object.entries(suites)) {
     for (const check of sinkConformance(create)) it(`${name}: ${check.name}`, () => check.run());
   }
+});
+
+it('keeps the shared attribute name used for tool argument redaction immutable', () => {
+  assert.equal(Reflect.set(GenAI, 'TOOL_CALL_ARGUMENTS', GenAI.TOOL_CALL_ARGUMENTS), false);
+});
+
+it('keeps the GenAI histogram boundaries immutable across tracers', () => {
+  for (const boundaries of [TOKEN_BOUNDARIES, DURATION_BOUNDARIES])
+    assert.equal(Reflect.set(boundaries, '0', boundaries[0]), false);
 });

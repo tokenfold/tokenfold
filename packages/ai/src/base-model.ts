@@ -1,10 +1,15 @@
-import { type JsonObject, raceAbort, readChunks, requireString } from '@tokenfold/util';
 import {
-  AuthenticationError,
-  ContextOverflowError,
-  ProviderError,
-  RateLimitError,
-} from './errors.ts';
+  type JsonObject,
+  raceAbort,
+  readChunks,
+  requireInteger,
+  requireString,
+  TokenfoldError,
+} from '@tokenfold/util';
+import { AuthenticationError } from './errors/authentication-error.ts';
+import { ContextOverflowError } from './errors/context-overflow-error.ts';
+import { ProviderError } from './errors/provider-error.ts';
+import { RateLimitError } from './errors/rate-limit-error.ts';
 import { SseDecoder } from './sse.ts';
 import type { StrictToolTransform } from './strict-tools.ts';
 import type { Model, ModelEvent, ModelInfo, ModelRequest } from './types.ts';
@@ -25,12 +30,24 @@ export interface BaseModelOptions {
   ) => JsonObject | undefined | Promise<JsonObject | undefined>;
   /** Largest streamed event accepted. Defaults to 4 MiB. */
   maxEventBytes?: number;
+  /** Largest successful response consumed, in bytes. Defaults to 64 MiB. */
+  maxResponseBytes?: number;
+  /** Largest HTTP error prefix inspected, in bytes. Defaults to 16 KiB. */
+  maxErrorBodyBytes?: number;
   /**
    * Converts tool schemas for providers' strict sampling (`ToolSpec.strict`). Pass
    * `new StrictSchemaTransform()` from `@tokenfold/schema`. Without it, `strict: 'prefer'` tools go
    * as ordinary tools and `strict: 'require'` tools fail the request.
    */
   strictTools?: StrictToolTransform;
+  /** Longest tool call accepted in a reply, in characters of its JSON arguments. Defaults to 1,000,000. */
+  maxToolCallChars?: number;
+  /** Most tool calls accepted in one reply. Defaults to 128. */
+  maxToolCalls?: number;
+  /** Most content blocks (text, reasoning and tool calls) accepted in one reply. Defaults to 512. */
+  maxContentBlocks?: number;
+  /** Longest delay taken from a `Retry-After` header. Defaults to 10 minutes. */
+  maxRetryAfterMs?: number;
 }
 
 /** What a provider sends: where, with which headers, and the JSON body. */
@@ -42,8 +59,12 @@ export interface ProviderRequest {
 
 const FORBIDDEN_HEADERS =
   /^(authorization|cookie|proxy-authorization|x-api-key|x-goog-api-key|x-amz-security-token)$/i;
+/** Visible ASCII only: anything else either breaks a header or smuggles another one in. */
+const HEADER_TOKEN = /^[\x21-\x7e]+$/;
+/** A header value: printable ASCII, spaces and tabs; no line breaks or NUL. */
+const HEADER_VALUE = /^[\t\x20-\x7e]*$/;
+const DEFAULT_RETRY_AFTER_CAP_MS = 600_000;
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
-const MAX_ERROR_BODY = 16 * 1024;
 const EXHAUSTED =
   /insufficient_quota|quota (exceeded|exhausted)|credit balance|billing|out of credits/i;
 const OVERFLOW =
@@ -59,20 +80,58 @@ export abstract class BaseModel implements Model {
   abstract readonly provider: string;
   protected readonly sse: SseDecoder;
   protected readonly strictTools: StrictToolTransform | undefined;
+  /** Longest tool call accepted in a reply, in characters. */
+  protected readonly maxToolCallChars: number;
+  /** Most tool calls accepted in one reply. */
+  protected readonly maxToolCalls: number;
+  /** Most content blocks accepted in one reply. */
+  protected readonly maxContentBlocks: number;
+  readonly #maxRetryAfterMs: number;
+  readonly #maxResponseBytes: number;
+  readonly #maxErrorBodyBytes: number;
   readonly #fetch: typeof fetch;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #onPayload: BaseModelOptions['onPayload'];
 
   protected constructor(options: BaseModelOptions) {
     this.id = requireString(options.model?.trim(), 'model', { maxLength: 256 });
+    this.#maxResponseBytes = requireInteger(
+      options.maxResponseBytes ?? 64 * 1024 * 1024,
+      'maxResponseBytes',
+      { min: 1 },
+    );
+    this.#maxErrorBodyBytes = requireInteger(
+      options.maxErrorBodyBytes ?? 16 * 1024,
+      'maxErrorBodyBytes',
+    );
+    this.maxToolCallChars = requireInteger(
+      options.maxToolCallChars ?? 1_000_000,
+      'maxToolCallChars',
+      { min: 1 },
+    );
+    this.maxToolCalls = requireInteger(options.maxToolCalls ?? 128, 'maxToolCalls', { min: 1 });
+    this.maxContentBlocks = requireInteger(options.maxContentBlocks ?? 512, 'maxContentBlocks', {
+      min: 1,
+    });
+    this.#maxRetryAfterMs = requireInteger(
+      options.maxRetryAfterMs ?? DEFAULT_RETRY_AFTER_CAP_MS,
+      'maxRetryAfterMs',
+    );
     this.info = options.info ?? {};
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
-    for (const name of Object.keys(options.headers ?? {})) {
+    this.#headers = { ...options.headers };
+    for (const name of Object.keys(this.#headers)) {
       if (FORBIDDEN_HEADERS.test(name)) {
         throw new TypeError(`headers may not set ${name}; credentials are passed as options.`);
       }
+      if (name === '' || /[^A-Za-z0-9!#$%&'*+.^_`|~-]/.test(name))
+        throw new TypeError('headers has an invalid header name.');
+      const value = this.#headers[name];
+      if (typeof value !== 'string' || !HEADER_VALUE.test(value)) {
+        // The value is left out: a misplaced secret must not reach logs through this message.
+        throw new TypeError(`headers.${name} is not a valid header value.`);
+      }
     }
-    this.#headers = { ...options.headers };
     this.#onPayload = options.onPayload;
     this.strictTools = options.strictTools;
     this.sse = new SseDecoder(
@@ -85,19 +144,29 @@ export abstract class BaseModel implements Model {
       throw new TypeError('request.signal is required.');
     const { signal } = request;
     signal.throwIfAborted();
-    const built = await raceAbort(Promise.resolve(this.request(request)), signal);
+    const built = await this.#building(signal, () => Promise.resolve(this.request(request)));
     signal.throwIfAborted();
     for (const [name, value] of Object.entries(this.#headers)) {
       if (!built.headers.has(name)) built.headers.set(name, value);
     }
-    const payload = this.#onPayload
-      ? await raceAbort(Promise.resolve(this.#onPayload(built.body, signal)), signal)
-      : undefined;
+    let payload: JsonObject | undefined;
+    if (this.#onPayload) {
+      try {
+        payload = await raceAbort(Promise.resolve(this.#onPayload(built.body, signal)), signal);
+      } catch (cause) {
+        signal.throwIfAborted();
+        throw new ProviderError(
+          this.provider,
+          'payload_error',
+          'The request payload hook failed.',
+          { cause },
+        );
+      }
+    }
     signal.throwIfAborted();
     const body = JSON.stringify(payload ?? built.body);
-    const headers = await raceAbort(
-      Promise.resolve(this.finalize(built.url, built.headers, body)),
-      signal,
+    const headers = await this.#building(signal, () =>
+      Promise.resolve(this.finalize(built.url, built.headers, body, signal)),
     );
     request.signal.throwIfAborted();
     let response: Response;
@@ -117,10 +186,7 @@ export abstract class BaseModel implements Model {
         throw signal.reason;
       }
       // Transport failures are retryable; their details stay in `cause`, out of the message.
-      throw new ProviderError(this.provider, 'network', `${this.provider}: the request failed.`, {
-        retryable: true,
-        cause,
-      });
+      throw this.#networkError(cause);
     }
     if (!response.ok) {
       const error = await this.mapError(response, request.signal);
@@ -134,11 +200,62 @@ export abstract class BaseModel implements Model {
         `${this.provider}: no response body.`,
       );
     }
-    for await (const event of this.parse(response.body, request)) {
-      signal.throwIfAborted();
-      yield event;
-      signal.throwIfAborted();
+    let remaining = this.#maxResponseBytes;
+    const limiter = new TransformStream<Uint8Array, Uint8Array>({
+      transform: (chunk, controller) => {
+        remaining -= chunk.byteLength;
+        if (remaining < 0)
+          throw new ProviderError(
+            this.provider,
+            'response_too_large',
+            'The model response exceeded its byte limit.',
+          );
+        controller.enqueue(chunk);
+      },
+    });
+    // Report transport failures at the source boundary, before they reach a provider parser.
+    void response.body
+      .pipeTo(limiter.writable, { signal, preventAbort: true })
+      .catch((cause: unknown) =>
+        limiter.writable.abort(signal.aborted ? signal.reason : this.#networkError(cause)),
+      )
+      .catch(() => undefined);
+    const limited = limiter.readable;
+    try {
+      for await (const event of this.parse(limited, request)) {
+        signal.throwIfAborted();
+        yield event;
+        signal.throwIfAborted();
+      }
+    } finally {
+      if (!limited.locked) void limited.cancel().catch(() => undefined);
     }
+  }
+
+  /**
+   * Runs a request-building step. A library error passes through; anything else (such as `Headers`
+   * refusing a value, whose message quotes it) becomes a `request_failed` error without a cause,
+   * so no header value or key can leak.
+   */
+  async #building<T>(signal: AbortSignal, step: () => Promise<T>): Promise<T> {
+    try {
+      return await raceAbort(step(), signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof TokenfoldError) throw error;
+      throw new ProviderError(
+        this.provider,
+        'request_failed',
+        `${this.provider}: the request could not be built.`,
+      );
+    }
+  }
+
+  #networkError(cause: unknown): ProviderError {
+    return new ProviderError(this.provider, 'network', `${this.provider}: the request failed.`, {
+      retryable: true,
+      cause,
+    });
   }
 
   /** What to send for a request. */
@@ -148,7 +265,12 @@ export abstract class BaseModel implements Model {
    * The headers to send with the exact body that will be sent. The default returns them as they
    * are; a provider that signs requests (SigV4) overrides this.
    */
-  protected finalize(_url: string, headers: Headers, _body: string): Headers | Promise<Headers> {
+  protected finalize(
+    _url: string,
+    headers: Headers,
+    _body: string,
+    _signal?: AbortSignal,
+  ): Headers | Promise<Headers> {
     return headers;
   }
 
@@ -158,11 +280,11 @@ export abstract class BaseModel implements Model {
     request: ModelRequest,
   ): AsyncIterable<ModelEvent>;
 
-  /** The error for a failed HTTP response. Reads at most 16 KiB of the body, only to classify it. */
+  /** The error for a failed HTTP response. Reads a bounded prefix of the body, only to classify it. */
   protected async mapError(response: Response, signal?: AbortSignal): Promise<ProviderError> {
     const status = response.status;
-    const text = await readBounded(response, MAX_ERROR_BODY, signal);
-    const retryAfterMs = parseRetryAfter(response.headers);
+    const text = await readBounded(response, this.#maxErrorBodyBytes, signal);
+    const retryAfterMs = parseRetryAfter(response.headers, Date.now(), this.#maxRetryAfterMs);
     const options = { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
     if (status === 401 || status === 403) return new AuthenticationError(this.provider, options);
     if (EXHAUSTED.test(text)) {
@@ -213,10 +335,31 @@ export function checkBaseUrl(value: string, name = 'baseUrl'): string {
   return url.href.replace(/\/+$/, '');
 }
 
-/** Milliseconds from `retry-after-ms` or `retry-after` (seconds or an HTTP date), capped at 10 minutes. */
-export function parseRetryAfter(headers: Headers, now: number = Date.now()): number | undefined {
+/**
+ * Checks a credential that goes into a request header: a non-empty string of visible ASCII
+ * (0x21-0x7E). The error names the option, never the value.
+ */
+export function checkCredential(value: unknown, name: string): string {
+  if (typeof value !== 'string' || value === '') {
+    throw new TypeError(`${name} must be a non-empty string.`);
+  }
+  if (!HEADER_TOKEN.test(value)) {
+    throw new TypeError(`${name} may contain only visible ASCII characters, with no spaces.`);
+  }
+  return value;
+}
+
+/**
+ * Milliseconds from `retry-after-ms` or `retry-after` (seconds or an HTTP date), capped at `maxMs`
+ * (10 minutes by default).
+ */
+export function parseRetryAfter(
+  headers: Headers,
+  now: number = Date.now(),
+  maxMs: number = DEFAULT_RETRY_AFTER_CAP_MS,
+): number | undefined {
   const cap = (ms: number): number | undefined =>
-    Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 600_000) : undefined;
+    Number.isFinite(ms) && ms >= 0 ? Math.min(ms, maxMs) : undefined;
   const ms = headers.get('retry-after-ms');
   if (ms !== null && /^\d+(\.\d+)?$/.test(ms.trim())) return cap(Number(ms));
   const value = headers.get('retry-after')?.trim();
@@ -228,6 +371,10 @@ export function parseRetryAfter(headers: Headers, now: number = Date.now()): num
 
 async function readBounded(response: Response, max: number, signal?: AbortSignal): Promise<string> {
   if (response.body === null) return '';
+  if (max === 0) {
+    void response.body.cancel().catch(() => undefined);
+    return '';
+  }
   const decoder = new TextDecoder();
   let text = '';
   let remaining = max;

@@ -1,12 +1,5 @@
 import type { Tool } from '@tokenfold/agent';
-import {
-  clip,
-  type Json,
-  raceAbort,
-  requireInteger,
-  requireString,
-  TokenfoldError,
-} from '@tokenfold/util';
+import { clip, type Json, raceAbort, requireInteger, TokenfoldError } from '@tokenfold/util';
 import type { Principal } from './policy.ts';
 
 /** What a prompt section can read when it renders. */
@@ -27,23 +20,6 @@ export interface PromptSection {
     signal?: AbortSignal,
   ): string | undefined | Promise<string | undefined>;
 }
-
-/** A section with fixed text. */
-export class StaticSection implements PromptSection {
-  readonly key: string;
-  readonly #text: string;
-
-  constructor(key: string, text: string) {
-    this.key = requireString(key, 'key');
-    if (typeof text !== 'string') throw new TypeError('text must be a string.');
-    this.#text = text;
-  }
-
-  render(): string {
-    return this.#text;
-  }
-}
-
 /**
  * Builds a system prompt from keyed sections, in order, separated by blank lines. Keys are unique;
  * `with` returns a new builder with a section added or replaced, so a builder can be shared.
@@ -58,20 +34,24 @@ export class SystemPromptBuilder {
     sections: readonly PromptSection[] = [],
     options: { maxSections?: number; maxChars?: number } = {},
   ) {
-    this.#maxSections = requireInteger(options.maxSections ?? 256, 'maxSections');
-    this.#maxChars = requireInteger(options.maxChars ?? 1_000_000, 'maxChars');
-    if (sections.length > this.#maxSections)
-      throw new RangeError('Too many system prompt sections.');
+    this.#maxSections = requireInteger(options.maxSections ?? 256, 'maxSections', { min: 1 });
+    this.#maxChars = requireInteger(options.maxChars ?? 1_000_000, 'maxChars', { min: 1 });
+    if (!Array.isArray(sections)) throw new TypeError('sections must be an array.');
+    const count = sections.length;
+    if (count > this.#maxSections) throw new RangeError('Too many system prompt sections.');
     const keys = new Set<string>();
-    for (const section of sections) {
+    const snapshot: PromptSection[] = [];
+    for (let i = 0; i < count; i++) {
+      const section: PromptSection | undefined = sections[i];
       if (typeof section?.key !== 'string' || section.key === '')
         throw new TypeError('Every section needs a key.');
       if (typeof section.render !== 'function')
         throw new TypeError('Every section needs a render method.');
       if (keys.has(section.key)) throw new TypeError(`Duplicate prompt section: ${section.key}.`);
       keys.add(section.key);
+      snapshot.push(section);
     }
-    this.#sections = [...sections];
+    this.#sections = snapshot;
   }
 
   /** A builder with `section` added, or replacing the section with its key. */
@@ -147,6 +127,20 @@ function normalizeControls(text: string): string {
  *   untrusted`The user's workspace is named ${name}.`
  */
 export function untrusted(strings: TemplateStringsArray, ...values: unknown[]): string {
+  return fence(strings, values, MAX_VALUE_CHARS);
+}
+
+/** An `untrusted` tag that clips each value to `maxValueChars` (default 2,000) instead. */
+export function untrustedWith(
+  options: { readonly maxValueChars?: number } = {},
+): (strings: TemplateStringsArray, ...values: unknown[]) => string {
+  const limit = requireInteger(options.maxValueChars ?? MAX_VALUE_CHARS, 'maxValueChars', {
+    min: 1,
+  });
+  return (strings, ...values) => fence(strings, values, limit);
+}
+
+function fence(strings: TemplateStringsArray, values: unknown[], limit: number): string {
   let out = strings[0] ?? '';
   for (let i = 0; i < values.length; i++) {
     const raw =
@@ -157,9 +151,11 @@ export function untrusted(strings: TemplateStringsArray, ...values: unknown[]): 
       normalizeControls(raw)
         .replace(/\s+/g, (space) => (space.includes('\n') ? ' ' : space))
         .replaceAll(/<\/?untrusted>/gi, '[untrusted tag]'),
-      MAX_VALUE_CHARS,
+      limit,
     );
     out += `<untrusted>${clean}</untrusted>${strings[i + 1] ?? ''}`;
   }
   return out;
 }
+
+export { StaticSection } from './static-section.ts';

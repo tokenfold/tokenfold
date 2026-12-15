@@ -85,14 +85,14 @@ export interface ToolSpec {
 /** Requested reasoning effort, lowest to highest. Providers map it; models without reasoning ignore it. */
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
-export const REASONING_LEVELS: readonly ReasoningLevel[] = [
+export const REASONING_LEVELS: readonly ReasoningLevel[] = Object.freeze([
   'off',
   'low',
   'medium',
   'high',
   'xhigh',
   'max',
-];
+]);
 
 export interface ModelRequest {
   readonly system?: string;

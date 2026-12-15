@@ -1,8 +1,13 @@
-import { isJsonObject, type JsonObject } from '@tokenfold/util';
+import { isJsonObject, type JsonObject, requireInteger } from '@tokenfold/util';
 import { checkEndpoint } from '../transport.ts';
-import { fetchOAuth, OAuthError, readJson } from './http.ts';
+import { DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_RESPONSE_BYTES, requestOAuth } from './http.ts';
+import { OAuthError } from './oauth-error.ts';
 
-export { OAuthError };
+interface Limits {
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+}
 
 /** RFC 9728 protected resource metadata. */
 export interface ProtectedResourceMetadata {
@@ -53,8 +58,25 @@ export async function discoverAuthorization(
     fetch?: typeof fetch;
     signal?: AbortSignal | undefined;
     resourceMetadataUrl?: string | URL | undefined;
+    /** Maximum bytes per discovery response. Defaults to 64 KiB. */
+    maxResponseBytes?: number;
+    /** Longest wait for each discovery request, including its body. Defaults to 30 seconds. */
+    requestTimeoutMs?: number;
   } = {},
 ): Promise<AuthorizationInfo> {
+  const limits: Limits = {
+    maxBytes: requireInteger(
+      options.maxResponseBytes ?? DEFAULT_RESPONSE_BYTES,
+      'maxResponseBytes',
+      { min: 1 },
+    ),
+    timeoutMs: requireInteger(
+      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      'requestTimeoutMs',
+      { min: 1 },
+    ),
+    signal: options.signal,
+  };
   const server = checkEndpoint(serverUrl, 'serverUrl');
   const get = options.fetch ?? ((input, init) => fetch(input, init));
   const path = server.pathname.replace(/\/$/, '');
@@ -67,7 +89,7 @@ export async function discoverAuthorization(
         ];
   let resource: ProtectedResourceMetadata | undefined;
   for (const url of resourceCandidates) {
-    const value = await fetchJson(get, url, options.signal);
+    const value = await fetchJson(get, url, limits);
     if (value === undefined) continue;
     if (
       !isJsonObject(value) ||
@@ -81,7 +103,7 @@ export async function discoverAuthorization(
   }
   if (resource !== undefined) checkResource(server, resource.resource);
   const issuer = resource?.authorization_servers?.[0] ?? server.origin;
-  const metadata = await discoverServerMetadata(issuer, get, options.signal);
+  const metadata = await discoverServerMetadata(issuer, get, limits);
   return {
     resource: resource?.resource,
     scopesSupported: [...(resource?.scopes_supported ?? metadata.scopes_supported ?? [])],
@@ -93,7 +115,7 @@ export async function discoverAuthorization(
 async function discoverServerMetadata(
   issuer: string,
   get: typeof fetch,
-  signal: AbortSignal | undefined,
+  limits: Limits,
 ): Promise<AuthorizationServerMetadata> {
   const base = checkEndpoint(issuer, 'authorization server');
   const path = base.pathname.replace(/\/$/, '');
@@ -103,7 +125,7 @@ async function discoverServerMetadata(
     ...(path === '' ? [] : [new URL(`${path}/.well-known/openid-configuration`, base.origin)]),
   ];
   for (const url of candidates) {
-    const value = await fetchJson(get, url, signal);
+    const value = await fetchJson(get, url, limits);
     if (value === undefined) continue;
     if (
       !isJsonObject(value) ||
@@ -157,28 +179,23 @@ function checkResource(server: URL, resource: string): void {
 }
 
 /** JSON from a metadata URL; `undefined` when it is not there (4xx, 502). */
-async function fetchJson(
-  get: typeof fetch,
-  url: URL,
-  signal: AbortSignal | undefined,
-): Promise<unknown> {
-  const response = await fetchOAuth(get, url, {
-    headers: { accept: 'application/json' },
-    signal: signal ?? null,
-  });
-  if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined);
-    if ((response.status >= 400 && response.status < 500) || response.status === 502)
-      return undefined;
+async function fetchJson(get: typeof fetch, url: URL, limits: Limits): Promise<unknown> {
+  const reply = await requestOAuth(
+    get,
+    url,
+    { headers: { accept: 'application/json' } },
+    { ...limits, readFailures: false },
+  );
+  if (!reply.ok) {
+    if ((reply.status >= 400 && reply.status < 500) || reply.status === 502) return undefined;
     throw new OAuthError(
       'metadata_unavailable',
-      `Authorization metadata answered HTTP ${response.status}.`,
+      `Authorization metadata answered HTTP ${reply.status}.`,
     );
   }
-  const value = await readJson(response, signal);
-  if (value === undefined)
+  if (reply.value === undefined)
     throw new OAuthError('invalid_metadata', 'The metadata document is invalid or too large.');
-  return value;
+  return reply.value;
 }
 
 /** The parameters of a `WWW-Authenticate: Bearer` challenge. */

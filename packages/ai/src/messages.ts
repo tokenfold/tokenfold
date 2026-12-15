@@ -9,7 +9,7 @@ import type {
 } from './types.ts';
 
 const STOP_REASONS: ReadonlySet<string> = new Set(['stop', 'tool_calls', 'length', 'refusal']);
-const MAX_ARGUMENT_CHARS = 1_000_000;
+const DEFAULT_MAX_ARGUMENT_CHARS = 1_000_000;
 
 /**
  * Validates a message read from storage or another untrusted place, returning it typed. Throws
@@ -98,14 +98,18 @@ export function forModel(messages: readonly Message[], model: string): Message[]
 
 /**
  * Turns a tool call's raw argument text into arguments, or an `argumentsError` when it is not a
- * JSON object. Never throws: a malformed call is reported to the model, not to the caller.
+ * JSON object or is longer than `maxChars` (one million by default). Never throws: a malformed call
+ * is reported to the model, not to the caller.
  */
-export function parseToolArguments(raw: string): {
+export function parseToolArguments(
+  raw: string,
+  maxChars: number = DEFAULT_MAX_ARGUMENT_CHARS,
+): {
   arguments: JsonObject;
   argumentsError?: string;
 } {
   if (raw.trim() === '') return { arguments: {} };
-  if (raw.length > MAX_ARGUMENT_CHARS) {
+  if (raw.length > maxChars) {
     return { arguments: {}, argumentsError: 'The tool arguments are too large.' };
   }
   let parsed: unknown;

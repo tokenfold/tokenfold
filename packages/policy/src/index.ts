@@ -1,13 +1,16 @@
 export { DenyAllApprover } from './approvers.ts';
-export { DecisionLog, type DecisionSink, GENESIS, MemoryDecisionSink } from './decision-log.ts';
+export { DecisionLog, type DecisionSink, GENESIS } from './decision-log.ts';
 export { LIMITS, parsePolicyDocument } from './document.ts';
 export {
+  type EditedRequestMapper,
   type Enforcement,
+  type EnforceOptions,
   Enforcer,
   type EnforcerOptions,
   type RevocationSource,
 } from './enforcer.ts';
 export { DecisionLogError, PolicyError } from './errors.ts';
+export { MemoryDecisionSink } from './memory-decision-sink.ts';
 export { canonicalPath, Policy, type Recordable } from './policy.ts';
 export { PolicyReplayer, type ReplayChange, type ReplayReport } from './replayer.ts';
 export { RuleEngine } from './rule-engine.ts';
@@ -34,5 +37,6 @@ export type {
   PolicyApprover,
   PolicyDocument,
   PolicyEngine,
+  RecordedApproval,
   Rule,
 } from './types.ts';

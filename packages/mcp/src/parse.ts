@@ -2,7 +2,7 @@
 // throws `McpProtocolError` for an entry it cannot use.
 
 import { isJsonObject, type JsonObject } from '@tokenfold/util';
-import { McpProtocolError } from './errors.ts';
+import { McpProtocolError } from './errors/mcp-protocol-error.ts';
 import type {
   CallToolResult,
   GetPromptResult,
@@ -52,7 +52,15 @@ function strings(row: JsonObject, keys: readonly string[]): Record<string, strin
 export function parseTool(value: unknown): McpTool {
   const row = object(value);
   const name = required(row, 'name', MAX_NAME);
-  const schema = isJsonObject(row.inputSchema) ? row.inputSchema : {};
+  const schema = row.inputSchema;
+  if (
+    !isJsonObject(schema) ||
+    (schema.type !== undefined && schema.type !== 'object') ||
+    (schema.properties !== undefined && !isJsonObject(schema.properties))
+  )
+    return invalidField('inputSchema');
+  if (row.outputSchema !== undefined && !isJsonObject(row.outputSchema))
+    return invalidField('outputSchema');
   const annotations = isJsonObject(row.annotations) ? row.annotations : undefined;
   return {
     name,
@@ -170,31 +178,28 @@ export function parsePromptResult(value: JsonObject, maxMessages: number): GetPr
       const row = object(item);
       if (row.role !== 'user' && row.role !== 'assistant')
         throw new McpProtocolError('the server sent a prompt message with an unknown role.');
-      const content = object(row.content);
-      if (typeof content.type !== 'string')
-        throw new McpProtocolError('the server sent prompt message content without a type.');
-      return { role: row.role, content: content as unknown as McpContent };
+      return { role: row.role, content: parseContent(row.content) };
     }),
   };
 }
 
+function parseContent(item: unknown): McpContent {
+  const block = object(item);
+  const type = block.type;
+  if (typeof type !== 'string' || !type) return invalidField('content.type');
+  if (type === 'text' && typeof block.text !== 'string') return invalidField('content.text');
+  if (
+    (type === 'image' || type === 'audio') &&
+    (typeof block.data !== 'string' || typeof block.mimeType !== 'string')
+  )
+    return invalidField('media content');
+  if (type === 'resource' && !isJsonObject(block.resource)) return invalidField('content.resource');
+  if (type === 'resource_link' && typeof block.uri !== 'string') return invalidField('content.uri');
+  return { ...block, type };
+}
+
 export function parseToolResult(result: JsonObject): CallToolResult {
-  const content = requiredList(result.content, 'content').map((item): McpContent => {
-    const block = object(item);
-    const type = block.type;
-    if (typeof type !== 'string' || !type) return invalidField('content.type');
-    if (type === 'text' && typeof block.text !== 'string') return invalidField('content.text');
-    if (
-      (type === 'image' || type === 'audio') &&
-      (typeof block.data !== 'string' || typeof block.mimeType !== 'string')
-    )
-      return invalidField('media content');
-    if (type === 'resource' && !isJsonObject(block.resource))
-      return invalidField('content.resource');
-    if (type === 'resource_link' && typeof block.uri !== 'string')
-      return invalidField('content.uri');
-    return { ...block, type };
-  });
+  const content = requiredList(result.content, 'content').map(parseContent);
   const { isError, structuredContent } = result;
   if (isError !== undefined && typeof isError !== 'boolean') return invalidField('isError');
   if (structuredContent !== undefined && !isJsonObject(structuredContent))

@@ -1,3 +1,4 @@
+export { AllowAllPolicy } from './allow-all-policy.ts';
 export {
   type CompactionEvent,
   Compactor,
@@ -5,22 +6,19 @@ export {
   type Retainer,
   summaryMessage,
 } from './compactor.ts';
+export { GateChain } from './gate-chain.ts';
+export { GrantCache, type GrantCacheOptions } from './grant-cache.ts';
 export { Harness, type HarnessOptions } from './harness.ts';
 export { interruptedResult } from './interrupted-result.ts';
-export {
-  AllowAllPolicy,
-  type ApprovalAnswer,
-  type ApprovalPrompt,
-  type Approver,
-  GateChain,
-  GrantCache,
-  type PolicyDecision,
-  PolicyGate,
-  type Principal,
-  type ToolPolicy,
-  type ToolRules,
-  ToolRulesPolicy,
+export type {
+  ApprovalAnswer,
+  ApprovalPrompt,
+  Approver,
+  PolicyDecision,
+  Principal,
+  ToolPolicy,
 } from './policy.ts';
+export { PolicyGate, type PolicyGateOptions } from './policy-gate.ts';
 export {
   type Compaction,
   MemorySessionStore,
@@ -28,12 +26,14 @@ export {
   type SessionStore,
 } from './session-store.ts';
 export { SteerQueue } from './steer-queue.ts';
-export { Summarizer } from './summarizer.ts';
+export { Summarizer, type SummarizerOptions } from './summarizer.ts';
 export {
   type PromptContext,
   type PromptSection,
   StaticSection,
   SystemPromptBuilder,
   untrusted,
+  untrustedWith,
 } from './system-prompt.ts';
 export { CharTokenEstimator, type TokenEstimator } from './token-estimator.ts';
+export { type ToolRules, ToolRulesPolicy } from './tool-rules-policy.ts';

@@ -2,6 +2,7 @@
 // each failing keyword at the value it failed on. It runs only for values that failed the check,
 // using the compiler's checks for subschemas.
 
+import { clip } from '@tokenfold/util';
 import { type AnnotatingCheck, newAnnotations } from './annotations.ts';
 import {
   codePoints,
@@ -21,7 +22,7 @@ import type { SchemaObject, ValidationIssue } from './types.ts';
 type Push = (keyword: string, message: string, at?: string) => void;
 
 /** Stops the walk once enough issues are collected. */
-class Full extends Error {}
+const ISSUES_FULL: unique symbol = Symbol('issues_full');
 
 /** Explains failures of one compiled schema. */
 export class Explainer {
@@ -43,7 +44,7 @@ export class Explainer {
     try {
       this.#walk(this.#schema, this.#c.r.rootBase, value, '', out);
     } catch (error) {
-      if (!(error instanceof Full)) throw error;
+      if (error !== ISSUES_FULL) throw error;
     } finally {
       this.#memo = undefined;
     }
@@ -57,7 +58,7 @@ export class Explainer {
 
   #add(out: ValidationIssue[], issue: ValidationIssue): void {
     out.push(issue);
-    if (out.length >= this.#maxIssues) throw new Full();
+    if (out.length >= this.#maxIssues) throw ISSUES_FULL;
   }
 
   // For $dynamicRef schemas this check runs outside the original dynamic scope, so their issues are approximate.
@@ -91,7 +92,7 @@ export class Explainer {
       push('enum', `expected one of ${listValues(node.enum)}`);
     }
     if (Object.hasOwn(node, 'const') && !constCheck(node.const)(v)) {
-      push('const', `expected ${JSON.stringify(node.const)}`);
+      push('const', `expected ${quote(node.const)}`);
     }
     if (typeof v === 'string') this.#walkString(node, v, push);
     if (typeof v === 'number') walkNumber(node, v, push);
@@ -122,7 +123,7 @@ export class Explainer {
   #walkRef(ref: string, base: string, v: unknown, path: string, out: ValidationIssue[]): void {
     const target = this.#c.r.resolve(ref, base);
     if (target.node === false && this.#c.r.isUnresolved(ref, base)) {
-      this.#add(out, { path, keyword: '$ref', message: `unresolved reference ${ref}` });
+      this.#add(out, { path, keyword: '$ref', message: 'unresolved schema reference' });
       return;
     }
     if (!isSchemaObject(target.node) || typeof v !== 'object' || v === null) {
@@ -142,7 +143,7 @@ export class Explainer {
     try {
       this.#walk(target.node, target.base, v, path, issues);
     } catch (error) {
-      if (!(error instanceof Full)) throw error;
+      if (error !== ISSUES_FULL) throw error;
     }
     if (values === undefined) {
       values = new Map();
@@ -160,8 +161,13 @@ export class Explainer {
     if (typeof node.maxLength === 'number' && n > node.maxLength) {
       push('maxLength', `expected at most ${node.maxLength} characters`);
     }
-    if (typeof node.pattern === 'string' && !this.#c.regexes.get(node.pattern).test(v)) {
-      push('pattern', `expected to match ${node.pattern}`);
+    if (typeof node.pattern === 'string') {
+      const pattern = this.#c.regexes.get(node.pattern);
+      if (!pattern.fits(v)) {
+        push('pattern', `is too long to test against the pattern (over ${pattern.maxInputLength})`);
+      } else if (!pattern.test(v)) {
+        push('pattern', `expected to match ${clip(node.pattern, QUOTED_CHARS)}`);
+      }
     }
     const formats = this.#c.formats;
     const format =
@@ -231,7 +237,11 @@ export class Explainer {
       else {
         for (const r of d) {
           if (typeof r === 'string' && !Object.hasOwn(v, r)) {
-            push('dependentRequired', `required when ${k} is present`, pointer(path, r));
+            push(
+              'dependentRequired',
+              `required when ${clip(k, QUOTED_CHARS)} is present`,
+              pointer(path, r),
+            );
           }
         }
       }
@@ -322,7 +332,7 @@ export class Explainer {
       try {
         this.#walk(s, b, v, path, issues);
       } catch (error) {
-        if (!(error instanceof Full)) throw error;
+        if (error !== ISSUES_FULL) throw error;
       }
       const first = issues[0];
       if (first === undefined) continue;
@@ -431,10 +441,23 @@ function walkNumber(node: SchemaObject, v: number, push: Push): void {
 // Enum issues name the allowed values; a long list is cut so the message stays readable.
 const LISTED_VALUES = 20;
 
+// Values, patterns and path segments in issues are clipped, so a huge schema or value cannot make
+// an issue huge.
+const QUOTED_CHARS = 200;
+const LISTED_CHARS = 500;
+
+function quote(value: unknown): string {
+  return clip(JSON.stringify(value) ?? String(value), QUOTED_CHARS);
+}
+
 function listValues(values: readonly unknown[]): string {
-  if (values.length <= LISTED_VALUES) return JSON.stringify(values);
-  const listed = JSON.stringify(values.slice(0, LISTED_VALUES));
-  return `${listed.slice(0, -1)}, ... and ${values.length - LISTED_VALUES} more]`;
+  const more =
+    values.length > LISTED_VALUES ? `, ... and ${values.length - LISTED_VALUES} more` : '';
+  const listed = values
+    .slice(0, LISTED_VALUES)
+    .map((v) => clip(JSON.stringify(v) ?? String(v), 100))
+    .join(',');
+  return `[${clip(listed, LISTED_CHARS)}${more}]`;
 }
 
 function containsMessage(min: number, max: number): string {
@@ -445,8 +468,9 @@ function containsMessage(min: number, max: number): string {
   return `expected between ${min} and ${max} matching items`;
 }
 
+/** `path` extended by one segment, escaped as JSON Pointer; a segment is clipped to 200 characters. */
 function pointer(path: string, key: string | number): string {
-  return `${path}/${String(key).replace(/~/g, '~0').replace(/\//g, '~1')}`;
+  return `${path}/${clip(String(key), QUOTED_CHARS).replace(/~/g, '~0').replace(/\//g, '~1')}`;
 }
 
 function typeName(v: unknown): string {

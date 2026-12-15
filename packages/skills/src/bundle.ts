@@ -1,17 +1,14 @@
 import {
-  base64Decode,
-  base64Encode,
-  type Clock,
   canonicalJson,
   type Digest,
   digestEquals,
   isDigest,
   isJsonObject,
   type Json,
-  requireString,
   sha256,
 } from '@tokenfold/util';
 import { withArguments } from './arguments.ts';
+import { type BundleSignature, verifyBundleSignature } from './bundle-signer.ts';
 import { decodeUtf8, skillDigest } from './digests.ts';
 import { SkillError } from './errors.ts';
 import { FrontmatterParser } from './frontmatter.ts';
@@ -29,9 +26,6 @@ import { readBytes, type SkillSource } from './source.ts';
 import type { Activation, Frontmatter, SkillMeta, SkillProvider } from './types.ts';
 
 export const BUNDLE_SCHEMA = 'tokenfold.skills.bundle.v1';
-export const SIGNATURE_SCHEMA = 'tokenfold.skills.signature.v1';
-/** Signatures cover this prefix followed by the digest, so one cannot be replayed over other data. */
-const DOMAIN = `${SIGNATURE_SCHEMA}\n`;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_SKILLS = 1000;
 
@@ -52,129 +46,33 @@ export interface BundleManifest {
 }
 
 /** An Ed25519 signature over a bundle digest. */
-export interface BundleSignature {
-  readonly schema: typeof SIGNATURE_SCHEMA;
-  readonly digest: Digest;
-  readonly keyId: string;
-  readonly alg: 'Ed25519';
-  /** base64url signature over `tokenfold.skills.signature.v1\n` followed by the digest. */
-  readonly sig: string;
-  readonly signedAt: string;
-}
-
 /** Builds a bundle manifest from loaded skills. */
-export class BundleBuilder {
-  async build(skills: readonly Skill[]): Promise<{ manifest: BundleManifest; digest: Digest }> {
-    if (skills.length > MAX_SKILLS)
-      throw new RangeError(`A bundle holds at most ${MAX_SKILLS} skills.`);
-    const names = new Set<string>();
-    const entries: ManifestSkill[] = [];
-    for (const skill of sortedSkills(skills)) {
-      if (names.has(skill.name)) throw new TypeError(`Duplicate skill name: ${skill.name}.`);
-      names.add(skill.name);
-      const files = Object.fromEntries([...skill.files].sort());
-      entries.push({
-        name: skill.name,
-        description: skill.description,
-        activation: skill.activation,
-        fields: skill.fields,
-        dir: skill.dir,
-        ...(skill.entry === 'SKILL.md' ? {} : { entry: skill.entry }),
-        digest: skill.digest,
-        files,
-      });
-    }
-    const manifest: BundleManifest = { schema: BUNDLE_SCHEMA, skills: entries };
-    return { manifest, digest: await sha256(canonicalJson(manifest as unknown as Json)) };
+export async function buildBundle(
+  skills: readonly Skill[],
+  signal?: AbortSignal,
+): Promise<{ manifest: BundleManifest; digest: Digest }> {
+  signal?.throwIfAborted();
+  if (skills.length > MAX_SKILLS)
+    throw new RangeError(`A bundle holds at most ${MAX_SKILLS} skills.`);
+  const names = new Set<string>();
+  const entries: ManifestSkill[] = [];
+  for (const skill of sortedSkills(skills)) {
+    if (names.has(skill.name)) throw new TypeError(`Duplicate skill name: ${skill.name}.`);
+    names.add(skill.name);
+    const files = Object.fromEntries([...skill.files].sort());
+    entries.push({
+      name: skill.name,
+      description: skill.description,
+      activation: skill.activation,
+      fields: skill.fields,
+      dir: skill.dir,
+      ...(skill.entry === 'SKILL.md' ? {} : { entry: skill.entry }),
+      digest: skill.digest,
+      files,
+    });
   }
-}
-
-/** Signs bundle digests with an Ed25519 private key, through WebCrypto. */
-export class BundleSigner {
-  readonly keyId: string;
-  readonly #key: CryptoKey;
-  readonly #clock: Pick<Clock, 'now'>;
-
-  constructor(key: CryptoKey, keyId: string, options: { clock?: Clock } = {}) {
-    if (
-      key?.algorithm?.name !== 'Ed25519' ||
-      key.type !== 'private' ||
-      !key.usages.includes('sign')
-    ) {
-      throw new TypeError('key must be an Ed25519 private key that can sign.');
-    }
-    this.keyId = requireString(keyId, 'keyId', { maxLength: 128 });
-    this.#key = key;
-    this.#clock = options.clock ?? { now: () => Date.now() };
-  }
-
-  /** Imports an Ed25519 key from a JWK (`{ kty: 'OKP', crv: 'Ed25519', x, d? }`). */
-  static importKey(jwk: JsonWebKey, use: 'sign' | 'verify'): Promise<CryptoKey> {
-    if (jwk?.kty !== 'OKP' || jwk.crv !== 'Ed25519')
-      throw new TypeError('The JWK must be an Ed25519 OKP key.');
-    return crypto.subtle.importKey('jwk', jwk, { name: 'Ed25519' }, false, [use]);
-  }
-
-  /** A new Ed25519 key pair, extractable so the public key can be published. */
-  static generateKeyPair(): Promise<CryptoKeyPair> {
-    return crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
-      'sign',
-      'verify',
-    ]) as Promise<CryptoKeyPair>;
-  }
-
-  async sign(digest: Digest): Promise<BundleSignature> {
-    if (!isDigest(digest)) throw new TypeError('digest must be a sha256 digest.');
-    const sig = await crypto.subtle.sign(
-      { name: 'Ed25519' },
-      this.#key,
-      new TextEncoder().encode(DOMAIN + digest),
-    );
-    return {
-      schema: SIGNATURE_SCHEMA,
-      digest,
-      keyId: this.keyId,
-      alg: 'Ed25519',
-      sig: base64Encode(new Uint8Array(sig), { url: true }),
-      signedAt: new Date(this.#clock.now()).toISOString(),
-    };
-  }
-}
-
-/**
- * Whether `signature` is a valid Ed25519 signature of `digest` by one of `keys` (by key id).
- * Never throws: anything malformed is simply not valid.
- */
-export async function verifyBundleSignature(
-  signature: unknown,
-  digest: Digest,
-  keys: ReadonlyMap<string, CryptoKey>,
-): Promise<boolean> {
-  try {
-    if (!isJsonObject(signature)) return false;
-    const { schema, keyId, alg, sig } = signature;
-    if (
-      schema !== SIGNATURE_SCHEMA ||
-      alg !== 'Ed25519' ||
-      typeof keyId !== 'string' ||
-      typeof sig !== 'string' ||
-      sig.length > 88 ||
-      !isDigest(digest) ||
-      signature.digest !== digest
-    )
-      return false;
-    const key = keys.get(keyId);
-    if (key === undefined) return false;
-    const bytes = base64Decode(sig);
-    return await crypto.subtle.verify(
-      { name: 'Ed25519' },
-      key,
-      bytes as BufferSource,
-      new TextEncoder().encode(DOMAIN + digest),
-    );
-  } catch {
-    return false;
-  }
+  const manifest: BundleManifest = { schema: BUNDLE_SCHEMA, skills: entries };
+  return { manifest, digest: await sha256(canonicalJson(manifest as unknown as Json), signal) };
 }
 
 /** What a bundle must match to be opened. At least one of `digest` and `keys` is required. */
@@ -265,14 +163,22 @@ export class SkillBundle implements SkillProvider {
       signal?.throwIfAborted();
       if (files.size > Math.min(limits.files, limits.paths))
         throw new SkillError('too_many_files', `Skill ${entry.name} exceeds its file count limit.`);
-      if (!digestEquals(await skillDigest(files), entry.digest)) {
+      if (!digestEquals(await skillDigest(files, signal), entry.digest)) {
         throw new SkillError(
           'invalid_manifest',
           `The manifest digest of skill ${entry.name} does not match its files.`,
         );
       }
     }
-    const digest = await sha256(canonicalJson(raw));
+    let canonical: string;
+    try {
+      canonical = canonicalJson(raw);
+    } catch (cause) {
+      throw new SkillError('invalid_manifest', 'The bundle manifest cannot be digested.', {
+        cause,
+      });
+    }
+    const digest = await sha256(canonical, signal);
     signal?.throwIfAborted();
     if (pinned !== undefined && !digestEquals(digest, pinned)) {
       throw new SkillError(
@@ -291,7 +197,7 @@ export class SkillBundle implements SkillProvider {
         signal?.throwIfAborted();
         return undefined;
       });
-      if (signed === undefined || !(await verifyBundleSignature(signed, digest, keys))) {
+      if (signed === undefined || !(await verifyBundleSignature(signed, digest, keys, signal))) {
         throw new SkillError(
           'untrusted_bundle',
           'The bundle has no valid signature from a trusted key.',
@@ -355,14 +261,14 @@ export class SkillBundle implements SkillProvider {
     const expected = Object.hasOwn(entry.files, path) ? entry.files[path] : undefined;
     if (expected === undefined)
       throw new SkillError('unknown_file', `Skill ${name} has no file ${path}.`);
-    const bytes = await readBytes(this.#source, joinPath(entry.dir, path), signal);
     const limit =
       path === (entry.entry ?? 'SKILL.md') ? this.#limits.skillBytes : this.#limits.fileBytes;
+    const bytes = await readBytes(this.#source, joinPath(entry.dir, path), limit, signal);
     if (bytes.length > limit)
       throw new SkillError('file_too_large', `${path} of ${name} is larger than ${limit} bytes.`);
 
     const owned = new Uint8Array(bytes);
-    const actual = await sha256(owned);
+    const actual = await sha256(owned, signal);
     signal?.throwIfAborted();
     if (!digestEquals(actual, expected)) {
       throw new SkillError(
@@ -386,7 +292,7 @@ async function readJson(
   max: number,
   signal: AbortSignal | undefined,
 ): Promise<Json> {
-  const bytes = await readBytes(source, path, signal);
+  const bytes = await readBytes(source, path, max, signal);
   if (bytes.length > max)
     throw new SkillError('invalid_manifest', `${path} is larger than ${max} bytes.`);
   const text = decodeUtf8(bytes);

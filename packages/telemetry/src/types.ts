@@ -121,6 +121,7 @@ export interface Sampler {
 
 /** Bounds on what a tracer holds. */
 export interface TelemetryLimits {
+  readonly maxSinks?: number;
   /** Finished spans held before the oldest are dropped. Default 10,000. */
   readonly maxQueuedSpans?: number;
   /** Attributes per span (and per event or link). Default 128. */

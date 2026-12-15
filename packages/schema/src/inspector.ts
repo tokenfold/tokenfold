@@ -1,3 +1,4 @@
+import { clip } from '@tokenfold/util';
 import { TYPE_CHECKS } from './checks.ts';
 import { SchemaError } from './errors.ts';
 import { isSchemaObject, schemaDraft, subschemaEntries } from './resolver.ts';
@@ -153,7 +154,7 @@ export function inspectSchema(schema: JsonSchema, options: InspectOptions): void
       if (ignored(key)) continue;
       const valid = keywordShape(key, value, draft);
       if (valid === undefined && options.unknownKeywords === 'reject')
-        throw new SchemaError(`Unknown schema keyword ${JSON.stringify(key)}`, at);
+        throw new SchemaError(`Unknown schema keyword ${JSON.stringify(clip(key, 200))}`, at);
       if (valid === false)
         throw new SchemaError(`Invalid value for schema keyword ${key}`, `${at}/${key}`);
     }

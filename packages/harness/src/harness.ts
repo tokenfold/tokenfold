@@ -1,6 +1,7 @@
 import {
   Agent,
   type AgentOptions,
+  awaitCheckpoint,
   type Checkpointer,
   PendingCheckpointError,
   type RunResult,
@@ -16,18 +17,19 @@ import {
   TokenfoldError,
 } from '@tokenfold/util';
 import type { Compactor } from './compactor.ts';
+import { copyMessage } from './copy-message.ts';
+import { GateChain } from './gate-chain.ts';
+import type { GrantCache } from './grant-cache.ts';
 import { interruptedResult } from './interrupted-result.ts';
-import {
-  type Approver,
-  GateChain,
-  type GrantCache,
-  PolicyGate,
-  type Principal,
-  type ToolPolicy,
-} from './policy.ts';
-import type { SessionStore } from './session-store.ts';
+import type { Approver, Principal, ToolPolicy } from './policy.ts';
+import { PolicyGate } from './policy-gate.ts';
+import { checkPromptSize, type PromptLimits, promptLimits } from './prompt-limits.ts';
+import { DEFAULT_MAX_RESTORED_MESSAGES, restoreTranscript } from './restore-transcript.ts';
+import { MemorySessionStore, type SessionStore } from './session-store.ts';
 import { SteerQueue } from './steer-queue.ts';
-import { SystemPromptBuilder } from './system-prompt.ts';
+import type { SystemPromptBuilder } from './system-prompt.ts';
+
+const DEFAULT_STOP_GRACE_MS = 5_000;
 
 export interface HarnessOptions {
   /** The agent's configuration. Its `steering`, `context` and `overflow` ports are the harness's. */
@@ -41,6 +43,8 @@ export interface HarnessOptions {
   readonly policy?: ToolPolicy;
   /** Answers a policy's `ask`. Without one, `ask` is a denial. */
   readonly approver?: Approver;
+  /** How long an approver may take to answer before the call is denied with `approval_timeout`. Defaults to 600,000 ms. */
+  readonly approvalTimeoutMs?: number;
   /** Who runs act for. Set by the application's authentication, never by the model. */
   readonly principal?: Principal;
   readonly grants?: GrantCache;
@@ -48,6 +52,12 @@ export interface HarnessOptions {
   readonly compactor?: Compactor;
   /** Follow-ups and steering messages that may wait at once. Defaults to 8 each. */
   readonly maxPending?: number;
+  /** Most historical messages accepted from one store read. Defaults to the memory store capacity or 100,000. */
+  readonly maxRestoredMessages?: number;
+  /** Most characters of text in one prompt, follow-up or steering message. Defaults to 1,000,000. */
+  readonly maxPromptChars?: number;
+  /** Most decoded bytes of images in one prompt, follow-up or steering message. Defaults to 20 MiB. */
+  readonly maxPromptImageBytes?: number;
   readonly steeringMode?: 'one-at-a-time' | 'all';
   /** Names the conversation in each call's `operationId`, such as a thread id. */
   readonly operationScope?: string;
@@ -83,21 +93,54 @@ export class Harness {
   readonly #steers: SteerQueue;
   readonly #clock: Clock;
   readonly #maxPending: number;
+  readonly #maxRestoredMessages: number;
+  readonly #limits: PromptLimits;
+  readonly #stopGraceMs: number;
   readonly #pending: Task[] = [];
   #active: AbortController | undefined;
+  /** Settles once the latest run, and any checkpoint write it left pending, has finished. */
+  #settled: Promise<void> = Promise.resolve();
   #closed = false;
 
   constructor(options: HarnessOptions) {
-    if (typeof options?.store?.read !== 'function')
-      throw new TypeError('store must be a SessionStore.');
+    for (const method of ['read', 'append', 'readCompaction', 'writeCompaction'] as const)
+      if (typeof options?.store?.[method] !== 'function')
+        throw new TypeError('store must be a SessionStore.');
+    if (options.approver !== undefined && typeof options.approver?.approve !== 'function')
+      throw new TypeError('approver must be an Approver.');
+    if (
+      options.grants !== undefined &&
+      (typeof options.grants?.has !== 'function' || typeof options.grants.grant !== 'function')
+    )
+      throw new TypeError('grants must be a GrantCache.');
     if (options.approver !== undefined && options.policy === undefined) {
       throw new TypeError('An approver needs a policy to ask it.');
     }
-    this.#o = options;
+    if (
+      options.clock !== undefined &&
+      (typeof options.clock?.now !== 'function' || typeof options.clock.sleep !== 'function')
+    )
+      throw new TypeError('clock must be a Clock.');
+    this.#o = { ...options };
     this.#clock = options.clock ?? new SystemClock();
     this.#maxPending = requireInteger(options.maxPending ?? 8, 'maxPending', { min: 1, max: 1000 });
+    this.#maxRestoredMessages = requireInteger(
+      options.maxRestoredMessages ??
+        (this.#o.store instanceof MemorySessionStore
+          ? this.#o.store.maxMessages
+          : DEFAULT_MAX_RESTORED_MESSAGES),
+      'maxRestoredMessages',
+      { min: 1 },
+    );
+    this.#limits = promptLimits(options);
+    this.#stopGraceMs = requireInteger(
+      options.agent?.stopGraceMs ?? DEFAULT_STOP_GRACE_MS,
+      'stopGraceMs',
+    );
     this.#steers = new SteerQueue({
       maxQueued: this.#maxPending,
+      maxPromptChars: this.#limits.maxChars,
+      maxPromptImageBytes: this.#limits.maxImageBytes,
       ...(options.steeringMode === undefined ? {} : { mode: options.steeringMode }),
     });
     const gates: ToolGate[] = [];
@@ -108,6 +151,10 @@ export class Harness {
           ...(options.approver === undefined ? {} : { approver: options.approver }),
           ...(options.principal === undefined ? {} : { principal: options.principal }),
           ...(options.grants === undefined ? {} : { grants: options.grants }),
+          ...(options.approvalTimeoutMs === undefined
+            ? {}
+            : { approvalTimeoutMs: options.approvalTimeoutMs }),
+          ...(options.clock === undefined ? {} : { clock: options.clock }),
         }),
       );
     }
@@ -136,15 +183,7 @@ export class Harness {
 
   /** Runs a prompt now. Refuses while another prompt is running or queued. */
   prompt(input: Input, signal?: AbortSignal): Promise<RunResult> {
-    if (this.#active !== undefined || this.#pending.length > 0) {
-      return Promise.reject(
-        new TokenfoldError(
-          'busy',
-          'A prompt is already running. Use followUp to queue one, or steer to talk to it.',
-        ),
-      );
-    }
-    return this.#enqueue(input, signal);
+    return this.#enqueue(input, signal, true);
   }
 
   /** Runs a prompt after the running one (and any queued before it) finishes. */
@@ -161,9 +200,16 @@ export class Harness {
   }
 
   /** Delivers a message to the running prompt at its next turn. Resolves when delivered. */
-  steer(input: Input): Promise<void> {
+  steer(input: Input, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.#closed) return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
-    return this.#steers.push(toUser(input));
+    let message: UserMessage;
+    try {
+      message = this.#toUser(typeof input === 'string' ? input : copyMessage(() => input));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.#steers.push(message, signal);
   }
 
   /** Stops the running prompt and cancels queued follow-ups. */
@@ -179,16 +225,46 @@ export class Harness {
     this.#steers.close(reason);
   }
 
+  /**
+   * Closes the harness, then waits for the running prompt, and any transcript write it left
+   * pending, to settle: at most the agent's `stopGraceMs` (5,000 ms by default).
+   */
   async [Symbol.asyncDispose](): Promise<void> {
     this.close();
+    const settled = this.#settled;
+    const timer = new AbortController();
+    try {
+      await Promise.race([
+        settled,
+        this.#clock.sleep(this.#stopGraceMs, timer.signal).catch(() => {}),
+      ]);
+    } finally {
+      timer.abort();
+    }
   }
 
-  #enqueue(input: Input | undefined, signal: AbortSignal | undefined): Promise<RunResult> {
-    if (this.#closed) return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
-    if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.#active !== undefined && this.#pending.length >= this.#maxPending) {
-      return Promise.reject(new TokenfoldError('queue_full', 'Too many prompts are waiting.'));
-    }
+  #enqueue(
+    input: Input | undefined,
+    signal: AbortSignal | undefined,
+    exclusive = false,
+  ): Promise<RunResult> {
+    const refused = (): Promise<never> | undefined => {
+      if (this.#closed)
+        return Promise.reject(new TokenfoldError('closed', 'The harness is closed.'));
+      if (signal?.aborted) return Promise.reject(signal.reason);
+      if (exclusive && (this.#active !== undefined || this.#pending.length > 0))
+        return Promise.reject(
+          new TokenfoldError(
+            'busy',
+            'A prompt is already running. Use followUp to queue one, or steer to talk to it.',
+          ),
+        );
+      if (this.#active !== undefined && this.#pending.length >= this.#maxPending)
+        return Promise.reject(new TokenfoldError('queue_full', 'Too many prompts are waiting.'));
+      return undefined;
+    };
+    const before = refused();
+    if (before) return before;
     const { promise, resolve, reject } = Promise.withResolvers<RunResult>();
     const onAbort = (): void => {
       const index = this.#pending.indexOf(task);
@@ -196,12 +272,17 @@ export class Harness {
       this.#pending.splice(index, 1);
       reject(signal?.reason);
     };
-    const message =
-      input === undefined
-        ? undefined
-        : typeof input === 'string'
-          ? toUser(input)
-          : structuredClone(toUser(input));
+    let message: UserMessage | undefined;
+    try {
+      message =
+        input === undefined
+          ? undefined
+          : this.#toUser(typeof input === 'string' ? input : copyMessage(() => input));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const after = refused();
+    if (after) return after;
     const task: Task = { input: message, signal, resolve, reject, onAbort };
     this.#pending.push(task);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -228,12 +309,15 @@ export class Harness {
     }
     const controller = new AbortController();
     this.#active = controller;
+    const done = Promise.withResolvers<void>();
+    this.#settled = done.promise;
     const signal =
       task.signal === undefined
         ? controller.signal
         : AbortSignal.any([controller.signal, task.signal]);
     this.#steers.open();
     const release = (): void => {
+      done.resolve();
       this.#active = undefined;
       this.#drain();
     };
@@ -256,8 +340,7 @@ export class Harness {
   async #run(input: UserMessage | undefined, signal: AbortSignal): Promise<RunResult> {
     const { store } = this.#o;
     const saved = await raceAbort(store.read(signal), signal);
-    signal.throwIfAborted();
-    const messages = [...saved];
+    const messages = restoreTranscript(saved, this.#maxRestoredMessages, signal);
     const open = Agent.unresolvedCalls(messages);
     let resume = false;
     const replayInterrupted = this.#o.replayInterrupted === true && input === undefined;
@@ -268,12 +351,12 @@ export class Harness {
         continue;
       }
       const result = interruptedResult(call.id, safe);
-      await store.append(result, signal);
+      await awaitCheckpoint(store.append(result, signal), signal);
       signal.throwIfAborted();
       messages.push(result);
     }
     if (input !== undefined) {
-      await store.append(input, signal);
+      await awaitCheckpoint(store.append(input, signal), signal);
       signal.throwIfAborted();
       messages.push(input);
     } else if (!resume) {
@@ -315,17 +398,15 @@ export class Harness {
       signal,
     );
   }
-}
 
-function toUser(input: Input): UserMessage {
-  if (typeof input === 'string') {
-    if (input.trim() === '' || input.length > 1_000_000)
-      throw new TypeError('A prompt must be 1 to 1,000,000 characters.');
-    return userMessage(input);
+  /** Throws for an empty, oversized or malformed prompt. */
+  #toUser(input: Input): UserMessage {
+    if (typeof input === 'string') {
+      if (input.trim() === '') throw new TypeError('A prompt must not be empty.');
+      return checkPromptSize(userMessage(input), this.#limits);
+    }
+    if (input?.role !== 'user' || !Array.isArray(input.content))
+      throw new TypeError('A prompt must be text or a user message.');
+    return checkPromptSize(input, this.#limits);
   }
-  if (input?.role !== 'user' || !Array.isArray(input.content))
-    throw new TypeError('A prompt must be text or a user message.');
-  return input;
 }
-
-export { SystemPromptBuilder };

@@ -1,12 +1,16 @@
 import { type AssistantMessage, type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
 import { requireInteger, requireOneOf, SystemClock, TokenfoldError } from '@tokenfold/util';
+import { BudgetTracker } from './budget-tracker.ts';
+import { EventDispatcher } from './event-dispatcher.ts';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
-import { BudgetTracker, EventDispatcher, limitText, raceSignal, Transcript } from './support.ts';
+import { limitText, raceSignal } from './support.ts';
 import { ToolExecutor } from './tool-executor.ts';
 import { ToolRegistry } from './tools.ts';
+import { Transcript } from './transcript.ts';
 import { TurnRunner } from './turn-runner.ts';
 import type {
   AgentEvent,
+  AgentObserver,
   AgentOptions,
   Checkpointer,
   EndReason,
@@ -18,6 +22,12 @@ import type {
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_RESULT_CHARS = 50_000;
 const DEFAULT_STOP_GRACE_MS = 5_000;
+const DEFAULT_STOP_SAVE_MS = 1_000;
+const DEFAULT_OBSERVER_TIMEOUT_MS = 5_000;
+const DEFAULT_IMAGE_BYTES = 10 * 1024 * 1024;
+const DEFAULT_RESULT_PARTS = 100;
+const DEFAULT_STRUCTURED_BYTES = 1024 * 1024;
+const DEFAULT_PROGRESS_CHARS = 4096;
 
 /**
  * Runs the tool loop: ask the model, run the calls it makes, save every message, repeat until the
@@ -48,17 +58,41 @@ export class Agent {
     if (limits.maxToolResultChars !== undefined) {
       requireInteger(limits.maxToolResultChars, 'limits.maxToolResultChars', { min: 100 });
     }
+    for (const key of [
+      'maxToolResultImageBytes',
+      'maxToolResultParts',
+      'maxToolResultStructuredBytes',
+      'maxProgressChars',
+    ] as const) {
+      if (limits[key] !== undefined) requireInteger(limits[key], `limits.${key}`, { min: 1 });
+    }
     if (options.toolExecution !== undefined)
       requireOneOf(options.toolExecution, 'toolExecution', ['sequential', 'parallel']);
     if (options.stopGraceMs !== undefined) requireInteger(options.stopGraceMs, 'stopGraceMs');
+    if (options.stopSaveMs !== undefined)
+      requireInteger(options.stopSaveMs, 'stopSaveMs', { min: 1 });
+    if (options.observerTimeoutMs !== undefined)
+      requireInteger(options.observerTimeoutMs, 'observerTimeoutMs');
     if (
       options.finalTurnNote !== undefined &&
       (typeof options.finalTurnNote !== 'string' || options.finalTurnNote.trim() === '')
     ) {
       throw new TypeError('finalTurnNote must be non-empty text.');
     }
-    this.#o = { ...options, limits };
-    this.#registry = new ToolRegistry(options.tools ?? []);
+    const { observers = [], ...config } = options;
+    const maxObservers = requireInteger(config.maxObservers ?? 64, 'maxObservers');
+    if (!Array.isArray(observers)) throw new TypeError('observers must be an array.');
+    const count = observers.length;
+    if (count > maxObservers) throw new RangeError('Too many agent observers.');
+    const snapshot: AgentObserver[] = [];
+    for (let index = 0; index < count; index++) {
+      const observer: AgentObserver | undefined = observers[index];
+      if (typeof observer?.onEvent !== 'function')
+        throw new TypeError('Every observer needs an onEvent method.');
+      snapshot.push(observer);
+    }
+    this.#o = { ...config, limits, observers: snapshot };
+    this.#registry = new ToolRegistry(options.tools, options);
   }
 
   get tools(): ToolRegistry {
@@ -87,7 +121,12 @@ export class Agent {
             reason: new TokenfoldError('deadline', 'The run reached its time budget.'),
           };
     const signal = deadline ? AbortSignal.any([callerSignal, deadline.stop.signal]) : callerSignal;
-    const events = new EventDispatcher(o.observers ?? [], signal);
+    const events = new EventDispatcher(
+      o.observers ?? [],
+      signal,
+      o.observerTimeoutMs ?? DEFAULT_OBSERVER_TIMEOUT_MS,
+    );
+    const stopSaveMs = o.stopSaveMs ?? DEFAULT_STOP_SAVE_MS;
     const budget = new BudgetTracker(o.limits, clock);
     const transcript = new Transcript(input.messages, checkpointer, events, signal);
     const executor = new ToolExecutor({
@@ -101,7 +140,12 @@ export class Agent {
       parallel: o.toolExecution === 'parallel',
       maxConcurrency: o.limits.maxConcurrency ?? DEFAULT_CONCURRENCY,
       maxResultChars: o.limits.maxToolResultChars ?? DEFAULT_RESULT_CHARS,
+      maxImageBytes: o.limits.maxToolResultImageBytes ?? DEFAULT_IMAGE_BYTES,
+      maxResultParts: o.limits.maxToolResultParts ?? DEFAULT_RESULT_PARTS,
+      maxStructuredBytes: o.limits.maxToolResultStructuredBytes ?? DEFAULT_STRUCTURED_BYTES,
+      maxProgressChars: o.limits.maxProgressChars ?? DEFAULT_PROGRESS_CHARS,
       stopGraceMs: o.stopGraceMs ?? DEFAULT_STOP_GRACE_MS,
+      stopSaveMs,
       operationScope: input.operationScope,
     });
     const runner = new TurnRunner({
@@ -113,6 +157,7 @@ export class Agent {
       context: o.context,
       overflow: o.overflow,
       request: o.request ?? {},
+      stopSaveMs,
     });
     const finish = async (reason: EndReason, limit?: LimitKind): Promise<RunResult> => {
       if (limit !== 'deadline') signal.throwIfAborted();
@@ -186,6 +231,9 @@ export class Agent {
           structuredClone(transcript.messages),
           this.#registry.list(),
         );
+        if (active !== undefined && !isNameSet(active)) {
+          throw new TypeError('ToolSelector.active must return a set of tool names.');
+        }
         const completion = await runner.run(turn, system, this.#registry.specs(active));
         if ('limit' in completion) return await finish('limit', completion.limit);
         if (completion.usage !== undefined) budget.add(completion.usage);
@@ -228,7 +276,7 @@ export class Agent {
       await events.emit({
         type: 'end',
         reason: 'error',
-        error: error instanceof Error ? error.message : String(error),
+        error: 'The agent run failed.',
       });
       throw error;
     } finally {
@@ -248,6 +296,14 @@ export class Agent {
     }
     return [];
   }
+}
+
+function isNameSet(value: unknown): value is ReadonlySet<string> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { has?: unknown }).has === 'function'
+  );
 }
 
 function checkedCalls(message: AssistantMessage): ToolCallPart[] {

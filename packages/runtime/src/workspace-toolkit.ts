@@ -3,8 +3,10 @@ import { s } from '@tokenfold/schema';
 import { clip, Glob, raceAbort } from '@tokenfold/util';
 import { integerOptions } from './options.ts';
 import { appendRange, ReadHistory } from './read-history.ts';
+import { regexHazard } from './regex-hazard.ts';
 import type { Workspace } from './workspace.ts';
 import { normalizePath, requireWorkspace } from './workspace.ts';
+import { WorkspaceError } from './workspace-error.ts';
 
 const SCAN_LIMIT_NOTE = '[Workspace scan limit reached; results may be incomplete.]';
 
@@ -167,7 +169,38 @@ export class WorkspaceToolkit {
         content: s.string({ maxLength: this.#maxWriteChars }),
       }),
       run: async ({ path, content }, { signal }) => {
-        await this.#ws.write(path, content, { signal });
+        let expectedVersion: string | null | undefined;
+        if (this.#history) {
+          // With read tracking, a new file may be created, but an existing one is replaced only
+          // after this toolkit displayed all of it at its current version.
+          const stat = await raceAbort(this.#ws.stat(path, signal), signal);
+          signal.throwIfAborted();
+          if (stat === null) expectedVersion = null;
+          else if (stat.type !== 'file') return toolError(`${path} is not a file.`);
+          else {
+            const denied = toolError(
+              `Read all of the current version of ${path} before replacing it, or use edit_file.`,
+            );
+            let bytes: Uint8Array;
+            try {
+              bytes = await this.#ws.readBytes(path, { maxBytes: this.#maxReadBytes, signal });
+            } catch (error) {
+              signal.throwIfAborted();
+              if (error instanceof WorkspaceError && error.code === 'too_large') return denied;
+              throw error;
+            }
+            signal.throwIfAborted();
+            const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+            const start = text.startsWith('\uFEFF') ? 1 : 0;
+            if (!this.#history.coverage(normalizePath(path), stat.version)(start, text.length))
+              return denied;
+            expectedVersion = stat.version;
+          }
+        }
+        await this.#ws.write(path, content, {
+          ...(expectedVersion === undefined ? {} : { expectedVersion }),
+          signal,
+        });
         return `Wrote ${new TextEncoder().encode(content).length} bytes to ${normalizePath(path)}.`;
       },
     });
@@ -317,6 +350,11 @@ export class WorkspaceToolkit {
       }),
       traits: READS,
       run: async ({ pattern, glob, ignore_case: ignoreCase, limit }, { signal }) => {
+        const hazard = regexHazard(pattern);
+        if (hazard !== undefined)
+          return toolError(
+            `grep does not accept a ${hazard} in its pattern, because it can make matching take exponential time. Simplify the pattern.`,
+          );
         let re: RegExp;
         try {
           re = new RegExp(pattern, ignoreCase === true ? 'iu' : 'u');

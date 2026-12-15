@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import type { ToolContext } from '@tokenfold/agent';
+import { ManualClock } from '@tokenfold/util';
 import { ReadUrlTool } from '../src/read-url-tool.ts';
 
 const origin = 'https://docs.example';
@@ -152,4 +153,32 @@ it('bounds the configured origins and calls fetch without a receiver', async () 
   const result = await tool.execute({ url: origin }, context());
   assert.deepEqual(result.structured, { url: `${origin}/`, text: 'ok' });
   assert.equal(receiver, undefined);
+});
+
+it('times out on its configured clock', async () => {
+  const clock = new ManualClock(0);
+  const started = Promise.withResolvers<void>();
+  let fetchSignal: AbortSignal | undefined;
+  const tool = new ReadUrlTool({
+    allowedOrigins,
+    timeoutMs: 5_000,
+    clock,
+    fetch: async (_url, init) => {
+      fetchSignal = init?.signal ?? undefined;
+      started.resolve();
+      return new Promise<Response>(() => {});
+    },
+  });
+  const pending = tool.execute({ url: origin }, context());
+  await started.promise;
+  assert.equal(clock.pending, 1);
+  clock.advance(4_999);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(fetchSignal?.aborted, false);
+  clock.advance(1);
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(JSON.stringify(result.content), /timed out/);
+  assert.equal(fetchSignal?.aborted, true);
+  assert.equal(clock.pending, 0);
 });

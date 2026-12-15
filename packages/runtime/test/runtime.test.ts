@@ -9,6 +9,7 @@ import {
   type Tool,
   type ToolContext,
   ToolRegistry,
+  type ToolResult,
 } from '@tokenfold/agent';
 import {
   type AssistantMessage,
@@ -19,7 +20,7 @@ import {
 } from '@tokenfold/ai';
 import { ScriptedModel, type ScriptedReply, textReply, toolCallReply } from '@tokenfold/ai/testing';
 import { s } from '@tokenfold/schema';
-import { type Json, ManualClock, MemoryPromptLock } from '@tokenfold/util';
+import { type Json, ManualClock, MemoryPromptLock, type TokenfoldError } from '@tokenfold/util';
 import {
   CodemodeTool,
   DurableAgent,
@@ -50,6 +51,7 @@ describe('FakeScriptEngine conformance', () => {
         replay: async (_host, options) => [options.startedAt ?? null, 0.5],
         wait: (host, options) => host.call('wait', {}, options.signal),
       }),
+    // No busy script: the fake runs functions, which cannot be interrupted mid-computation.
     { replay: 'replay', wait: 'wait' },
   ))
     it(probe.name, probe.run);
@@ -216,7 +218,14 @@ describe('MemoryWorkspace', () => {
 
 describe('FilteredWorkspace conformance', () => {
   for (const check of workspaceConformance(
-    () => new FilteredWorkspace({ workspace: workspace(), hide: ['hidden'] }),
+    // Hidden files sort first, so a filter that drops them from a short listing would come up short.
+    () =>
+      new FilteredWorkspace({
+        workspace: workspace(
+          Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`0hidden/${i}`, 'secret'])),
+        ),
+        hide: ['0hidden'],
+      }),
   )) {
     it(check.name, () => check.run());
   }
@@ -307,6 +316,45 @@ describe('FilteredWorkspace', () => {
     };
     await assert.rejects(ws.remove('dir', controller.signal), (error) => error === reason);
     assert.equal(await inner.read('dir/a'), 'keep');
+  });
+
+  it('fills a listing past hidden entries up to the limit', async () => {
+    const inner = workspace({
+      'a/.env': 'x',
+      'a/b/.env': 'x',
+      'a/c/.env': 'x',
+      'a/main.ts': '1',
+      'z.ts': '2',
+    });
+    const ws = new FilteredWorkspace({ workspace: inner, hide: ['**/.env', 'a/b', 'a/c'] });
+    assert.deepEqual(
+      (await ws.list('', { recursive: true, limit: 3 })).map((e) => e.path),
+      ['a', 'a/main.ts', 'z.ts'],
+    );
+    const capped = new FilteredWorkspace({
+      workspace: inner,
+      hide: ['**/.env', 'a/b', 'a/c'],
+      maxListScan: 2,
+    });
+    await assert.rejects(capped.list('', { recursive: true, limit: 2 }), code('too_large'));
+    assert.throws(
+      () => new FilteredWorkspace({ workspace: inner, hide: ['x'], maxListScan: 0 }),
+      RangeError,
+    );
+  });
+
+  it('refuses to remove a directory whose scan fills the requested limit', async () => {
+    const inner = workspace({ 'dir/a': 'a', 'dir/hidden': 'secret' });
+    const list = inner.list.bind(inner);
+    let requested: number | undefined;
+    inner.list = async (path, options) => {
+      requested = options?.limit;
+      return list(path, options);
+    };
+    const ws = new FilteredWorkspace({ workspace: inner, hide: ['**/hidden'], maxRemoveScan: 1 });
+    await assert.rejects(ws.remove('dir'), code('invalid_path'));
+    assert.equal(requested, 2);
+    assert.equal(await inner.read('dir/hidden'), 'secret');
   });
 
   it('allows directory removal exactly at the scan limit and refuses larger directories', async () => {
@@ -550,6 +598,36 @@ describe('WorkspaceToolkit', () => {
     assert.equal((bad as { isError?: boolean }).isError, true);
   });
 
+  it('refuses grep patterns that can backtrack exponentially', async () => {
+    const ws = workspace({ 'a.txt': `${'a'.repeat(1990)}!`, 'b.txt': 'foo bar\n(x+)+' });
+    const grep = tools(ws).get('grep')!;
+    for (const pattern of [
+      '^(a+)+$',
+      '(a*)*b',
+      '(\\w+\\s?)+$',
+      '((ab)+c?)+',
+      '(?:a|a?)+$',
+      '(a+){2,}',
+      '(?<x>a)\\k<x>',
+      '(a)\\1',
+    ]) {
+      const started = performance.now();
+      const result = await call(grep, { pattern });
+      assert.equal((result as { isError?: boolean }).isError, true, pattern);
+      assert.match(text(result), /backreference|nested quantifier/, pattern);
+      assert.ok(performance.now() - started < 500, pattern);
+    }
+    for (const [pattern, expected] of [
+      ['(foo|bar)+', 'b.txt:1: foo bar'],
+      ['\\(x\\+\\)\\+', 'b.txt:2: (x+)+'],
+      ['[(a+)]+x', 'b.txt:2: (x+)+'],
+      ['(fo+)? bar', 'b.txt:1: foo bar'],
+      ['(?:ba)r{1,2}', 'b.txt:1: foo bar'],
+    ] as const) {
+      assert.equal(text(await call(grep, { pattern })), expected, pattern);
+    }
+  });
+
   it('offers only reading tools when read-only', () => {
     assert.deepEqual(
       new WorkspaceToolkit(workspace(), { readOnly: true }).tools().map((t) => t.name),
@@ -682,6 +760,32 @@ describe('ShellTool', () => {
     );
     assert.equal(calls, 1);
     assert.deepEqual(progress, []);
+  });
+
+  it('ends the shell call at its deadline even when the adapter ignores it', async () => {
+    const clock = new ManualClock();
+    const release = Promise.withResolvers<Awaited<ReturnType<Shell['exec']>>>();
+    let received: AbortSignal | undefined;
+    const tool = new ShellTool(
+      {
+        exec: (_, options) => {
+          received = options.signal;
+          return release.promise;
+        },
+      },
+      { clock, timeoutMs: 50 },
+    );
+    const run = call(tool, { command: 'run' });
+    clock.advance(50);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(received?.aborted, true);
+      const result = await run;
+      assert.equal((result as { isError?: boolean }).isError, true);
+      assert.match(text(result), /timed out/);
+    } finally {
+      release.resolve({ exitCode: 0, output: '', truncated: false, timedOut: false });
+    }
   });
 
   it('rejects malformed shell results before reporting command success', async () => {
@@ -851,6 +955,22 @@ describe('CodemodeTool', () => {
     description: 'Fails',
     input: s.object({}),
     run: async () => ({ content: [{ type: 'text', text: 'nope' }], isError: true }),
+  });
+
+  it('honors registry capacity with arrays and existing registries', () => {
+    const tools = [add, fails];
+    for (const supplied of [tools, new ToolRegistry(tools)]) {
+      assert.throws(
+        () =>
+          new CodemodeTool({
+            tools: supplied,
+            engine: new FakeScriptEngine({}),
+            gate: null,
+            maxTools: 1,
+          }),
+        { code: 'registry_full' },
+      );
+    }
   });
 
   it('runs a script that calls tools, with printed output and a return value', async () => {
@@ -1043,6 +1163,59 @@ describe('CodemodeTool', () => {
     await assert.rejects(pending);
     await assert.rejects(later());
     assert.equal(executions, 0);
+  });
+
+  it('cuts error and return text to maxOutputChars and drops oversized structured output', async () => {
+    const engine = new FakeScriptEngine({
+      big: async () => ({ text: 'r'.repeat(5000) }),
+      small: async () => ({ ok: true }),
+      boom: async () => {
+        throw new Error('e'.repeat(5000));
+      },
+      calls: async (host) => {
+        const errors: unknown[] = [];
+        for (const name of ['missing', 'fails']) {
+          try {
+            await host.call(name, name === 'missing' ? {} : {}, new AbortController().signal);
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        try {
+          await host.call('add', [] as never, new AbortController().signal);
+        } catch (error) {
+          errors.push(error);
+        }
+        return errors.map((error) => (error as TokenfoldError).code ?? 'plain');
+      },
+    });
+    const tool = new CodemodeTool({
+      engine,
+      tools: [add, fails],
+      gate: null,
+      maxOutputChars: 200,
+      maxStructuredBytes: 1024,
+    });
+    const big = await call(tool, { script: 'big' });
+    assert.ok(text(big).length <= 400, String(text(big).length));
+    assert.match(text(big), /^Returned: \{"text":"rrr/);
+    assert.match(text(big), /larger than 1024 bytes/);
+    assert.equal((big as ToolResult).structured, undefined);
+    assert.deepEqual(((await call(tool, { script: 'small' })) as ToolResult).structured, {
+      ok: true,
+    });
+    const boom = await call(tool, { script: 'boom' });
+    assert.equal((boom as ToolResult).isError, true);
+    assert.ok(text(boom).length <= 200, String(text(boom).length));
+    assert.deepEqual(((await call(tool, { script: 'calls' })) as ToolResult).structured, [
+      'unknown_tool',
+      'tool_failed',
+      'invalid_input',
+    ]);
+    assert.throws(
+      () => new CodemodeTool({ engine, tools: [], gate: null, maxStructuredBytes: 0 }),
+      RangeError,
+    );
   });
 
   it('counts separators in printed output and keeps complete characters at the cutoff', async () => {
@@ -1326,6 +1499,8 @@ describe('MemoryStep conformance', () => {
     it(check.name, () => check.run());
 });
 
+const signal = new AbortController().signal;
+
 describe('MemoryStep', () => {
   it('never repeats successful work when its result cannot be recorded', async () => {
     for (const invalid of [() => 1, NaN, new Map(), { value: undefined }]) {
@@ -1338,20 +1513,20 @@ describe('MemoryStep', () => {
             calls++;
             return invalid as never;
           },
-          { retries: { limit: 2, delayMs: 0 } },
+          { retries: { limit: 2, delayMs: 0 }, signal },
         ),
       );
       assert.equal(calls, 1);
       assert.deepEqual(step.snapshot(), {});
-      assert.equal(await step.do('two', async () => 1), 1);
+      assert.equal(await step.do('two', async () => 1, { signal }), 1);
     }
   });
 
   it('delivers an event arriving just after a previous waiter times out', async () => {
     const clock = new ManualClock();
     const step = new MemoryStep({ clock });
-    const first = step.waitForEvent('first', { type: 'ready', timeoutMs: 5 });
-    const second = step.waitForEvent('second', { type: 'ready', timeoutMs: 10 });
+    const first = step.waitForEvent('first', { type: 'ready', timeoutMs: 5, signal });
+    const second = step.waitForEvent('second', { type: 'ready', timeoutMs: 10, signal });
     clock.advance(5);
     await Promise.resolve();
     step.send('ready', 42);
@@ -1372,19 +1547,19 @@ describe('MemoryStep', () => {
     };
     const step = new MemoryStep({ clock });
     await assert.rejects(
-      step.waitForEvent('first', { type: 'ready', timeoutMs: 5 }),
+      step.waitForEvent('first', { type: 'ready', timeoutMs: 5, signal }),
       /clock unavailable/,
     );
     step.send('ready', 42);
-    assert.equal(await step.waitForEvent('second', { type: 'ready', timeoutMs: 5 }), 42);
+    assert.equal(await step.waitForEvent('second', { type: 'ready', timeoutMs: 5, signal }), 42);
   });
 
   it('rejects non-JSON events before consuming a waiter or queue slot', async () => {
     const step = new MemoryStep({ maxQueuedEvents: 1 });
     assert.throws(() => step.send('queued', NaN));
     step.send('queued', 1);
-    assert.equal(await step.waitForEvent('one', { type: 'queued', timeoutMs: 100 }), 1);
-    const waiting = step.waitForEvent('two', { type: 'waiting', timeoutMs: 100 });
+    assert.equal(await step.waitForEvent('one', { type: 'queued', timeoutMs: 100, signal }), 1);
+    const waiting = step.waitForEvent('two', { type: 'waiting', timeoutMs: 100, signal });
     assert.throws(() => step.send('waiting', new Set() as never));
     step.send('waiting', 2);
     assert.equal(await waiting, 2);
@@ -1392,7 +1567,7 @@ describe('MemoryStep', () => {
 
   it('preserves FIFO delivery and capacity when copying an event triggers another send', async () => {
     const step = new MemoryStep({ maxQueuedEvents: 1 });
-    const options = { type: 'ready', timeoutMs: 100 };
+    const options = { type: 'ready', timeoutMs: 100, signal };
     const payload = {
       get value() {
         step.send('ready', 'first');
@@ -1417,7 +1592,7 @@ describe('MemoryStep', () => {
   it('restores a null-prototype snapshot with an own __proto__ step', async () => {
     const completed = Object.assign(Object.create(null), { ['__proto__']: 7 });
     const step = new MemoryStep({ completed });
-    assert.equal(await step.do('__proto__', async () => 0), 7);
+    assert.equal(await step.do('__proto__', async () => 0, { signal }), 7);
     assert.equal(step.runs('__proto__'), 0);
   });
 
@@ -1425,7 +1600,7 @@ describe('MemoryStep', () => {
     assert.throws(() => new MemoryStep({ completed: { bad: Infinity } }));
     const step = new MemoryStep();
     for (const at of [NaN, -Infinity, 'later' as never]) {
-      await assert.rejects(step.sleepUntil('wake', at), RangeError);
+      await assert.rejects(step.sleepUntil('wake', at, signal), RangeError);
       assert.deepEqual(step.snapshot(), {});
     }
   });
@@ -1436,6 +1611,7 @@ describe('MemoryStep', () => {
     await assert.rejects(
       step.do('bad', async () => ++calls, {
         retries: { limit: 1, delayMs: 0, backoff: 'other' as never },
+        signal,
       }),
       TypeError,
     );
@@ -1451,7 +1627,7 @@ describe('MemoryStep', () => {
           }
           return attempt;
         },
-        { retries },
+        { retries, signal },
       ),
       2,
     );
@@ -1460,10 +1636,10 @@ describe('MemoryStep', () => {
   it('reserves capacity and shares pending work by name', async () => {
     const step = new MemoryStep({ maxSteps: 1 });
     const pending = Promise.withResolvers<{ value: number }>();
-    const first = step.do('one', () => pending.promise);
-    const second = step.do('one', async () => ({ value: 2 }));
+    const first = step.do('one', () => pending.promise, { signal });
+    const second = step.do('one', async () => ({ value: 2 }), { signal });
     await assert.rejects(
-      step.do('two', async () => 2),
+      step.do('two', async () => 2, { signal }),
       /at most/,
     );
     pending.resolve({ value: 1 });
@@ -1477,8 +1653,8 @@ describe('MemoryStep', () => {
     const clock = new ManualClock();
     const step = new MemoryStep({ clock });
     const work = Promise.withResolvers<number>();
-    const running = step.do('work', () => work.promise, { timeoutMs: 50 });
-    const waiting = step.waitForEvent('wait', { type: 'tick', timeoutMs: 50 });
+    const running = step.do('work', () => work.promise, { timeoutMs: 50, signal });
+    const waiting = step.waitForEvent('wait', { type: 'tick', timeoutMs: 50, signal });
     try {
       assert.equal(clock.pending, 2);
       clock.advance(50);
@@ -1491,7 +1667,7 @@ describe('MemoryStep', () => {
       step.send('tick', 1);
       await Promise.allSettled([running, waiting]);
     }
-    assert.equal(await step.do('quick', async () => 2, { timeoutMs: 50 }), 2);
+    assert.equal(await step.do('quick', async () => 2, { timeoutMs: 50, signal }), 2);
     assert.equal(clock.pending, 0);
   });
 
@@ -1501,25 +1677,26 @@ describe('MemoryStep', () => {
     const first = step.do('one', () => work.promise, {
       timeoutMs: 5,
       retries: { limit: 1, delayMs: 0 },
+      signal,
     });
-    const waiting = step.do('one', async () => 2);
+    const waiting = step.do('one', async () => 2, { signal });
     await Promise.all([
       assert.rejects(first, /longer than/),
       assert.rejects(waiting, /longer than/),
     ]);
     assert.equal(step.runs('one'), 1);
     await assert.rejects(
-      step.do('one', async () => 2),
+      step.do('one', async () => 2, { signal }),
       /longer than/,
     );
     await assert.rejects(
-      step.do('two', async () => 2),
+      step.do('two', async () => 2, { signal }),
       /at most/,
     );
     work.resolve(1);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(step.snapshot(), { one: 1 });
-    assert.equal(await step.do('one', async () => 2), 1);
+    assert.equal(await step.do('one', async () => 2, { signal }), 1);
     assert.equal(step.runs('one'), 1);
   });
 
@@ -1530,6 +1707,7 @@ describe('MemoryStep', () => {
       step.do('one', () => work.promise, {
         timeoutMs: 5,
         retries: { limit: 1, delayMs: 0 },
+        signal,
       }),
       /longer than/,
     );
@@ -1537,7 +1715,7 @@ describe('MemoryStep', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(step.snapshot(), {});
     assert.equal(step.runs('one'), 1);
-    assert.equal(await step.do('one', async () => 2), 2);
+    assert.equal(await step.do('one', async () => 2, { signal }), 2);
   });
 
   it('bounds restored steps and undelivered events across types', async () => {
@@ -1545,9 +1723,9 @@ describe('MemoryStep', () => {
     const step = new MemoryStep({ maxQueuedEvents: 1 });
     step.send('one', 1);
     assert.throws(() => step.send('two', 2), /queued events/);
-    assert.equal(await step.waitForEvent('take', { type: 'one', timeoutMs: 10 }), 1);
+    assert.equal(await step.waitForEvent('take', { type: 'one', timeoutMs: 10, signal }), 1);
     step.send('two', 2);
-    assert.equal(await step.waitForEvent('another', { type: 'two', timeoutMs: 10 }), 2);
+    assert.equal(await step.waitForEvent('another', { type: 'two', timeoutMs: 10, signal }), 2);
   });
 
   it('records completed steps so a replay does not run them again', async () => {
@@ -1557,10 +1735,10 @@ describe('MemoryStep', () => {
       ran++;
       return value;
     };
-    assert.equal(await first.do('charge', charge('charged')), 'charged');
-    assert.equal(await first.do('charge', charge('again')), 'charged');
+    assert.equal(await first.do('charge', charge('charged'), { signal }), 'charged');
+    assert.equal(await first.do('charge', charge('again'), { signal }), 'charged');
     const replay = new MemoryStep({ completed: first.snapshot() });
-    assert.equal(await replay.do('charge', charge('again')), 'charged');
+    assert.equal(await replay.do('charge', charge('again'), { signal }), 'charged');
     assert.equal(ran, 1);
   });
 
@@ -1581,7 +1759,7 @@ describe('MemoryStep', () => {
           if (attempt <= 1026) throw retry;
           return null;
         },
-        { retries: { limit: 1026, delayMs, backoff: 'exponential' } },
+        { retries: { limit: 1026, delayMs, backoff: 'exponential' }, signal },
       );
       assert.equal(sleeps.length, 1026);
       assert.deepEqual(sleeps.slice(0, 3), [delayMs, delayMs * 2, delayMs * 4]);
@@ -1615,26 +1793,108 @@ describe('MemoryStep', () => {
         if (attempt === 2) throw new TransientStepError('slow down', 500);
         return 'ok';
       },
-      { retries: { limit: 3, delayMs: 100, backoff: 'exponential' } },
+      { retries: { limit: 3, delayMs: 100, backoff: 'exponential' }, signal },
     );
     assert.equal(value, 'ok');
     assert.equal(attempts, 3);
     assert.deepEqual(sleeps, [100, 500]);
     await assert.rejects(
-      step.do('hang', () => new Promise(() => undefined), { timeoutMs: 10 }),
+      step.do('hang', () => new Promise(() => undefined), { timeoutMs: 10, signal }),
       /longer than 10 ms/,
     );
   });
 
+  it('stops a retry delay, a sleep and an event wait when the signal aborts', async () => {
+    const clock = new ManualClock(0);
+    const step = new MemoryStep({ clock });
+    const reason = new Error('cancelled');
+    const controller = new AbortController();
+    let attempts = 0;
+    const retrying = step.do(
+      'retry',
+      async () => {
+        attempts++;
+        throw new Error('blip');
+      },
+      { retries: { limit: 5, delayMs: 60_000 }, signal: controller.signal },
+    );
+    const sleeping = step.sleepUntil('nap', 60_000, controller.signal);
+    const waiting = step.waitForEvent('wait', {
+      type: 'never',
+      timeoutMs: 60_000,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(clock.pending, 3);
+    controller.abort(reason);
+    for (const pending of [retrying, sleeping, waiting])
+      await assert.rejects(pending, (error) => error === reason);
+    assert.equal(attempts, 1);
+    assert.equal(clock.pending, 0);
+    assert.deepEqual(step.snapshot(), {});
+    await assert.rejects(
+      step.do('late', async () => 1, { signal: controller.signal }),
+      (error) => error === reason,
+    );
+    await assert.rejects(
+      step.do('none', async () => 1, {} as never),
+      TypeError,
+    );
+  });
+
+  it('passes an attempt signal that aborts on timeout', async () => {
+    const step = new MemoryStep();
+    let seen: AbortSignal | undefined;
+    await assert.rejects(
+      step.do(
+        'slow',
+        ({ signal: active }) => {
+          seen = active;
+          return new Promise<Json>(() => undefined);
+        },
+        { timeoutMs: 5, signal },
+      ),
+      { code: 'step_timeout' },
+    );
+    assert.equal(seen?.aborted, true);
+  });
+
+  it('closes: stops timers and rejects pending steps and waiters', async () => {
+    const clock = new ManualClock(0);
+    const step = new MemoryStep({ clock });
+    const running = step.do('work', () => new Promise<Json>(() => undefined), {
+      timeoutMs: 60_000,
+      signal,
+    });
+    const waiting = step.waitForEvent('wait', { type: 'never', timeoutMs: 60_000, signal });
+    const sleeping = step.sleepUntil('nap', 60_000, signal);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(clock.pending >= 3);
+    await step[Symbol.asyncDispose]();
+    for (const pending of [running, waiting, sleeping])
+      await assert.rejects(pending, { code: 'step_closed' });
+    assert.equal(clock.pending, 0);
+    await assert.rejects(
+      step.do('after', async () => 1, { signal }),
+      { code: 'step_closed' },
+    );
+    assert.throws(() => step.send('x', 1), { code: 'step_closed' });
+    step.close();
+  });
+
   it('delivers events to waiting steps and times out', async () => {
     const step = new MemoryStep();
-    const waiting = step.waitForEvent<Json>('approval', { type: 'approved', timeoutMs: 1000 });
+    const waiting = step.waitForEvent<Json>('approval', {
+      type: 'approved',
+      timeoutMs: 1000,
+      signal,
+    });
     step.send('approved', { by: 'ada' });
     assert.deepEqual(await waiting, { by: 'ada' });
     step.send('early', 1);
-    assert.equal(await step.waitForEvent('later', { type: 'early', timeoutMs: 1000 }), 1);
+    assert.equal(await step.waitForEvent('later', { type: 'early', timeoutMs: 1000, signal }), 1);
     await assert.rejects(
-      step.waitForEvent('never', { type: 'nothing', timeoutMs: 5 }),
+      step.waitForEvent('never', { type: 'nothing', timeoutMs: 5, signal }),
       /longer than 5 ms/,
     );
   });
@@ -1712,7 +1972,9 @@ describe('DurableAgent', () => {
     const run = step.do.bind(step);
     const observed: unknown[] = [];
     step.do = (name, fn, options) => {
-      observed.push(structuredClone(options));
+      const { signal, ...policy } = options;
+      assert.ok(signal instanceof AbortSignal);
+      observed.push(structuredClone(policy));
       const result = run(name, fn, options);
       Object.assign(options?.retries ?? {}, { limit: 99 });
       return result;
@@ -2102,4 +2364,40 @@ it('copies workspace bytes from another realm', async () => {
   await assert.rejects(ws.write('notes', otherView as unknown as Uint8Array), TypeError);
   bytes.fill(0);
   assert.equal(await ws.read('notes'), 'AB');
+});
+
+it('keeps unknown script text out of fake engine diagnostics', async () => {
+  const engine = new FakeScriptEngine({});
+  const host = { tools: [], print() {}, call: async () => null };
+  await assert.rejects(
+    engine.run('private-input', host, {
+      deadline: Date.now() + 1000,
+      signal: new AbortController().signal,
+    }),
+    (error: unknown) =>
+      error instanceof Error &&
+      !error.message.includes('private-input') &&
+      'code' in error &&
+      error.code === 'unknown_script',
+  );
+});
+
+it('enforces the durable record byte budget on restore, delivery and completion', async () => {
+  const limits = { maxRecordBytes: 5 };
+  const options = { signal: new AbortController().signal };
+  const step = new MemoryStep(limits);
+  const oversized = { code: 'json_too_large' };
+  assert.throws(() => new MemoryStep({ ...limits, completed: { prior: 'abcd' } }), oversized);
+  assert.throws(() => step.send('message', 'abcd'), oversized);
+  await assert.rejects(
+    step.do('result', async () => 'abcd', options),
+    oversized,
+  );
+  assert.equal(await step.do('result', async () => '界', options), '界');
+});
+
+it('honors cancellation from the runtime conformance runner', async () => {
+  const cases = workspaceConformance(() => workspace());
+  const signal = AbortSignal.abort(new Error('stop probes'));
+  await assert.rejects(cases[0]!.run(signal), (error) => error === signal.reason);
 });

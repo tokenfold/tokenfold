@@ -1,4 +1,4 @@
-import { isJsonObject, type JsonObject } from '@tokenfold/util';
+import { isJsonObject, type JsonObject, raceAbort } from '@tokenfold/util';
 import { SkillError } from './errors.ts';
 import type { SkillProvider } from './types.ts';
 
@@ -53,21 +53,26 @@ export class SkillTool {
   }
 
   parse(input: JsonObject): JsonObject {
-    if (!isJsonObject(input) || typeof input.name !== 'string' || input.name === '')
-      throw new TypeError('name is required.');
-    if (input.args !== undefined && typeof input.args !== 'string')
-      throw new TypeError('args must be text.');
-    return input;
+    if (!isJsonObject(input)) throw new TypeError('Expected a skill argument object.');
+    const { name, args } = input;
+    if (typeof name !== 'string' || name === '') throw new TypeError('name is required.');
+    if (tooLong(name, 64)) throw new TypeError('The skill name exceeds 64 characters.');
+    if (args !== undefined && (typeof args !== 'string' || tooLong(args, 32768)))
+      throw new TypeError('args must be text of at most 32,768 characters.');
+    for (const key in input)
+      if (Object.hasOwn(input, key) && key !== 'name' && key !== 'args')
+        throw new TypeError('Unexpected skill argument.');
+    return args === undefined ? { name } : { name, args };
   }
 
   async execute(input: JsonObject, context?: SkillToolContext): Promise<SkillToolResult> {
+    const signal = context?.signal;
+    signal?.throwIfAborted();
     const { name, args } = this.parse(input) as { name: string; args?: string };
-    const meta = this.#provider.list().find((s) => s.name === name);
+    const skills = this.#provider.list();
+    const meta = skills.find((s) => s.name === name);
     if (meta === undefined) {
-      const available = this.#provider
-        .list()
-        .filter((s) => s.activation === 'model')
-        .map((s) => s.name);
+      const available = skills.filter((s) => s.activation === 'model').map((s) => s.name);
       throw new SkillError(
         'unknown_skill',
         `No skill named ${name}. Available: ${available.join(', ') || 'none'}.`,
@@ -78,7 +83,21 @@ export class SkillTool {
         'manual_skill',
         `Skill ${name} can only be loaded when a person asks for it.`,
       );
-    const body = await this.#provider.activate(name, args, context?.signal);
+    if (meta.activation !== 'model')
+      throw new SkillError(
+        'invalid_activation',
+        'This skill does not support on-demand activation.',
+      );
+    signal?.throwIfAborted();
+    const pending = this.#provider.activate(name, args, signal);
+    const body = await (signal ? raceAbort(pending, signal) : pending);
+    signal?.throwIfAborted();
+    if (typeof body !== 'string')
+      throw new SkillError('invalid_source', 'Expected skill instructions as text.');
     return { content: [{ type: 'text', text: `<skill name="${name}">\n${body}\n</skill>` }] };
   }
+}
+
+function tooLong(text: string, max: number): boolean {
+  return text.length > max && (text.length > 2 * max || Array.from(text).length > max);
 }

@@ -1,16 +1,22 @@
 // A `ScriptEngine` on QuickJS compiled to WebAssembly (quickjs-wasi). Adapted from the QuickJS
 // engines of felix (the VM bridge) and pi (the seeded clock and randomness); see the README.
 
-import type { ScriptEngine, ScriptHost, ScriptRunOptions } from '@tokenfold/runtime';
-import { type Json, raceAbort, requireInteger, SystemClock, TokenfoldError } from '@tokenfold/util';
-import { type JSValueHandle, QuickJS } from 'quickjs-wasi';
-
-/** A script's own failure, as `Name: message (line L:C)`. */
-export class ScriptError extends TokenfoldError {
-  constructor(message: string, options?: ErrorOptions) {
-    super('script_failed', message, options);
-  }
-}
+import {
+  type ScriptEngine,
+  type ScriptHost,
+  type ScriptRunOptions,
+  ScriptToolDenialError,
+} from '@tokenfold/runtime';
+import {
+  type Json,
+  raceAbort,
+  requireInteger,
+  SystemClock,
+  safeCall,
+  TokenfoldError,
+} from '@tokenfold/util';
+import { JSException, type JSValueHandle, QuickJS } from 'quickjs-wasi';
+import { ScriptError } from './script-error.ts';
 
 export interface QuickJsEngineOptions {
   /**
@@ -18,7 +24,10 @@ export interface QuickJsEngineOptions {
    * that loads one. The app loads it the way its runtime loads files, so this package needs no
    * file-system or bundler-specific import. It is compiled once and shared by every script.
    */
-  wasm: BufferSource | WebAssembly.Module | (() => Promise<BufferSource | WebAssembly.Module>);
+  wasm:
+    | BufferSource
+    | WebAssembly.Module
+    | ((signal?: AbortSignal) => Promise<BufferSource | WebAssembly.Module>);
   /** Memory one script may allocate. Defaults to 64 MiB. */
   memoryLimitBytes?: number;
   /**
@@ -28,9 +37,37 @@ export interface QuickJsEngineOptions {
   maxStackBytes?: number;
   /** Times a script may print. Past it, `print` throws inside the script. Defaults to 10,000. */
   maxPrints?: number;
+  /** Maximum script source length in UTF-16 code units. Defaults to 1,000,000. */
+  maxScriptChars?: number;
+  /**
+   * Largest value, as UTF-8 JSON, that crosses between the script and the host: a tool input or
+   * result, a printed value, or the return value. Values are serialized inside the VM, under its
+   * memory limit and deadline, and a larger one fails. Defaults to 1 MiB.
+   */
+  maxTransferBytes?: number;
 }
 
 const PREFIX = '(async () => {';
+const MAX_TOOL_NAME_CHARS = 256;
+/** Latest time a seeded script may see: the largest valid `Date`. */
+const MAX_STARTED_AT = 8.64e15;
+
+/** Capture the built-ins before the guest runs. Copy only bounded diagnostic fields. */
+const BRIDGE = `(() => {
+  const stringify = JSON.stringify;
+  const slice = Function.prototype.call.bind(String.prototype.slice);
+  const describe = (error) => {
+    try {
+      const name = error?.name;
+      const stack = error?.stack;
+      return (typeof name === 'string' ? slice(name, 0, 32) : '') + '\\n' +
+        (typeof stack === 'string' ? slice(stack, 0, 2000) : '');
+    } catch {
+      return '';
+    }
+  };
+  return { json: stringify, describe };
+})()`;
 const PROMISE_PENDING = 0;
 const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug'];
 
@@ -95,33 +132,41 @@ function seededWasi(
   });
 }
 
-/** ` (line L:C)` from the first stack frame in the script, in the script's own numbering. */
-function where(stack: unknown): string {
-  if (typeof stack !== 'string') return '';
-  const frame = /script\.js:(\d+):(\d+)/.exec(stack);
-  if (frame === null) return '';
+/** Expose only fixed categories and positive, safe script coordinates. */
+function scriptDiagnostic(name: string, stack: string | undefined): string {
+  const category = [
+    'TypeError',
+    'RangeError',
+    'SyntaxError',
+    'ReferenceError',
+    'EvalError',
+    'URIError',
+    'InternalError',
+    'AggregateError',
+  ].includes(name)
+    ? name
+    : 'Error';
+  const frame = /script\.js:(\d+):(\d+)/.exec(stack?.slice(0, 2000) ?? '');
+  if (!frame) return category;
   const line = Number(frame[1]);
-  const column = Math.max(1, Number(frame[2]) - (line === 1 ? PREFIX.length : 0));
-  return ` (line ${line}:${column})`;
+  const column = Number(frame[2]);
+  if (!Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 1)
+    return category;
+  return `${category} (line ${line}:${Math.max(1, column - (line === 1 ? PREFIX.length : 0))})`;
 }
 
-function describe(error: unknown): string {
-  if (error instanceof Error) {
-    const name = error.name === 'JSException' ? 'Error' : error.name;
-    return `${name}: ${error.message}${where(error.stack)}`;
+function utf8Length(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
   }
-  if (typeof error === 'object' && error !== null) {
-    const e = error as { name?: unknown; message?: unknown; stack?: unknown };
-    return `${typeof e.name === 'string' ? e.name : 'Error'}: ${typeof e.message === 'string' ? e.message : JSON.stringify(error)}${where(e.stack)}`;
-  }
-  return String(error);
-}
-
-/** A value as JSON: what `JSON.stringify` keeps, with `undefined` as null. */
-function toJson(value: unknown): Json {
-  if (value === undefined) return null;
-  const text = JSON.stringify(value);
-  return text === undefined ? null : (JSON.parse(text) as Json);
+  return bytes;
 }
 
 /**
@@ -139,13 +184,19 @@ export class QuickJsEngine implements ScriptEngine {
   readonly memoryLimitBytes: number;
   readonly maxStackBytes: number;
   readonly maxPrints: number;
-  readonly #wasm: QuickJsEngineOptions['wasm'];
+  readonly maxTransferBytes: number;
+  readonly #maxScriptChars: number;
+  readonly #lifetime = new AbortController();
+  #wasm: QuickJsEngineOptions['wasm'] | undefined;
   #compiled: Promise<WebAssembly.Module> | undefined;
 
   constructor(options: QuickJsEngineOptions) {
     if (options?.wasm === undefined)
       throw new TypeError('wasm is required: the quickjs-wasi binary or a loader for it.');
     this.#wasm = options.wasm;
+    this.#maxScriptChars = requireInteger(options.maxScriptChars ?? 1_000_000, 'maxScriptChars', {
+      min: 1,
+    });
     this.memoryLimitBytes = requireInteger(
       options.memoryLimitBytes ?? 64 * 1024 * 1024,
       'memoryLimitBytes',
@@ -158,13 +209,31 @@ export class QuickJsEngine implements ScriptEngine {
       max: 8 * 1024 * 1024,
     });
     this.maxPrints = requireInteger(options.maxPrints ?? 10_000, 'maxPrints', { min: 1 });
+    this.maxTransferBytes = requireInteger(
+      options.maxTransferBytes ?? 1024 * 1024,
+      'maxTransferBytes',
+      { min: 1 },
+    );
   }
 
   async run(script: string, host: ScriptHost, options: ScriptRunOptions): Promise<Json> {
+    this.#lifetime.signal.throwIfAborted();
+    options.signal.throwIfAborted();
+    if (typeof script !== 'string') throw new TypeError('script must be a string.');
+    if (script.length > this.#maxScriptChars)
+      throw new RangeError('The script exceeds maxScriptChars.');
     const { deadline } = options;
     if (!Number.isFinite(deadline)) throw new RangeError('deadline must be finite.');
+    const { seed, startedAt } = options;
+    if (seed !== undefined && !Number.isSafeInteger(seed))
+      throw new RangeError('seed must be a safe integer.');
+    if (
+      startedAt !== undefined &&
+      !(Number.isFinite(startedAt) && startedAt >= 0 && startedAt <= MAX_STARTED_AT)
+    )
+      throw new RangeError(`startedAt must be finite, from 0 to ${MAX_STARTED_AT}.`);
     const finished = new AbortController();
-    const signal = AbortSignal.any([options.signal, finished.signal]);
+    const signal = AbortSignal.any([options.signal, finished.signal, this.#lifetime.signal]);
     const hostClock = options.clock ?? new SystemClock();
     const remaining = deadline - hostClock.now();
     // A synchronous VM cannot yield to advance a manual clock or service a timer.
@@ -189,13 +258,9 @@ export class QuickJsEngine implements ScriptEngine {
       const module = await Promise.race([this.#module(), ended]);
       checkActive();
       const clock: VirtualClock | undefined =
-        options.seed === undefined
+        seed === undefined
           ? undefined
-          : {
-              creating: true,
-              startedAt: options.startedAt ?? options.seed >>> 0,
-              seed: options.seed >>> 0,
-            };
+          : { creating: true, startedAt: startedAt ?? seed >>> 0, seed: seed >>> 0 };
       const creating = QuickJS.create({
         wasm: module,
         memoryLimit: this.memoryLimitBytes,
@@ -237,6 +302,42 @@ export class QuickJsEngine implements ScriptEngine {
       fail = reject;
     });
     broken.catch(() => undefined);
+    const max = this.maxTransferBytes;
+    const bridge = vm.evalCode(BRIDGE, 'bridge.js');
+    const jsonFn = bridge.getProp('json');
+    const describeFn = bridge.getProp('describe');
+    bridge.dispose();
+
+    /** A string handle's text, refused past `limit` UTF-8 bytes before it is copied out. */
+    const readText = (handle: JSValueHandle, limit: number, what: string): string => {
+      if (!handle.isString) throw new ScriptError(`${what} is not a string.`);
+      const length = handle.getProp('length').consume((h) => h.toNumber());
+      if (!(length <= limit)) throw new ScriptError(`${what} is larger than ${limit} bytes.`);
+      const text = handle.toString();
+      if (utf8Length(text) > limit) throw new ScriptError(`${what} is larger than ${limit} bytes.`);
+      return text;
+    };
+    /**
+     * A script value as JSON, serialized inside the VM, or `undefined` where `JSON.stringify`
+     * gives none. Never expands a script value on the host.
+     */
+    const transfer = (handle: JSValueHandle, what: string): Json | undefined =>
+      vm.callFunction(jsonFn, vm.undefined, handle).consume((text) => {
+        if (text.isUndefined) return undefined;
+        return JSON.parse(readText(text, max, what)) as Json;
+      });
+    const describeThrown = (handle: JSValueHandle): string => {
+      try {
+        const text = vm
+          .callFunction(describeFn, vm.undefined, handle)
+          .consume((h) => readText(h, 8192, 'The diagnostic'));
+        const split = text.indexOf('\n');
+        return scriptDiagnostic(text.slice(0, split), text.slice(split + 1));
+      } catch {
+        checkActive();
+        return 'Error';
+      }
+    };
 
     /** Runs pending jobs; a script still pending with nothing in flight can never finish. */
     const drain = (): void => {
@@ -260,16 +361,29 @@ export class QuickJsEngine implements ScriptEngine {
             inFlight--;
             if (!alive) return;
             checkActive();
-            vm.hostToHandle(toJson(value)).consume((handle) => promise.resolve(handle));
+            let text: string | undefined;
+            try {
+              text = JSON.stringify(value);
+            } catch (cause) {
+              throw new ScriptError('The tool result could not be serialized.', { cause });
+            }
+            if (text !== undefined && utf8Length(text) > max) {
+              vm.newError(`The tool result is larger than ${max} bytes.`).consume((handle) =>
+                promise.reject(handle),
+              );
+            } else {
+              const result = text === undefined ? null : (JSON.parse(text) as Json);
+              vm.hostToHandle(result).consume((handle) => promise.resolve(handle));
+            }
             drain();
           },
           (error: unknown) => {
             inFlight--;
             if (!alive) return;
             checkActive();
-            vm.newError(error instanceof Error ? error.message : String(error)).consume((handle) =>
-              promise.reject(handle),
-            );
+            vm.newError(
+              error instanceof ScriptToolDenialError ? error.message : 'The tool call failed.',
+            ).consume((handle) => promise.reject(handle));
             drain();
           },
         )
@@ -278,7 +392,7 @@ export class QuickJsEngine implements ScriptEngine {
     };
     const callTool = (name: string, argument: JSValueHandle | undefined): JSValueHandle =>
       deferred(async () => {
-        const input = argument === undefined ? {} : toJson(vm.dump(argument));
+        const input = argument === undefined ? {} : (transfer(argument, 'The tool input') ?? null);
         checkActive();
         return host.call(name, input, signal);
       });
@@ -286,14 +400,14 @@ export class QuickJsEngine implements ScriptEngine {
     let prints = 0;
     const print = (values: readonly JSValueHandle[]): JSValueHandle => {
       if (++prints > this.maxPrints)
-        throw new Error(`The script printed more than ${this.maxPrints} times.`);
-      const dumped = values.map((v) => vm.dump(v));
+        throw new ScriptError(`The script printed more than ${this.maxPrints} times.`);
+      const parts = values.map((v) => transfer(v, 'A printed value'));
       const output =
-        dumped.length === 1
-          ? dumped[0]
-          : dumped.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' ');
+        parts.length === 1
+          ? parts[0]
+          : parts.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' ');
       checkActive();
-      host.print(output);
+      safeCall(() => host.print(output), []);
       return vm.undefined;
     };
 
@@ -309,9 +423,8 @@ export class QuickJsEngine implements ScriptEngine {
       vm.setProp(vm.global, 'tools', tools);
       tools.dispose();
       const call = vm.newFunction('call', (name?: JSValueHandle, argument?: JSValueHandle) => {
-        const tool = name === undefined ? undefined : vm.dump(name);
-        if (typeof tool !== 'string') throw new Error('call(name, input) needs a tool name.');
-        return callTool(tool, argument);
+        if (name?.isString !== true) throw new ScriptError('call(name, input) needs a tool name.');
+        return callTool(readText(name, MAX_TOOL_NAME_CHARS, 'The tool name'), argument);
       });
       vm.setProp(vm.global, 'call', call);
       call.dispose();
@@ -327,28 +440,45 @@ export class QuickJsEngine implements ScriptEngine {
       running = promise;
       drain();
       const result = await Promise.race([vm.resolvePromise(promise), broken, ended]);
-      if ('error' in result)
-        throw new ScriptError(describe(result.error.consume((h) => vm.dump(h))));
-      return result.value.consume((h) => toJson(vm.dump(h)));
+      if ('error' in result) throw new ScriptError(result.error.consume(describeThrown));
+      return result.value.consume((h) => transfer(h, 'The return value') ?? null);
     } catch (error) {
       if (signal.aborted) throw signal.reason;
       if (error instanceof ScriptError) throw error;
-      if (expired()) throw new ScriptError('The script ran past its deadline.', { cause: error });
-      throw new ScriptError(describe(error), { cause: error });
+      if (expired()) throw new ScriptError('The script ran past its deadline.');
+      throw new ScriptError(
+        error instanceof JSException ? scriptDiagnostic(error.name, error.stack) : 'Error',
+      );
     } finally {
       alive = false;
       running?.dispose();
+      jsonFn.dispose();
+      describeFn.dispose();
     }
+  }
+
+  close(): void {
+    this.#lifetime.abort(new TokenfoldError('closed', 'The script engine is closed.'));
+    this.#compiled = undefined;
+    this.#wasm = undefined;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   /** The binary, compiled once; a failed load is tried again by the next script. */
   #module(): Promise<WebAssembly.Module> {
     if (this.#compiled !== undefined) return this.#compiled;
-    const given = this.#wasm;
-    const loading = (async () => {
-      const source = typeof given === 'function' ? await given() : given;
+    this.#lifetime.signal.throwIfAborted();
+    const given = this.#wasm!;
+    const signal = this.#lifetime.signal;
+    const loading = Promise.resolve().then(async () => {
+      signal.throwIfAborted();
+      const source = typeof given === 'function' ? await given(signal) : given;
+      signal.throwIfAborted();
       return source instanceof WebAssembly.Module ? source : WebAssembly.compile(source);
-    })();
+    });
     loading.catch(() => {
       if (this.#compiled === loading) this.#compiled = undefined;
     });

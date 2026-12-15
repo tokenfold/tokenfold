@@ -24,4 +24,13 @@ export class MemoryPromptLock {
     signal.throwIfAborted();
     if (this.#pending === name) this.#pending = undefined;
   }
+
+  /** Rejects waiting and later runs with `TokenfoldError` (`closed`). Running work finishes. */
+  close(): void {
+    this.#lock.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
 }

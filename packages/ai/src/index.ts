@@ -2,27 +2,21 @@ export {
   BaseModel,
   type BaseModelOptions,
   checkBaseUrl,
+  checkCredential,
   type ProviderRequest,
   parseRetryAfter,
 } from './base-model.ts';
 export { wireCallId } from './call-ids.ts';
 export { complete, cost } from './conversation.ts';
-export {
-  FallbackModel,
-  RetryingModel,
-  type RetryOptions,
-  TimeoutModel,
-  type TimeoutOptions,
-} from './decorators.ts';
-export {
-  AuthenticationError,
-  ContextOverflowError,
-  InvalidResponseError,
-  ModelTimeoutError,
-  ProviderError,
-  type ProviderErrorOptions,
-  RateLimitError,
-} from './errors.ts';
+export { FallbackModel } from './decorators/fallback-model.ts';
+export { RetryingModel, type RetryOptions } from './decorators/retrying-model.ts';
+export { TimeoutModel, type TimeoutOptions } from './decorators/timeout-model.ts';
+export { AuthenticationError } from './errors/authentication-error.ts';
+export { ContextOverflowError } from './errors/context-overflow-error.ts';
+export { InvalidResponseError } from './errors/invalid-response-error.ts';
+export { ModelTimeoutError } from './errors/model-timeout-error.ts';
+export { ProviderError, type ProviderErrorOptions } from './errors/provider-error.ts';
+export { RateLimitError } from './errors/rate-limit-error.ts';
 export {
   forModel,
   messageText,

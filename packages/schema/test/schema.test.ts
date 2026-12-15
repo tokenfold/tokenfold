@@ -558,3 +558,120 @@ it('ignores keywords belonging only to another draft when inspecting schema shap
   assert.ok(draft7.compile({ type: 'string', prefixItems: [123], unevaluatedItems: 0 }).is('ok'));
   assert.ok(compiler.compile({ type: 'string', additionalItems: 'annotation' }).is('ok'));
 });
+
+it('uses the format checks validated at construction for every compile', () => {
+  const formats = { custom: (text: string): boolean => text === 'valid' };
+  const compiler = new SchemaCompiler({ formats });
+  formats.custom = () => true;
+  const validator = compiler.compile({ type: 'string', format: 'custom' });
+  assert.equal(validator.is('invalid'), false);
+  assert.equal(validator.is('valid'), true);
+});
+
+it('retains the registered reference document as it was validated', () => {
+  const uri = 'https://example.test/limit';
+  const document = { properties: { count: { maximum: 3 } } };
+  const compiler = new SchemaCompiler({ documents: { [uri]: document } });
+  document.properties.count.maximum = 9;
+  const validator = compiler.compile({ $ref: uri });
+  assert.equal(validator.is({ count: 5 }), false);
+  assert.equal(validator.is({ count: 3 }), true);
+});
+
+it('keeps validation and diagnostics tied to the same schema snapshot', () => {
+  const schema = { properties: { count: { maximum: 3 } } };
+  const validator = new SchemaCompiler().compile(schema);
+  schema.properties.count.maximum = 8;
+  const published = validator.schema as typeof schema;
+  published.properties.count.maximum = 12;
+  const result = validator.validate({ count: 5 });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.issues[0]?.keyword, 'maximum');
+  assert.deepEqual(validator.schema, { properties: { count: { maximum: 3 } } });
+});
+
+it('bounds root snapshots by compact JSON bytes and stops before later properties', () => {
+  const root = { enum: ['é', '"', '\n', '😀'] };
+  const bytes = new TextEncoder().encode(JSON.stringify(root)).length;
+  assert.ok(new SchemaCompiler({ maxSchemaBytes: bytes }).compile(root).is('é'));
+  assert.throws(() => new SchemaCompiler({ maxSchemaBytes: bytes - 1 }).compile(root), SchemaError);
+  let reads = 0;
+  const oversized = {
+    title: 'a'.repeat(128),
+    get description() {
+      reads++;
+      return 'unused';
+    },
+  };
+  assert.throws(() => new SchemaCompiler({ maxSchemaBytes: 32 }).compile(oversized), SchemaError);
+  assert.equal(reads, 0);
+  assert.throws(() => new SchemaCompiler({ maxSchemaBytes: 0 }), RangeError);
+});
+
+it('budgets the entire registered document map, including URI keys', () => {
+  const documents = { 'urn:a': true, 'urn:b': false };
+  const bytes = JSON.stringify(documents).length;
+  assert.doesNotThrow(() => new SchemaCompiler({ documents, maxSchemaBytes: bytes }));
+  assert.throws(() => new SchemaCompiler({ documents, maxSchemaBytes: bytes - 1 }), SchemaError);
+});
+
+it('enforces the default snapshot budget and permits an explicit increase', () => {
+  const root = { description: 'x'.repeat(1_048_576) };
+  assert.throws(() => new SchemaCompiler().compile(root), /maxSchemaBytes/);
+  assert.ok(new SchemaCompiler({ maxSchemaBytes: 2_097_152 }).compile(root).is(null));
+});
+
+it('copies own JSON keys including __proto__ and reads each property once', () => {
+  let reads = 0;
+  const validator = compiler.compile({
+    const: {
+      get ['__proto__']() {
+        reads++;
+        return 'data';
+      },
+    },
+  });
+  assert.equal(reads, 1);
+  assert.ok(validator.is({ ['__proto__']: 'data' }));
+  assert.equal(validator.is({}), false);
+});
+
+it('reads compiler registries once when taking its snapshots', () => {
+  let formats = 0;
+  let documents = 0;
+  const compiler = new SchemaCompiler({
+    get formats() {
+      formats++;
+      return { custom: () => true };
+    },
+    get documents() {
+      documents++;
+      return { 'urn:example': true };
+    },
+  });
+  assert.ok(compiler.compile({ $ref: 'urn:example' }).is(0));
+  assert.deepEqual({ formats, documents }, { formats: 1, documents: 1 });
+});
+
+it('preserves the own JSON data of schema records with an inherited prototype', () => {
+  const attributes: Record<string, unknown> = Object.create({ ignored: true });
+  attributes.type = 'integer';
+  const validator = compiler.compile(attributes);
+  assert.deepEqual(validator.schema, { type: 'integer' });
+  assert.equal(validator.is('one'), false);
+});
+
+it('omits reference URI data from compiler and validator diagnostics', () => {
+  const marker = 'private-fixture-value';
+  const uri = `https://schemas.example/a?key=${marker}`;
+  const check = (error: unknown) => error instanceof SchemaError && !error.message.includes(marker);
+  assert.throws(() => new SchemaCompiler({ documents: { [uri]: { type: 1 } } }), check);
+  const withDoc = new SchemaCompiler({ documents: { [uri]: true } });
+  for (const suffix of ['/missing', '#missing', '#/missing', '#%XX']) {
+    assert.throws(() => withDoc.compile({ $ref: `${uri}${suffix}` }), check);
+  }
+  const validator = new SchemaCompiler({ unresolvedRefs: 'reject' }).compile({ $ref: uri });
+  const [issue] = validator.issues(null);
+  assert.equal(issue?.keyword, '$ref');
+  assert.equal(issue?.message.includes(marker), false);
+});

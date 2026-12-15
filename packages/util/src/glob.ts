@@ -5,14 +5,21 @@ export interface GlobOptions {
   ignoreCase?: boolean;
 }
 
+/** `**` followed by `/` at the start of a segment: zero or more whole directories. */
+const DIRS = Symbol('dirs');
+
+type Token = string | RegExp | typeof DIRS;
+
 /**
  * A compiled glob pattern. Supports `*` (any run of characters except `/`), `**` (any run of
- * characters including `/`) and `?` (one character except `/`). Every other character matches
- * itself. There are no character classes or braces, so a pattern never needs escaping.
+ * characters including `/`) and `?` (one character except `/`). A `**` that is a whole path
+ * segment followed by `/` matches zero or more whole directories: `**` then `/.env` matches `.env`
+ * and `a/b/.env`. Every other character matches itself. There are no character classes or
+ * braces, so a pattern never needs escaping. Matching takes time linear in the value's length.
  */
 export class Glob {
   readonly pattern: string;
-  readonly #tokens: (string | RegExp)[];
+  readonly #tokens: Token[];
 
   constructor(pattern: string, options: GlobOptions = {}) {
     if (typeof pattern !== 'string' || pattern.length === 0) {
@@ -22,46 +29,74 @@ export class Glob {
       throw new RangeError(`A glob pattern must be at most ${MAX_PATTERN_LENGTH} characters.`);
     }
     this.pattern = pattern;
-    this.#tokens = Array.from(pattern.matchAll(/\*+|[\s\S]/gu), ([char]) => {
-      if (char.startsWith('*')) return char.length > 1 ? '**' : '*';
-      if (!options.ignoreCase || char === '?') return char;
-      return new RegExp(`\\u{${char.codePointAt(0)!.toString(16)}}`, 'iu');
-    });
+    const tokens: Token[] = [];
+    for (const match of pattern.matchAll(/(?<=^|\/)\*{2,}\/|\*+|[\s\S]/gu)) {
+      const char = match[0];
+      if (char.endsWith('/') && char.length > 2) tokens.push(DIRS);
+      else if (char.startsWith('*')) tokens.push(char.length > 1 ? '**' : '*');
+      else if (!options.ignoreCase || char === '?') tokens.push(char);
+      else tokens.push(new RegExp(`\\u{${char.codePointAt(0)!.toString(16)}}`, 'iu'));
+    }
+    this.#tokens = tokens;
   }
 
   /** True when the whole value matches the pattern. */
   matches(value: string): boolean {
     const tokens = this.#tokens;
-    // matched[i] records whether the first i tokens match the input consumed so far.
-    // Carry the previous row's diagonal so every input character needs only one row.
-    const matched = new Uint8Array(tokens.length + 1);
-    matched[0] = 1;
-    if (tokens[0] === '*' || tokens[0] === '**') matched[1] = 1;
+    const n = tokens.length;
+    // An NFA simulation: at[i] means the first i tokens match the input read so far; inner[i]
+    // means a `**/` token at i has consumed part of a directory name and still needs its `/`.
+    let at = new Uint8Array(n + 1);
+    let next = new Uint8Array(n + 1);
+    let inner = new Uint8Array(n);
+    let nextInner = new Uint8Array(n);
+    at[0] = 1;
+    skipEmpty(tokens, at);
     for (const char of value) {
-      let previous = matched[0]!;
-      matched[0] = 0;
-      for (let i = 0; i < tokens.length; i++) {
+      next.fill(0);
+      nextInner.fill(0);
+      let alive = false;
+      for (let i = 0; i < n; i++) {
         const token = tokens[i]!;
-        const before = matched[i + 1]!;
-        if (token === '*' || token === '**') {
-          matched[i + 1] = matched[i]! || (token === '**' || char !== '/' ? before : 0);
-        } else if (previous) {
-          const accepts =
-            token instanceof RegExp
-              ? token.test(char)
-              : token === char || (token === '?' && char !== '/');
-          matched[i + 1] = accepts ? 1 : 0;
-        } else matched[i + 1] = 0;
-        previous = before;
+        if (token === DIRS) {
+          if (at[i] || inner[i]) {
+            nextInner[i] = 1;
+            alive = true;
+            if (char === '/') next[i + 1] = 1;
+          }
+        } else if (!at[i]) {
+          // Nothing to advance from this state.
+        } else if (token === '**' || (token === '*' && char !== '/')) {
+          next[i] = 1;
+          alive = true;
+        } else if (
+          token instanceof RegExp
+            ? token.test(char)
+            : token === char || (token === '?' && char !== '/')
+        ) {
+          next[i + 1] = 1;
+          alive = true;
+        }
       }
-      if (!matched.includes(1)) return false;
+      if (!alive) return false;
+      skipEmpty(tokens, next);
+      [at, next] = [next, at];
+      [inner, nextInner] = [nextInner, inner];
     }
-    return matched[tokens.length] === 1;
+    return at[n] === 1;
   }
 
   /** True when the pattern has no wildcards, so it can only match itself. */
   get literal(): boolean {
     return !/[*?]/.test(this.pattern);
+  }
+}
+
+/** Follows the tokens that can match nothing: `*`, `**` and a directory `**` segment. */
+function skipEmpty(tokens: readonly Token[], states: Uint8Array): void {
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (states[i] && (token === '*' || token === '**' || token === DIRS)) states[i + 1] = 1;
   }
 }
 

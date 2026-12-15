@@ -1,3 +1,4 @@
+import { type ConformanceCase, conformanceCases } from '@tokenfold/util/testing';
 // Test helpers: a script engine that runs functions, and conformance checks for `Workspace` and
 // `DurableStep`.
 
@@ -8,12 +9,15 @@ import {
   raceAbort,
   requireInteger,
   SystemClock,
+  TokenfoldError,
 } from '@tokenfold/util';
-import type { DurableStep, DurableTranscript, PromptLock } from './durable.ts';
-import { WorkspaceError } from './errors.ts';
+import type { DurableTranscript, PromptLock } from './durable-agent.ts';
+import type { DurableStep } from './durable-step.ts';
 import type { ScriptEngine, ScriptHost, ScriptRunOptions } from './script-engine.ts';
+import type { Shell } from './shell.ts';
 import type { WebSearchProvider } from './web-search.ts';
 import type { Workspace } from './workspace.ts';
+import { WorkspaceError } from './workspace-error.ts';
 
 /** A script for `FakeScriptEngine`: a function given the host, as a real script would be. */
 export type FakeScript = (host: ScriptHost, options: ScriptRunOptions) => Promise<Json>;
@@ -42,14 +46,15 @@ export class FakeScriptEngine implements ScriptEngine {
     options.signal.throwIfAborted();
     const clock = options.clock ?? this.#clock;
     const remaining = options.deadline - clock.now();
-    const overdue = new Error('The script ran past its deadline.');
+    const overdue = new TokenfoldError('script_timeout', 'The script ran past its deadline.');
     if (!Number.isFinite(remaining) || remaining <= 0) throw overdue;
     if (this.runs.length >= this.#maxRuns) this.runs.shift();
     this.runs.push({ script, options });
     const fn = this.#scripts.get(script);
     if (fn === undefined)
-      throw new Error(
-        `SyntaxError: FakeScriptEngine has no script ${JSON.stringify(script.slice(0, 40))}.`,
+      throw new TokenfoldError(
+        'unknown_script',
+        'SyntaxError: FakeScriptEngine has no matching script.',
       );
     const lifetime = new AbortController();
     const signal = AbortSignal.any([options.signal, lifetime.signal]);
@@ -81,18 +86,20 @@ export class FakeScriptEngine implements ScriptEngine {
 }
 
 /** One conformance check: throws when an implementation breaks its contract. */
-export interface ConformanceCase {
-  readonly name: string;
-  run(): Promise<void>;
-}
+export type { ConformanceCase } from '@tokenfold/util/testing';
 
 /**
  * Supply a script that returns [virtual start time, a seeded random number], and one that
  * awaits host.call("wait", {}). Engines may use any script language.
+ *
+ * `busy`, when given, is a script that prints once and then computes forever without yielding,
+ * such as `print(1); while (true) {}`. It checks that the engine interrupts running code at its
+ * deadline and when the signal aborts. Leave it out only for an engine that never runs code
+ * synchronously, such as `FakeScriptEngine`.
  */
 export function scriptEngineConformance(
-  create: () => ScriptEngine | Promise<ScriptEngine>,
-  scripts: { replay: string; wait: string },
+  create: (signal?: AbortSignal) => ScriptEngine | Promise<ScriptEngine>,
+  scripts: { replay: string; wait: string; busy?: string },
 ): ConformanceCase[] {
   const host: ScriptHost = {
     tools: ['wait'],
@@ -101,13 +108,13 @@ export function scriptEngineConformance(
       throw new Error('Unexpected tool call.');
     },
   };
-  return [
+  return conformanceCases([
     {
       name: 'replays time and randomness with a seed',
-      async run() {
-        const engine = await create();
+      async run(signal) {
+        const engine = await create(signal);
         const clock = new ManualClock();
-        const options = { clock, deadline: 10_000, signal: new AbortController().signal, seed: 42 };
+        const options = { clock, deadline: 10_000, signal, seed: 42 };
         const first = await engine.run(scripts.replay, host, options);
         const again = await engine.run(scripts.replay, host, options);
         if (
@@ -118,20 +125,26 @@ export function scriptEngineConformance(
           !Number.isFinite(first[1]) ||
           JSON.stringify(first) !== JSON.stringify(again)
         )
-          throw new Error('Seeded runs must reproduce the virtual time and random value.');
+          throw new TokenfoldError(
+            'conformance_failed',
+            'Seeded runs must reproduce the virtual time and random value.',
+          );
       },
     },
     ...(['abort', 'deadline'] as const).map((stop) => ({
       name: `stops a pending tool call on ${stop}`,
-      async run(): Promise<void> {
-        const engine = await create();
+      async run(signal: AbortSignal): Promise<void> {
+        const engine = await create(signal);
         const clock = new ManualClock();
         const controller = new AbortController();
         const entered = Promise.withResolvers<AbortSignal>();
         const release = Promise.withResolvers<Json>();
         const watchdog = new AbortController();
         const timeout = new SystemClock().sleep(5_000, watchdog.signal).then(() => {
-          throw new Error('ScriptEngine conformance case timed out.');
+          throw new TokenfoldError(
+            'conformance_failed',
+            'ScriptEngine conformance case timed out.',
+          );
         });
         try {
           const work = engine.run(
@@ -143,7 +156,7 @@ export function scriptEngineConformance(
                 return release.promise;
               },
             },
-            { clock, deadline: 10_000, signal: controller.signal },
+            { clock, deadline: 10_000, signal: AbortSignal.any([signal, controller.signal]) },
           );
           const settled = work.then(
             () => ({ ok: true as const }),
@@ -153,7 +166,10 @@ export function scriptEngineConformance(
             entered.promise,
             timeout,
             settled.then(() => {
-              throw new Error('Script ended before its pending tool call could be stopped.');
+              throw new TokenfoldError(
+                'conformance_failed',
+                'Script ended before its pending tool call could be stopped.',
+              );
             }),
           ]);
           if (stop === 'abort') controller.abort();
@@ -164,7 +180,10 @@ export function scriptEngineConformance(
             !callSignal.aborted ||
             (stop === 'abort' && result.error !== controller.signal.reason)
           )
-            throw new Error(`Engine must reject and cancel pending host calls on ${stop}.`);
+            throw new TokenfoldError(
+              'conformance_failed',
+              `Engine must reject and cancel pending host calls on ${stop}.`,
+            );
         } finally {
           watchdog.abort();
           controller.abort();
@@ -172,19 +191,60 @@ export function scriptEngineConformance(
         }
       },
     })),
-  ];
+    ...(scripts.busy === undefined
+      ? []
+      : (['abort', 'deadline'] as const).map((stop) => ({
+          name: `interrupts a busy script on ${stop}`,
+          async run(signal: AbortSignal): Promise<void> {
+            const busy = scripts.busy!;
+            const engine = await create(signal);
+            const controller = new AbortController();
+            const reason = new Error('busy script cancelled');
+            const started = performance.now();
+            let outcome: { ok: true } | { ok: false; error: unknown };
+            try {
+              await engine.run(
+                busy,
+                {
+                  ...host,
+                  print: () => {
+                    if (stop === 'abort') controller.abort(reason);
+                  },
+                },
+                {
+                  deadline: Date.now() + (stop === 'abort' ? 60_000 : 100),
+                  signal: AbortSignal.any([signal, controller.signal]),
+                },
+              );
+              outcome = { ok: true };
+            } catch (error) {
+              outcome = { ok: false, error };
+            }
+            const elapsed = performance.now() - started;
+            if (outcome.ok || (stop === 'abort' && outcome.error !== reason))
+              throw new TokenfoldError(
+                'conformance_failed',
+                `Engine must reject a busy script on ${stop}.`,
+              );
+            if (elapsed > 5_000)
+              throw new TokenfoldError(
+                'conformance_failed',
+                `Engine took ${Math.round(elapsed)} ms to stop a busy script.`,
+              );
+          },
+        }))),
+  ]);
 }
 
 /** Checks prompt deduplication and tool-result ordering on a fresh durable transcript. */
 export function durableTranscriptConformance(
-  create: () => DurableTranscript | Promise<DurableTranscript>,
+  create: (signal?: AbortSignal) => DurableTranscript | Promise<DurableTranscript>,
 ): ConformanceCase[] {
-  return [
+  return conformanceCases([
     {
       name: 'closes unanswered calls only when appending a new prompt',
-      async run() {
-        const store = await create();
-        const signal = new AbortController().signal;
+      async run(signal) {
+        const store = await create(signal);
         const first = { role: 'user', content: [{ type: 'text', text: 'first' }] } as const;
         const next = { role: 'user', content: [{ type: 'text', text: 'next' }] } as const;
         await store.appendOnce('first', first, signal);
@@ -206,7 +266,7 @@ export function durableTranscriptConformance(
         );
         await store.appendOnce('first', first, signal);
         if ((await store.read(signal)).length !== 3)
-          throw new Error('A retry changed its unfinished turn.');
+          throw new TokenfoldError('conformance_failed', 'A retry changed its unfinished turn.');
         await store.appendOnce('next', next, signal);
         await store.appendOnce('next', next, signal);
         const messages = await store.read(signal);
@@ -218,22 +278,24 @@ export function durableTranscriptConformance(
           result.callId !== 'pending' ||
           result.isError !== true
         )
-          throw new Error('A new prompt must follow a result for every outstanding tool call.');
+          throw new TokenfoldError(
+            'conformance_failed',
+            'A new prompt must follow a result for every outstanding tool call.',
+          );
       },
     },
-  ];
+  ]);
 }
 
 /** Checks retry ownership and acknowledgement ordering on a fresh transcript lock. */
 export function promptLockConformance(
-  create: () => PromptLock | Promise<PromptLock>,
+  create: (signal?: AbortSignal) => PromptLock | Promise<PromptLock>,
 ): ConformanceCase[] {
-  return [
+  return conformanceCases([
     {
       name: 'retains an interrupted prompt until its matching completion',
-      async run() {
-        const lock = await create();
-        const signal = new AbortController().signal;
+      async run(signal) {
+        const lock = await create(signal);
         const interrupted = new Error('interrupted');
         try {
           await lock.run(
@@ -243,7 +305,10 @@ export function promptLockConformance(
             },
             signal,
           );
-          throw new Error('The lock must propagate callback failure.');
+          throw new TokenfoldError(
+            'conformance_failed',
+            'The lock must propagate callback failure.',
+          );
         } catch (error) {
           if (error !== interrupted) throw error;
         }
@@ -261,23 +326,31 @@ export function promptLockConformance(
             () => false,
             () => true,
           );
-        if (!refused || entered) throw new Error('A different prompt entered before recovery.');
+        if (!refused || entered)
+          throw new TokenfoldError(
+            'conformance_failed',
+            'A different prompt entered before recovery.',
+          );
         await lock.run('first', async () => undefined, signal);
         await lock.complete('first', signal);
         const value = await lock.run('second', async () => 2, signal);
-        if (value !== 2) throw new Error('The next prompt must run after completion.');
+        if (value !== 2)
+          throw new TokenfoldError(
+            'conformance_failed',
+            'The next prompt must run after completion.',
+          );
         await lock.complete('second', signal);
       },
     },
-  ];
+  ]);
 }
 
 /** Checks every `Workspace` should pass. `create` returns an empty workspace with room for at least 100 files and 1 MiB. */
 export function workspaceConformance(
-  create: () => Workspace | Promise<Workspace>,
+  create: (signal?: AbortSignal) => Workspace | Promise<Workspace>,
 ): ConformanceCase[] {
   const fail = (message: string): never => {
-    throw new Error(`Workspace contract: ${message}`);
+    throw new TokenfoldError('conformance_failed', `Workspace contract: ${message}`);
   };
   const rejectsWith = async (work: Promise<unknown>, code: string, what: string): Promise<void> => {
     try {
@@ -290,88 +363,117 @@ export function workspaceConformance(
     }
     fail(`${what} must fail with ${code}`);
   };
-  return [
+  return conformanceCases([
     {
       name: 'writes and reads text and bytes',
-      async run() {
-        const ws = await create();
-        await ws.write('a/b.txt', 'héllo');
-        if ((await ws.read('a/b.txt')) !== 'héllo') fail('text must round-trip');
-        await ws.write('bin', new Uint8Array([0, 255]));
-        const bytes = await ws.readBytes('bin');
+      async run(signal) {
+        const ws = await create(signal);
+        await ws.write('a/b.txt', 'héllo', { signal });
+        if ((await ws.read('a/b.txt', { signal })) !== 'héllo') fail('text must round-trip');
+        await ws.write('bin', new Uint8Array([0, 255]), { signal });
+        const bytes = await ws.readBytes('bin', { signal });
         if (bytes.length !== 2 || bytes[1] !== 255) fail('bytes must round-trip');
       },
     },
     {
       name: 'normalizes paths and refuses escapes',
-      async run() {
-        const ws = await create();
-        await ws.write('./x//y.txt', '1');
-        if ((await ws.read('x/y.txt')) !== '1') fail('equivalent paths must name the same file');
-        await rejectsWith(ws.read('../etc/passwd'), 'invalid_path', 'a .. path');
-        await rejectsWith(ws.write('/abs', 'x'), 'invalid_path', 'an absolute path');
-        await rejectsWith(ws.write('a\u0000b', 'x'), 'invalid_path', 'a path with NUL');
+      async run(signal) {
+        const ws = await create(signal);
+        await ws.write('./x//y.txt', '1', { signal });
+        if ((await ws.read('x/y.txt', { signal })) !== '1')
+          fail('equivalent paths must name the same file');
+        await rejectsWith(ws.read('../etc/passwd', { signal }), 'invalid_path', 'a .. path');
+        await rejectsWith(ws.write('/abs', 'x', { signal }), 'invalid_path', 'an absolute path');
+        await rejectsWith(ws.write('a\u0000b', 'x', { signal }), 'invalid_path', 'a path with NUL');
       },
     },
     {
       name: 'enforces expected versions',
-      async run() {
-        const ws = await create();
-        const { version } = await ws.write('f', 'one');
+      async run(signal) {
+        const ws = await create(signal);
+        const { version } = await ws.write('f', 'one', { signal });
         await rejectsWith(
-          ws.write('f', 'x', { expectedVersion: null }),
+          ws.write('f', 'x', { signal, expectedVersion: null }),
           'conflict',
           'creating an existing file',
         );
-        await ws.write('f', 'two', { expectedVersion: version });
+        await ws.write('f', 'two', { signal, expectedVersion: version });
         await rejectsWith(
-          ws.write('f', 'three', { expectedVersion: version }),
+          ws.write('f', 'three', { signal, expectedVersion: version }),
           'conflict',
           'writing a stale version',
         );
-        const stat = await ws.stat('f');
+        const stat = await ws.stat('f', signal);
         if (stat?.type !== 'file' || stat.version === version)
           fail('a write must change the version');
       },
     },
     {
       name: 'lists, stats, removes and renames',
-      async run() {
-        const ws = await create();
-        await ws.write('d/one', '1');
-        await ws.write('d/sub/two', '22');
-        const top = (await ws.list('d')).map((e) => `${e.type}:${e.path}`).sort();
+      async run(signal) {
+        const ws = await create(signal);
+        await ws.write('d/one', '1', { signal });
+        await ws.write('d/sub/two', '22', { signal });
+        const top = (await ws.list('d', { signal })).map((e) => `${e.type}:${e.path}`).sort();
         if (JSON.stringify(top) !== JSON.stringify(['dir:d/sub', 'file:d/one']))
           fail(`list must show direct children, got ${top}`);
-        const all = (await ws.list('', { recursive: true }))
+        const all = (await ws.list('', { signal, recursive: true }))
           .filter((e) => e.type === 'file')
           .map((e) => e.path)
           .sort();
         if (JSON.stringify(all) !== JSON.stringify(['d/one', 'd/sub/two']))
           fail('a recursive list must show every file');
-        if ((await ws.stat('d'))?.type !== 'dir')
+        if ((await ws.stat('d', signal))?.type !== 'dir')
           fail('a directory with files must stat as a directory');
-        if ((await ws.stat('missing')) !== null) fail('a missing path must stat as null');
-        await ws.rename('d/one', 'e/one');
-        if ((await ws.read('e/one')) !== '1' || (await ws.stat('d/one')) !== null)
+        if ((await ws.stat('missing', signal)) !== null) fail('a missing path must stat as null');
+        await ws.rename('d/one', 'e/one', signal);
+        if (
+          (await ws.read('e/one', { signal })) !== '1' ||
+          (await ws.stat('d/one', signal)) !== null
+        )
           fail('rename must move the file');
-        await ws.remove('d');
-        if ((await ws.stat('d/sub/two')) !== null)
+        await ws.remove('d', signal);
+        if ((await ws.stat('d/sub/two', signal)) !== null)
           fail('removing a directory must remove what is below it');
-        await rejectsWith(ws.remove('nothing'), 'not_found', 'removing a missing path');
+        await rejectsWith(ws.remove('nothing', signal), 'not_found', 'removing a missing path');
+      },
+    },
+    {
+      name: 'lists min(limit, total) entries',
+      async run(signal) {
+        const ws = await create(signal);
+        for (const path of ['a/1', 'a/2', 'a/sub/3', 'b', 'c/4'])
+          await ws.write(path, 'x', { signal });
+        const count = async (path: string, recursive: boolean): Promise<number> =>
+          (await ws.list(path, { signal, recursive })).length;
+        for (const [path, recursive] of [
+          ['', true],
+          ['', false],
+          ['a', true],
+        ] as const) {
+          const total = await count(path, recursive);
+          for (let limit = 1; limit <= total + 1; limit++) {
+            const entries = await ws.list(path, { signal, recursive, limit });
+            if (entries.length !== Math.min(limit, total))
+              fail(
+                `list(${JSON.stringify(path)}, { recursive: ${recursive}, limit: ${limit} }) must return ${Math.min(limit, total)} entries, got ${entries.length}`,
+              );
+          }
+        }
+        if ((await count('', true)) !== 8) fail('a recursive list must include every file and dir');
       },
     },
     {
       name: 'preserves files when stat, remove or rename is cancelled',
-      async run() {
-        const ws = await create();
-        const { version } = await ws.write('d/f', 'keep');
+      async run(signal) {
+        const ws = await create(signal);
+        const { version } = await ws.write('d/f', 'keep', { signal });
         const reason = new Error('cancelled');
-        const signal = AbortSignal.abort(reason);
+        const aborted = AbortSignal.abort(reason);
         for (const operation of [
-          () => ws.stat('d/f', signal),
-          () => ws.rename('d/f', 'moved', signal),
-          () => ws.remove('d', signal),
+          () => ws.stat('d/f', aborted),
+          () => ws.rename('d/f', 'moved', aborted),
+          () => ws.remove('d', aborted),
         ]) {
           try {
             await operation();
@@ -382,23 +484,27 @@ export function workspaceConformance(
           fail('a cancelled operation must reject with the signal reason');
         }
         if (
-          (await ws.stat('d/f'))?.version !== version ||
-          (await ws.read('d/f')) !== 'keep' ||
-          (await ws.stat('moved')) !== null
+          (await ws.stat('d/f', signal))?.version !== version ||
+          (await ws.read('d/f', { signal })) !== 'keep' ||
+          (await ws.stat('moved', signal)) !== null
         )
           fail('cancelled operations must preserve the original path, version and contents');
       },
     },
     {
       name: 'bounds reads',
-      async run() {
-        const ws = await create();
-        await ws.write('big', 'x'.repeat(100));
-        await rejectsWith(ws.read('big', { maxBytes: 10 }), 'too_large', 'reading past maxBytes');
-        await rejectsWith(ws.read('nope'), 'not_found', 'reading a missing file');
+      async run(signal) {
+        const ws = await create(signal);
+        await ws.write('big', 'x'.repeat(100), { signal });
+        await rejectsWith(
+          ws.read('big', { signal, maxBytes: 10 }),
+          'too_large',
+          'reading past maxBytes',
+        );
+        await rejectsWith(ws.read('nope', { signal }), 'not_found', 'reading a missing file');
       },
     },
-  ];
+  ]);
 }
 
 /** A durable run as `durableStepConformance` drives it. */
@@ -409,9 +515,9 @@ export interface DurableStepSubject {
    * A step for the same run after a simulated crash and restart: it keeps what was recorded and
    * nothing else. Each call restarts from the step returned last.
    */
-  restart(): DurableStep | Promise<DurableStep>;
+  restart(signal?: AbortSignal): DurableStep | Promise<DurableStep>;
   /** Delivers an event to the run, as the engine's own event API would. */
-  send(type: string, payload: Json): void | Promise<void>;
+  send(type: string, payload: Json, signal?: AbortSignal): void | Promise<void>;
 }
 
 /**
@@ -419,10 +525,10 @@ export interface DurableStepSubject {
  * use short real timeouts (tens of milliseconds) and never wait on a sleep in the future.
  */
 export function durableStepConformance(
-  create: () => DurableStepSubject | Promise<DurableStepSubject>,
+  create: (signal?: AbortSignal) => DurableStepSubject | Promise<DurableStepSubject>,
 ): ConformanceCase[] {
   const fail = (message: string): never => {
-    throw new Error(`DurableStep contract: ${message}`);
+    throw new TokenfoldError('conformance_failed', `DurableStep contract: ${message}`);
   };
   const rejects = async (work: Promise<unknown>, what: string): Promise<void> => {
     try {
@@ -442,18 +548,22 @@ export function durableStepConformance(
       },
     };
   };
-  return [
+  return conformanceCases([
     {
       name: 'runs a step once and returns its recorded result after a restart',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         const runs = counter();
-        const first = await subject.step.do('charge', runs.fn({ id: 'ch_1', amount: 5 }));
+        const first = await subject.step.do('charge', runs.fn({ id: 'ch_1', amount: 5 }), {
+          signal,
+        });
         if (JSON.stringify(first) !== '{"id":"ch_1","amount":5}') fail('do must return the result');
-        const again = await subject.step.do('charge', runs.fn({ id: 'ch_2', amount: 9 }));
+        const again = await subject.step.do('charge', runs.fn({ id: 'ch_2', amount: 9 }), {
+          signal,
+        });
         if ((again as { id: string }).id !== 'ch_1') fail('a completed step must not run again');
-        const replay = await subject.restart();
-        const replayed = await replay.do('charge', runs.fn({ id: 'ch_3', amount: 1 }));
+        const replay = await subject.restart(signal);
+        const replayed = await replay.do('charge', runs.fn({ id: 'ch_3', amount: 1 }), { signal });
         if ((replayed as { id: string }).id !== 'ch_1')
           fail('a completed step must return its recorded result after a restart');
         if (runs.count() !== 1) fail(`the step ran ${runs.count()} times, not once`);
@@ -461,53 +571,58 @@ export function durableStepConformance(
     },
     {
       name: 'keeps steps with different names apart',
-      async run() {
-        const subject = await create();
-        const a = await subject.step.do('a', async () => 'A');
-        const b = await subject.step.do('b', async () => 'B');
+      async run(signal) {
+        const subject = await create(signal);
+        const a = await subject.step.do('a', async () => 'A', { signal });
+        const b = await subject.step.do('b', async () => 'B', { signal });
         if (a !== 'A' || b !== 'B') fail('each name must record its own result');
       },
     },
     {
       name: 'records null results',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         const runs = counter();
-        await subject.step.do('nothing', runs.fn(null));
-        const replay = await subject.restart();
-        if ((await replay.do('nothing', runs.fn(null))) !== null) fail('null must round-trip');
+        await subject.step.do('nothing', runs.fn(null), { signal });
+        const replay = await subject.restart(signal);
+        if ((await replay.do('nothing', runs.fn(null), { signal })) !== null)
+          fail('null must round-trip');
         if (runs.count() !== 1) fail('a step that returned null must count as completed');
       },
     },
     {
       name: 'returns copies, so changing a result does not change the record',
-      async run() {
-        const subject = await create();
-        const value = (await subject.step.do('list', async () => [1, 2])) as number[];
+      async run(signal) {
+        const subject = await create(signal);
+        const value = (await subject.step.do('list', async () => [1, 2], { signal })) as number[];
         value.push(3);
-        const again = (await subject.step.do('list', async () => [9])) as number[];
+        const again = (await subject.step.do('list', async () => [9], { signal })) as number[];
         if (again.length !== 2) fail('the recorded result must not share memory with the caller');
       },
     },
     {
       name: 'does not record a step that failed, so it runs again after a restart',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         await rejects(
-          subject.step.do('flaky', async () => {
-            throw new Error('down');
-          }),
+          subject.step.do(
+            'flaky',
+            async () => {
+              throw new Error('down');
+            },
+            { signal },
+          ),
           'a step whose function throws',
         );
-        const replay = await subject.restart();
-        if ((await replay.do('flaky', async () => 'up')) !== 'up')
+        const replay = await subject.restart(signal);
+        if ((await replay.do('flaky', async () => 'up', { signal })) !== 'up')
           fail('a failed step must run again');
       },
     },
     {
       name: 'retries with increasing attempt numbers, starting at 1',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         const attempts: number[] = [];
         const value = await subject.step.do(
           'retry',
@@ -516,7 +631,7 @@ export function durableStepConformance(
             if (attempt < 3) throw new Error(`attempt ${attempt} failed`);
             return 'ok';
           },
-          { retries: { limit: 2, delayMs: 1 } },
+          { retries: { limit: 2, delayMs: 1 }, signal },
         );
         if (value !== 'ok') fail('a retried step must return the successful result');
         if (attempts.join(',') !== '1,2,3')
@@ -527,7 +642,7 @@ export function durableStepConformance(
             async () => {
               throw new Error('always');
             },
-            { retries: { limit: 1, delayMs: 1 } },
+            { retries: { limit: 1, delayMs: 1 }, signal },
           ),
           'a step that fails past its retry limit',
         );
@@ -535,41 +650,52 @@ export function durableStepConformance(
     },
     {
       name: 'fails an attempt that runs past timeoutMs',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         await rejects(
-          subject.step.do('hang', () => new Promise<Json>(() => undefined), { timeoutMs: 20 }),
+          subject.step.do('hang', () => new Promise<Json>(() => undefined), {
+            timeoutMs: 20,
+            signal,
+          }),
           'an attempt past its timeout',
         );
       },
     },
     {
       name: 'returns from sleepUntil a time already past, once',
-      async run() {
-        const subject = await create();
-        await subject.step.sleepUntil('nap', 0);
-        const replay = await subject.restart();
-        await replay.sleepUntil('nap', 0);
+      async run(signal) {
+        const subject = await create(signal);
+        await subject.step.sleepUntil('nap', 0, signal);
+        const replay = await subject.restart(signal);
+        await replay.sleepUntil('nap', 0, signal);
       },
     },
     {
       name: 'delivers an event sent before or after the wait, and records it',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         const waiting = subject.step.waitForEvent<Json>('approval', {
           type: 'approved',
           timeoutMs: 5_000,
+          signal,
         });
-        await subject.send('approved', { by: 'ada' });
+        await subject.send('approved', { by: 'ada' }, signal);
         if (((await waiting) as { by: string }).by !== 'ada')
           fail('the waiting step must get the event');
-        await subject.send('early', 1);
-        if ((await subject.step.waitForEvent('later', { type: 'early', timeoutMs: 5_000 })) !== 1)
+        await subject.send('early', 1, signal);
+        if (
+          (await subject.step.waitForEvent('later', {
+            type: 'early',
+            timeoutMs: 5_000,
+            signal,
+          })) !== 1
+        )
           fail('an event sent before the wait must be kept for it');
-        const replay = await subject.restart();
+        const replay = await subject.restart(signal);
         const replayed = await replay.waitForEvent<Json>('approval', {
           type: 'approved',
           timeoutMs: 20,
+          signal,
         });
         if ((replayed as { by: string }).by !== 'ada')
           fail('a received event must be returned after a restart without waiting');
@@ -577,70 +703,162 @@ export function durableStepConformance(
     },
     {
       name: 'delivers the next event to a live waiter after a timeout',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         await rejects(
-          subject.step.waitForEvent('expired', { type: 'ready', timeoutMs: 10 }),
+          subject.step.waitForEvent('expired', { type: 'ready', timeoutMs: 10, signal }),
           'an expired wait',
         );
-        const live = subject.step.waitForEvent('live', { type: 'ready', timeoutMs: 2_000 });
-        await subject.send('ready', 42);
+        const live = subject.step.waitForEvent('live', { type: 'ready', timeoutMs: 2_000, signal });
+        await subject.send('ready', 42, signal);
         if ((await live) !== 42) fail('the expired waiter must not consume the event');
       },
     },
     {
       name: 'fails a wait for an event that never comes',
-      async run() {
-        const subject = await create();
+      async run(signal) {
+        const subject = await create(signal);
         await rejects(
-          subject.step.waitForEvent('never', { type: 'nothing', timeoutMs: 20 }),
+          subject.step.waitForEvent('never', { type: 'nothing', timeoutMs: 20, signal }),
           'a wait past its timeout',
         );
       },
     },
-  ];
+    {
+      name: 'rejects a cancelled step with the signal reason and runs it again later',
+      async run(signal) {
+        const subject = await create(signal);
+        const controller = new AbortController();
+        const reason = new Error('cancelled');
+        let seen: AbortSignal | undefined;
+        const work = subject.step.do(
+          'cancel',
+          ({ signal: active }) => {
+            seen = active;
+            return new Promise<Json>((_resolve, reject) =>
+              active.addEventListener('abort', () => reject(active.reason), { once: true }),
+            );
+          },
+          { signal: AbortSignal.any([signal, controller.signal]) },
+        );
+        controller.abort(reason);
+        try {
+          await work;
+          fail('a cancelled step must reject');
+        } catch (error) {
+          if (error !== reason) fail('a cancelled step must reject with the signal reason');
+        }
+        if (seen?.aborted !== true) fail('the callback signal must abort with the caller');
+        const wait = subject.step.waitForEvent('cancelled-wait', {
+          type: 'never',
+          timeoutMs: 5_000,
+          signal: AbortSignal.abort(reason),
+        });
+        try {
+          await wait;
+          fail('a cancelled wait must reject');
+        } catch (error) {
+          if (error !== reason) fail('a cancelled wait must reject with the signal reason');
+        }
+        const replay = await subject.restart(signal);
+        if ((await replay.do('cancel', async () => 'again', { signal })) !== 'again')
+          fail('a cancelled step must not be recorded');
+      },
+    },
+  ]);
 }
 
 /** The fixture query must match at least two entries in the supplied provider. */
 export function webSearchProviderConformance(
-  create: () => WebSearchProvider | Promise<WebSearchProvider>,
+  create: (signal?: AbortSignal) => WebSearchProvider | Promise<WebSearchProvider>,
   query: string,
 ): ConformanceCase[] {
-  return [
+  return conformanceCases([
     {
       name: 'returns matching result fields within the requested limit',
-      async run() {
-        const provider = await create();
-        const signal = new AbortController().signal;
+      async run(signal) {
+        const provider = await create(signal);
         for (const limit of [1, 2]) {
           const rows = await provider.search(query, { limit, signal });
           if (!Array.isArray(rows) || rows.length !== limit)
-            throw new Error('Provider must honor the requested result limit.');
+            throw new TokenfoldError(
+              'conformance_failed',
+              'Provider must honor the requested result limit.',
+            );
           for (const row of rows) {
             if (
               typeof row?.title !== 'string' ||
               typeof row.snippet !== 'string' ||
               typeof row.url !== 'string'
             )
-              throw new Error('Invalid provider result fields.');
+              throw new TokenfoldError('conformance_failed', 'Invalid provider result fields.');
             const url = URL.parse(row.url);
             if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password)
-              throw new Error('Invalid provider result URL.');
+              throw new TokenfoldError('conformance_failed', 'Invalid provider result URL.');
           }
         }
       },
     },
     {
       name: 'rejects an already aborted search',
-      async run() {
-        const provider = await create();
+      async run(signal) {
+        const provider = await create(signal);
         try {
           await provider.search(query, { limit: 1, signal: AbortSignal.abort() });
         } catch {
           return;
         }
-        throw new Error('Provider ignored an aborted signal.');
+        throw new TokenfoldError('conformance_failed', 'Provider ignored an aborted signal.');
       },
     },
-  ];
+  ]);
+}
+
+/** Supply a successful command whose output starts with four ASCII bytes. */
+export function shellConformance(
+  create: (signal?: AbortSignal) => Shell,
+  command: string | readonly string[],
+): ConformanceCase[] {
+  return conformanceCases([
+    {
+      name: 'caps combined output even when the progress observer throws',
+      async run(signal) {
+        const result = await create(signal).exec(command, {
+          timeoutMs: 5000,
+          signal,
+          maxOutputBytes: 3,
+          onOutput() {
+            throw new Error('observer failed');
+          },
+        });
+        if (
+          result.exitCode !== 0 ||
+          result.timedOut ||
+          !result.truncated ||
+          new TextEncoder().encode(result.output).length !== 3
+        )
+          throw new TokenfoldError(
+            'conformance_failed',
+            'Shell did not cap output at three bytes.',
+          );
+      },
+    },
+    {
+      name: 'rejects a cancelled command with the abort reason',
+      async run(signal) {
+        const aborted = AbortSignal.abort(new Error('cancelled'));
+        try {
+          await create(signal).exec(command, {
+            timeoutMs: 5000,
+            maxOutputBytes: 4,
+            signal: aborted,
+          });
+        } catch (error) {
+          if (error === aborted.reason) return;
+          throw error;
+        }
+        throw new TokenfoldError('conformance_failed', 'Shell ignored cancellation.');
+      },
+    },
+  ]);
 }

@@ -1,1 +1,2 @@
-export { QuickJsEngine, type QuickJsEngineOptions, ScriptError } from './quickjs-engine.ts';
+export { QuickJsEngine, type QuickJsEngineOptions } from './quickjs-engine.ts';
+export { ScriptError } from './script-error.ts';

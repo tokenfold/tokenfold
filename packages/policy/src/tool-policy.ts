@@ -1,5 +1,5 @@
 import { isJsonObject, type JsonObject, requireString } from '@tokenfold/util';
-import type { Enforcer } from './enforcer.ts';
+import { type Enforcer, scalarInputs } from './enforcer.ts';
 import type { DecisionRequest } from './types.ts';
 
 /** A tool call as the harness presents it. */
@@ -35,7 +35,7 @@ export type RequestMapper = (
 /**
  * An `Enforcer` as the harness's `ToolPolicy`. Escalations are resolved inside the enforcer (with its
  * approver), so the harness only ever sees allow, deny, or a rewrite when an approver edited the
- * input. Fails closed: if the decision log cannot be written, `decide` rejects and the run stops.
+ * input and the policy allows the edited call. Fails closed: if the decision log cannot be written, `decide` rejects and the run stops.
  */
 export class EnforcerToolPolicy {
   readonly #enforcer: Enforcer;
@@ -54,14 +54,10 @@ export class EnforcerToolPolicy {
     this.#map =
       map === undefined
         ? (call, principal) => {
-            const inputs: Record<string, string | number> = {};
-            for (const [key, value] of Object.entries(call.input)) {
-              if (typeof value === 'string' || typeof value === 'number') inputs[key] = value;
-            }
             return {
               agent,
               tool: call.name,
-              inputs,
+              inputs: scalarInputs(call.input),
               callId: call.callId,
               ...(principal?.onBehalfOf === undefined ? {} : { onBehalfOf: principal.onBehalfOf }),
             };
@@ -90,7 +86,10 @@ export class EnforcerToolPolicy {
       args,
       ...(who === undefined ? {} : { principal: who }),
       signal,
+      // Edited arguments are mapped exactly as the original call was, then evaluated again.
+      mapArgs: (edited) => this.#map({ name, callId, input: edited }, who),
     });
+    signal.throwIfAborted();
     const decisionId = result.decision.id;
     if (!result.allowed) {
       return {
@@ -114,6 +113,8 @@ function denialText(code: string, tool: string): string {
       return `Not run: the approver declined ${tool}.`;
     case 'approval_timeout':
       return `Not run: no one approved ${tool} in time.`;
+    case 'approval_edit_denied':
+      return `Not run: the policy does not allow ${tool} with the approver's edits.`;
     case 'approval_unavailable':
       return `Not run: ${tool} needs approval, and no one is available to approve it.`;
     default:

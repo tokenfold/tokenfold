@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { skillSourceConformance } from '@tokenfold/skills/testing';
 import { type Digest, sha256 } from '@tokenfold/util';
 import {
-  BundleBuilder,
+  buildBundle,
   GitignoreMatcher,
   MemorySkillSource,
   parseManifest,
@@ -310,7 +310,7 @@ describe('single-file skills', () => {
       'b/pdf/SKILL.md': skillMd('pdf', 'Fill PDF forms when asked.'),
     });
     const { registry } = await SkillRegistry.discover(new SkillLoader({ source }), ['b']);
-    const { manifest, digest } = await new BundleBuilder().build(registry.list());
+    const { manifest, digest } = await buildBundle(registry.list());
     assert.equal(Object.hasOwn(manifest.skills[0]!, 'entry'), false);
     assert.equal(manifest.skills[1]!.entry, 'quick.md');
     source.write('b/manifest.json', JSON.stringify(manifest));
@@ -456,3 +456,57 @@ describe('SkillPromotion', () => {
 
 for (const check of skillSourceConformance((files) => new MemorySkillSource(files)))
   it(check.name, check.run);
+
+it('skips invalid listed skill directories while still loading valid siblings', async () => {
+  const files = new MemorySkillSource({ 'root/ok/SKILL.md': skillMd('ok', 'Use when needed.') });
+  const reads: string[] = [];
+  const loader = new SkillLoader({
+    source: {
+      async *list(prefix) {
+        if (prefix === 'root/') yield 'root/invalid name/SKILL.md';
+        yield* files.list(prefix);
+      },
+      read(path, signal) {
+        reads.push(path);
+        return files.read(path, signal);
+      },
+    },
+  });
+  const { registry, diagnostics } = await SkillRegistry.discover(loader, ['root']);
+  assert.deepEqual(codes(diagnostics), ['invalid_path']);
+  assert.deepEqual(
+    registry.list().map((skill) => skill.name),
+    ['ok'],
+  );
+  assert.deepEqual(reads, ['root/ok/SKILL.md']);
+});
+
+it('bounds the roots snapshot before accessing excess entries', async () => {
+  const roots = ['first', 'second'];
+  Object.defineProperty(roots, 1, {
+    get() {
+      throw new Error('unexpected excess root access');
+    },
+  });
+  const loader = new SkillLoader({
+    source: new MemorySkillSource({ 'first/ok.md': skillMd('ok', 'Ready') }),
+  });
+  const result = await SkillRegistry.discover(loader, roots, { maxRoots: 1 });
+  assert.ok(result.registry.get('ok'));
+  assert.deepEqual(codes(result.diagnostics), ['too_many_roots']);
+  await assert.rejects(SkillRegistry.discover(loader, [], { maxRoots: 0 }), RangeError);
+});
+
+it('bounds diagnostics without hiding a later valid skill', async () => {
+  const loader = new SkillLoader({
+    source: new MemorySkillSource({
+      'root/a.md': skillMd('INVALID', 'Invalid'),
+      'root/b.md': skillMd('INVALID', 'Invalid'),
+      'root/z.md': skillMd('z', 'Ready'),
+    }),
+  });
+  const result = await SkillRegistry.discover(loader, ['root'], { maxDiagnostics: 1 });
+  assert.ok(result.registry.get('z'));
+  assert.deepEqual(codes(result.diagnostics), ['too_many_diagnostics']);
+  await assert.rejects(SkillRegistry.discover(loader, [], { maxDiagnostics: 0 }), RangeError);
+});

@@ -1,7 +1,7 @@
-import { requireInteger } from '@tokenfold/util';
+import { clip, requireInteger } from '@tokenfold/util';
 import { SkillError } from './errors.ts';
 import type { SkillLoader } from './loader.ts';
-import { joinPath, normalizeDir } from './paths.ts';
+import { joinPath, skillPathProblem, tryNormalizeDir } from './paths.ts';
 import { SKILL_FILE, type Skill, sortedSkills } from './skill.ts';
 import { scanPaths } from './source.ts';
 import type { Diagnostic, SkillMeta, SkillProvider } from './types.ts';
@@ -11,6 +11,10 @@ export interface DiscoverOptions {
   readonly maxSkills?: number;
   /** Most paths listed per root. Defaults to 100,000. */
   readonly maxPaths?: number;
+  /** Most roots visited. Defaults to 1,000. */
+  readonly maxRoots?: number;
+  /** Most diagnostics returned, including the truncation warning. Defaults to 1,000. */
+  readonly maxDiagnostics?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -29,9 +33,14 @@ export interface IndexOptions {
 export class SkillRegistry implements SkillProvider {
   readonly #skills: ReadonlyMap<string, Skill>;
 
-  constructor(skills: readonly Skill[] = []) {
+  constructor(skills: readonly Skill[] = [], options: { readonly maxSkills?: number } = {}) {
+    const maxSkills = requireInteger(options.maxSkills ?? 1000, 'maxSkills', { min: 1 });
+    if (!Array.isArray(skills)) throw new TypeError('skills must be an array.');
+    const count = skills.length;
+    if (count > maxSkills) throw new RangeError('Too many skills for the registry.');
     const map = new Map<string, Skill>();
-    for (const skill of skills) {
+    for (let index = 0; index < count; index++) {
+      const skill: Skill = skills[index]!;
       const name = skill.name;
       if (map.has(name)) throw new TypeError(`Duplicate skill name: ${name}.`);
       map.set(name, skill);
@@ -39,6 +48,11 @@ export class SkillRegistry implements SkillProvider {
     this.#skills = map;
   }
 
+  /**
+   * Finds and loads the skills under `roots`. Problems with a root or a skill (an invalid path, a
+   * source that fails to list or read) are diagnostics, so one bad root never stops the others.
+   * Rejects only for invalid options, with `RangeError`, and on cancellation, with the abort reason.
+   */
   static async discover(
     loader: SkillLoader,
     roots: readonly string[],
@@ -47,27 +61,78 @@ export class SkillRegistry implements SkillProvider {
     const { signal } = options;
     const maxSkills = requireInteger(options.maxSkills ?? 1000, 'maxSkills', { min: 1 });
     const maxPaths = requireInteger(options.maxPaths ?? 100_000, 'maxPaths', { min: 1 });
+    const maxRoots = requireInteger(options.maxRoots ?? 1000, 'maxRoots', { min: 1 });
+    const maxDiagnostics = requireInteger(options.maxDiagnostics ?? 1000, 'maxDiagnostics', {
+      min: 1,
+    });
     const diagnostics: Diagnostic[] = [];
+    let truncated = false;
+    const report = (diagnostic: Diagnostic): void => {
+      if (diagnostics.length < maxDiagnostics) diagnostics.push(diagnostic);
+      else if (!truncated) {
+        truncated = true;
+        diagnostics[maxDiagnostics - 1] = {
+          level: 'warning',
+          code: 'too_many_diagnostics',
+          message: 'Additional discovery diagnostics were omitted.',
+        };
+      }
+    };
     const chosen = new Map<string, Skill>();
     signal?.throwIfAborted();
-    rootsLoop: for (const given of [...roots]) {
+    if (roots.length > maxRoots)
+      report({
+        level: 'error',
+        code: 'too_many_roots',
+        message: `Discovery is limited to the first ${maxRoots} roots.`,
+      });
+    rootsLoop: for (const given of roots.slice(0, maxRoots)) {
       signal?.throwIfAborted();
-      const root = normalizeDir(given);
+      const root = tryNormalizeDir(given);
+      if (typeof root !== 'string') {
+        report({
+          level: 'error',
+          code: 'invalid_path',
+          message: root.problem,
+          path: typeof given === 'string' ? clip(given, 200) : '',
+        });
+        continue;
+      }
       const dirs = new Set<string>();
       const singles: string[] = [];
-      const complete = await scanPaths(
-        loader.source,
-        root,
-        maxPaths,
-        (path, rest) => {
-          if (rest === 'SKILL.md') dirs.add(root);
-          else if (path.endsWith('/SKILL.md')) dirs.add(path.slice(0, -'/SKILL.md'.length));
-          else if (!rest.includes('/') && SKILL_FILE.test(rest)) singles.push(path);
-        },
-        signal,
-      );
+      let invalidCandidate = false;
+      let complete: boolean;
+      try {
+        complete = await scanPaths(
+          loader.source,
+          root,
+          maxPaths,
+          (path, rest) => {
+            if (rest === 'SKILL.md') dirs.add(root);
+            else if (path.endsWith('/SKILL.md')) {
+              const dir = path.slice(0, -'/SKILL.md'.length);
+              if (skillPathProblem(dir)) invalidCandidate = true;
+              else dirs.add(dir);
+            } else if (!rest.includes('/') && SKILL_FILE.test(rest)) {
+              if (skillPathProblem(path)) invalidCandidate = true;
+              else singles.push(path);
+            }
+          },
+          signal,
+        );
+      } catch (error) {
+        signal?.throwIfAborted();
+        const invalid = error instanceof SkillError && error.code === 'invalid_source';
+        report({
+          level: 'error',
+          code: invalid ? 'invalid_source' : 'read_failed',
+          message: invalid ? error.message : 'The skill source failed to list the root.',
+          path: root,
+        });
+        continue;
+      }
       if (!complete) {
-        diagnostics.push({
+        report({
           level: 'error',
           code: 'too_many_paths',
           message: `Skipped root with more than ${maxPaths} paths.`,
@@ -75,6 +140,13 @@ export class SkillRegistry implements SkillProvider {
         });
         continue;
       }
+      if (invalidCandidate)
+        report({
+          level: 'error',
+          code: 'invalid_path',
+          message: 'Skipped an invalid skill path.',
+          path: root,
+        });
       // A skill's own subdirectories are part of it, not skills of their own.
       const skillDirs = [...dirs].sort().filter((dir) => {
         if (dirs.has('')) return dir === '';
@@ -95,12 +167,12 @@ export class SkillRegistry implements SkillProvider {
           signal?.throwIfAborted();
           // Markdown without frontmatter (a README) is not a single-file skill.
           if (single && result.diagnostics.some((d) => d.code === 'missing_frontmatter')) continue;
-          diagnostics.push(...result.diagnostics);
+          for (const diagnostic of result.diagnostics) report(diagnostic);
           const skill = result.skill;
           if (skill === undefined) continue;
           const winner = chosen.get(skill.name);
           if (winner !== undefined) {
-            diagnostics.push({
+            report({
               level: 'warning',
               code: 'name_collision',
               message: `Duplicate skill ${skill.name}; using ${where(winner)}.`,
@@ -109,7 +181,7 @@ export class SkillRegistry implements SkillProvider {
             continue;
           }
           if (chosen.size >= maxSkills) {
-            diagnostics.push({
+            report({
               level: 'error',
               code: 'too_many_skills',
               message: `Stopped after ${maxSkills} skills.`,
@@ -121,7 +193,7 @@ export class SkillRegistry implements SkillProvider {
         }
       }
     }
-    return { registry: new SkillRegistry([...chosen.values()]), diagnostics };
+    return { registry: new SkillRegistry([...chosen.values()], { maxSkills }), diagnostics };
   }
 
   get(name: string): Skill | undefined {

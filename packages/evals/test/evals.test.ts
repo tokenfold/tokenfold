@@ -158,6 +158,7 @@ describe('trajectory', () => {
     const score = await new TrajectoryScorer(['search', 'read']).score(
       { id: 'c', input: 'q' },
       trial('', ['search']),
+      signal(),
     );
     assert.equal(score.score, 0.5);
     assert.match(score.detail ?? '', /missing: read/);
@@ -393,6 +394,36 @@ describe('EvalSuite', () => {
     assert.equal(seen.length, 6);
   });
 
+  it('keeps completed trials when reading the result observer throws', async () => {
+    const report = await new EvalSuite({ name: 'observer getter', cases }).run(correct, {
+      get onResult(): never {
+        throw new Error('observer unavailable');
+      },
+    });
+    assert.equal(report.trials, 2);
+    assert.equal(report.passRate, 1);
+  });
+
+  it('checks and snapshots the same indexed cases with a configurable limit', () => {
+    let reads = 0;
+    const suite = new EvalSuite({
+      name: 'bounded',
+      maxCases: 1,
+      get cases() {
+        return ++reads === 1 ? [cases[0]!] : cases;
+      },
+    });
+    assert.deepEqual(suite.cases, [cases[0]]);
+    assert.equal(reads, 1);
+    assert.throws(() => new EvalSuite({ name: 'bounded', cases, maxCases: 1 }), /at most 1/);
+    assert.throws(() => new EvalSuite({ name: 'bounded', cases, maxCases: 0 }), RangeError);
+    const indexed = Object.assign([cases[0]!], { metadata: () => 'caller-owned' });
+    Object.defineProperty(indexed, Symbol.iterator, { value: () => cases.values() });
+    assert.deepEqual(new EvalSuite({ name: 'indexed', cases: indexed, maxCases: 1 }).cases, [
+      cases[0],
+    ]);
+  });
+
   it('grades with the cases captured by the digest', async () => {
     const check = { type: 'equals' as const, text: 'answer' };
     const suite = new EvalSuite({
@@ -444,6 +475,8 @@ describe('EvalSuite', () => {
 
   it('honors cancellation while the final cases digest is pending', async () => {
     const suite = new EvalSuite({ name: 'digest', cases });
+    const reason = new Error('cancel report');
+    await assert.rejects(suite.digest(AbortSignal.abort(reason)), (error) => error === reason);
     const saved = await suite.digest();
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<typeof saved>();
@@ -454,7 +487,6 @@ describe('EvalSuite', () => {
     const controller = new AbortController();
     const run = suite.run(correct, { signal: controller.signal });
     await started.promise;
-    const reason = new Error('cancel report');
     controller.abort(reason);
     try {
       assert.equal(
@@ -482,6 +514,8 @@ describe('EvalSuite', () => {
     const report = await suite.run({ run: async (c) => outputs[c.input]! });
     assert.equal(report.passRate, 0);
     assert.ok(report.results.every((r) => typeof r.error === 'string'));
+    assert.match(report.results[0]?.error ?? '', /boolean status flags/);
+    assert.match(report.results[2]?.error ?? '', /usage.inputTokens/);
   });
 
   it('rearms an early timer wake and cancels the remaining sleep after the trial', async () => {
@@ -530,10 +564,65 @@ describe('EvalSuite', () => {
         return trial('ok');
       },
     });
-    assert.equal(report.results[0]?.error, 'timer unavailable');
+    assert.equal(report.results[0]?.error, 'The trial clock failed.');
     assert.equal(report.results[1]?.passed, true);
     assert.deepEqual(called, ['two']);
     assert.equal(clock.pending, 0);
+  });
+
+  it('keeps adapter exception text out of reports and result observers', async () => {
+    const observed: string[] = [];
+    const suite = new EvalSuite({
+      name: 'private failures',
+      cases,
+      scorers: [
+        {
+          name: 'broken',
+          score: async () => {
+            throw new Error('private scorer detail');
+          },
+        },
+      ],
+    });
+    const report = await suite.run(
+      {
+        run: async (c) => {
+          if (c.id === 'capital') throw new EvalsError('eval_timeout', 'private subject detail');
+          return trial('4');
+        },
+      },
+      {
+        onResult(result) {
+          observed.push(JSON.stringify(result));
+        },
+      },
+    );
+    assert.equal(report.results[0]?.error, 'The subject failed.');
+    assert.equal(report.results[1]?.scores.at(-1)?.detail, 'The scorer failed.');
+    assert.doesNotMatch(JSON.stringify([report, observed]), /private (subject|scorer) detail/);
+  });
+
+  it('records a failed clock read and continues with the next case', async () => {
+    const clock = new ManualClock();
+    let first = true;
+    const report = await new EvalSuite({
+      name: 'clock read',
+      cases,
+      concurrency: 1,
+      clock: {
+        now: () => {
+          if (first) {
+            first = false;
+            throw new Error('private clock detail');
+          }
+          return clock.now();
+        },
+        sleep: (ms, signal) => clock.sleep(ms, signal),
+      },
+    }).run(correct);
+    assert.equal(report.results[0]?.error, 'The trial clock failed.');
+    assert.equal(report.results[0]?.ms, 0);
+    assert.equal(report.results[1]?.passed, true);
   });
 
   it('isolates subject and scorer failures with unprintable rejection reasons', async () => {
@@ -691,7 +780,7 @@ describe('EvalSuite', () => {
     const report = await running;
     assert.equal(peak, 2);
     const byId = new Map(report.results.map((r) => [r.caseId, r]));
-    assert.equal(byId.get('boom')!.error, 'subject exploded');
+    assert.equal(byId.get('boom')!.error, 'The subject failed.');
     assert.match(byId.get('slow')!.error ?? '', /Timed out after 50 ms/);
     assert.equal(byId.get('c0')!.passed, true);
     assert.equal(report.passRate, 6 / 8);

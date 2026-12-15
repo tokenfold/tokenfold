@@ -1,5 +1,4 @@
 import { Glob, raceAbort } from '@tokenfold/util';
-import { WorkspaceError } from './errors.ts';
 import { integerOptions } from './options.ts';
 import {
   type Entry,
@@ -12,6 +11,7 @@ import {
   type Workspace,
   type WriteOptions,
 } from './workspace.ts';
+import { WorkspaceError } from './workspace-error.ts';
 
 export interface FilteredWorkspaceOptions {
   /** The workspace to filter. */
@@ -29,9 +29,16 @@ export interface FilteredWorkspaceOptions {
    * directory is not removed. Defaults to 10,000.
    */
   readonly maxRemoveScan?: number;
+  /**
+   * Most entries asked of the wrapped workspace for one listing. A listing whose visible entries
+   * cannot be filled to its limit within this many entries fails with `too_large`. Defaults to
+   * 100,000.
+   */
+  readonly maxListScan?: number;
 }
 
 const MAX_PATTERNS = 100;
+const DEFAULT_LIST_LIMIT = 1000;
 
 /**
  * A workspace with some paths taken out of it. To everything using it, including every tool in
@@ -40,11 +47,17 @@ const MAX_PATTERNS = 100;
  * hidden path fail with `invalid_path` whether or not something is there, and a directory that
  * holds a hidden path cannot be removed. Wraps any `Workspace`.
  *
- * Listings ask the wrapped workspace for `limit` entries and then drop hidden ones, so a listing can
- * come back shorter than `limit` while more visible entries exist.
+ * A listing still returns `min(limit, visible entries)`: when hidden entries take up part of what
+ * the wrapped workspace returned, it asks again for twice as many, up to `maxListScan`. Without a
+ * `limit`, listings use 1,000.
+ *
+ * Removing a directory relies on the wrapped workspace honoring the `Workspace.list` contract: the
+ * directory is scanned with a limit of `maxRemoveScan + 1`, and it is removed only when the scan
+ * came back short of that limit, so the scan saw everything below it, and none of it is hidden.
  */
 export class FilteredWorkspace implements Workspace {
   readonly maxRemoveScan: number;
+  readonly maxListScan: number;
   readonly #inner: Workspace;
   readonly #hide: readonly Glob[];
 
@@ -62,7 +75,9 @@ export class FilteredWorkspace implements Workspace {
       // Patterns are written the way paths are: relative, without `./` or a trailing slash.
       return new Glob(pattern.replace(/^(\.\/)+/, '').replace(/\/+$/, ''), { ignoreCase });
     });
-    this.maxRemoveScan = integerOptions(options)('maxRemoveScan', 10_000);
+    const limit = integerOptions(options);
+    this.maxRemoveScan = limit('maxRemoveScan', 10_000);
+    this.maxListScan = limit('maxListScan', 100_000);
   }
 
   /** Whether `path`, or a directory above it, is hidden. Invalid paths throw `invalid_path`. */
@@ -89,9 +104,23 @@ export class FilteredWorkspace implements Workspace {
     return this.#inner.write(this.#writable(path), content, options);
   }
 
-  async list(path: string, options?: ListOptions): Promise<Entry[]> {
-    const entries = await this.#inner.list(this.#visible(path), options);
-    return entries.filter((entry) => !this.isHidden(entry.path));
+  async list(path: string, options: ListOptions = {}): Promise<Entry[]> {
+    const normal = this.#visible(path);
+    const limit = integerOptions(options)('limit', DEFAULT_LIST_LIMIT);
+    const scanCap = Math.max(limit, this.maxListScan);
+    for (let request = limit; ; request = Math.min(request * 2, scanCap)) {
+      const entries = await this.#inner.list(normal, { ...options, limit: request });
+      options.signal?.throwIfAborted();
+      const visible = entries.filter((entry) => !this.isHidden(entry.path));
+      // A listing shorter than its request is complete, by the `Workspace.list` contract.
+      if (visible.length >= limit || entries.length < request) return visible.slice(0, limit);
+      if (request >= scanCap)
+        throw new WorkspaceError(
+          'too_large',
+          normal,
+          `${normal || 'The root'} holds more hidden entries than one listing scans.`,
+        );
+    }
   }
 
   async stat(path: string, signal?: AbortSignal): Promise<Stat | null> {
@@ -109,14 +138,20 @@ export class FilteredWorkspace implements Workspace {
     const stat = await (signal ? raceAbort(pending, signal) : pending);
     signal?.throwIfAborted();
     if (stat?.type === 'dir') {
+      const limit = Math.min(this.maxRemoveScan + 1, Number.MAX_SAFE_INTEGER);
       const listing = this.#inner.list(normal, {
         ...(signal === undefined ? {} : { signal }),
         recursive: true,
-        limit: Math.min(this.maxRemoveScan + 1, Number.MAX_SAFE_INTEGER),
+        limit,
       });
       const below = await (signal ? raceAbort(listing, signal) : listing);
       signal?.throwIfAborted();
-      if (below.length > this.maxRemoveScan || below.some((e) => this.isHidden(e.path))) {
+      // Fails closed: a scan that filled its limit may have missed hidden entries.
+      if (
+        !Array.isArray(below) ||
+        below.length >= limit ||
+        below.some((e) => this.isHidden(e.path))
+      ) {
         throw new WorkspaceError(
           'invalid_path',
           normal,

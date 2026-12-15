@@ -18,6 +18,7 @@ import {
   parseRetryAfter,
   parseToolArguments,
   RateLimitError,
+  REASONING_LEVELS,
   RetryingModel,
   TimeoutModel,
   userMessage,
@@ -542,6 +543,29 @@ describe('ChatCompletionsModel', () => {
     }
   });
 
+  it('keeps failed payload hook diagnostics out of public messages and skips fetch', async () => {
+    const cause = new Error('private prompt diagnostic');
+    for (const onPayload of [
+      () => {
+        throw cause;
+      },
+      async () => {
+        throw cause;
+      },
+    ]) {
+      const { model, sent } = create(() => streamResponse(helloStream), { onPayload });
+      await assert.rejects(
+        complete(model, { messages: [], signal: signal() }),
+        (e) =>
+          e instanceof ProviderError &&
+          e.code === 'payload_error' &&
+          e.cause === cause &&
+          !e.message.includes('private'),
+      );
+      assert.equal(sent.length, 0);
+    }
+  });
+
   it('abandons a pending payload hook or fetch and cancels a late response body', async () => {
     for (const phase of ['payload', 'fetch']) {
       const started = Promise.withResolvers<void>();
@@ -621,6 +645,41 @@ describe('ChatCompletionsModel', () => {
     assert.equal(body.locked, false);
   });
 
+  it('enforces the total byte budget across streamed events', async () => {
+    const stream = `: 界\n\n${helloStream}`;
+    const length = encoder.encode(stream).length;
+    const run = (maxResponseBytes: number) =>
+      collect(
+        create(() => streamResponse(stream, 5), { maxResponseBytes }).model.stream({
+          messages: [],
+          signal: signal(),
+        }),
+      );
+    assert.equal((await run(length)).at(-1)?.type, 'done');
+    await assert.rejects(
+      run(length - 1),
+      (error) =>
+        error instanceof ProviderError && error.code === 'response_too_large' && !error.retryable,
+    );
+    assert.throws(() => create(() => streamResponse(stream), { maxResponseBytes: 0 }), RangeError);
+  });
+
+  it('honors the configured error-body classification budget, including zero', async () => {
+    const run = (maxErrorBodyBytes: number) =>
+      collect(
+        create(() => new Response('quota exhausted', { status: 429 }), {
+          maxErrorBodyBytes,
+        }).model.stream({ messages: [], signal: signal() }),
+      );
+    await assert.rejects(run(0), RateLimitError);
+    await assert.rejects(run(14), RateLimitError);
+    await assert.rejects(
+      run(15),
+      (error) => error instanceof ProviderError && error.code === 'quota_exhausted',
+    );
+    assert.throws(() => create(() => new Response(), { maxErrorBodyBytes: -1 }), RangeError);
+  });
+
   it('maps HTTP failures to typed errors without leaking the body', async () => {
     const respond = (status: number, body: string, headers: Record<string, string> = {}) =>
       create(() => new Response(body, { status, headers })).model;
@@ -660,6 +719,25 @@ describe('ChatCompletionsModel', () => {
         e.code === 'model_gone' &&
         !e.retryable &&
         !/deprecated/.test(e.message),
+    );
+  });
+
+  it('sanitizes response-body transport failures after fetch resolves', async () => {
+    const cause = new ProviderError('upstream', 'private', 'private transport diagnostic');
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(cause);
+      },
+    });
+    const { model } = create(() => new Response(body));
+    await assert.rejects(
+      complete(model, { messages: [], signal: signal() }),
+      (error) =>
+        error instanceof ProviderError &&
+        error.code === 'network' &&
+        error.retryable &&
+        error.cause === cause &&
+        !error.message.includes('private'),
     );
   });
 
@@ -1026,6 +1104,26 @@ describe('decorators', () => {
     assert.deepEqual(clock.sleeps, [100, 200]);
   });
 
+  it('keeps retry delays bounded when an injected jitter callback fails', async () => {
+    for (const random of [
+      () => {
+        throw new Error('rng unavailable');
+      },
+      () => NaN,
+      () => -10,
+      () => Infinity,
+      () => 8,
+    ]) {
+      const clock = new InstantClock();
+      const inner = new ScriptedModel([{ error: retryable }, textReply('ok')]);
+      await complete(
+        new RetryingModel(inner, { random, clock, baseDelayMs: 100, maxDelayMs: 75 }),
+        { messages: [], signal: signal() },
+      );
+      assert.deepEqual(clock.sleeps, [75]);
+    }
+  });
+
   it('RetryingModel honors Retry-After and gives up on non-retryable errors', async () => {
     const limited = new RateLimitError('p', { retryAfterMs: 1234 });
     const clock = new InstantClock();
@@ -1384,6 +1482,36 @@ describe('complete and cost', () => {
 describe('Model conformance', () => {
   const suites = {
     ScriptedModel: () => new ScriptedModel(() => textReply('hello')),
+    ChatCompletionsModel: () =>
+      new ChatCompletionsModel({
+        model: 'm',
+        baseUrl: 'https://example.test',
+        fetch: fakeFetch(() => streamResponse(helloStream)).fetch,
+      }),
+    OpenAIChatModel: () =>
+      new OpenAIChatModel({
+        apiKey: 'k',
+        model: 'gpt-x',
+        fetch: fakeFetch(() => streamResponse(helloStream)).fetch,
+      }),
+    RetryingModel: () =>
+      new RetryingModel(
+        new ScriptedModel([
+          { error: new ProviderError('scripted', 'unavailable', 'down', { retryable: true }) },
+          textReply('hello'),
+        ]),
+        { baseDelayMs: 0 },
+      ),
+    TimeoutModel: () =>
+      new TimeoutModel(new ScriptedModel(() => textReply('hello')), {
+        firstEventMs: 60_000,
+        idleMs: 60_000,
+      }),
+    FallbackModel: () =>
+      new FallbackModel([
+        new ScriptedModel([{ error: new ProviderError('scripted', 'down', 'down') }]),
+        new ScriptedModel(() => textReply('hello')),
+      ]),
     CloudflareAiModel: () =>
       new CloudflareAiModel({
         accountId: ACCOUNT,
@@ -1397,4 +1525,21 @@ describe('Model conformance', () => {
       it(`${name}: ${check.name}`, () => check.run());
     }
   }
+});
+
+it('keeps the list of supported reasoning levels immutable', () => {
+  assert.equal(Reflect.set(REASONING_LEVELS, '0', REASONING_LEVELS[0]), false);
+});
+
+it('reads configured model headers once when validating and saving them', () => {
+  let reads = 0;
+  new ChatCompletionsModel({
+    model: 'test',
+    baseUrl: 'https://example.test',
+    get headers() {
+      reads++;
+      return { 'x-trace': 'request' };
+    },
+  });
+  assert.equal(reads, 1);
 });

@@ -55,12 +55,28 @@ with a `depth` issue instead.
 | `unknownKeywords` | `'ignore'` | `'reject'` throws on keywords the compiler doesn't know, so a typo like `maxLenght` can't silently skip a check |
 | `unresolvedRefs` | `'throw'` | `'reject'` compiles a `$ref` to nothing as `false` instead of throwing |
 | `maxIssues` | `20` | Most issues reported for one value |
+| `maxSchemaBytes` | `1_048_576` | Maximum snapshot size in bytes |
 | `maxDepth` | `64` | Deepest schema nesting accepted |
 | `maxPatterns` | `1000` | Compiled `pattern` regular expressions kept |
+| `maxPatternLength` | `1000` | Longest `pattern` or `patternProperties` source accepted |
+| `maxPatternInputLength` | `10_000` | Longest string or property name a pattern runs on; longer ones do not match |
+| `untrustedPatterns` | `true` | Refuse patterns prone to catastrophic backtracking (see below) |
 
 Create one `SchemaCompiler` per set of options and reuse it; it shares compiled patterns across
-schemas. Patterns from untrusted schemas run as ordinary regular expressions, so bound string
-lengths (`maxLength`) where schemas come from parties you don't trust.
+schemas.
+
+Patterns run as ECMAScript regular expressions, which can backtrack exponentially. With
+`untrustedPatterns: true`, the default, `compile` throws `SchemaError` for a pattern with a
+backreference, or with a repeated group that contains a quantifier and is not anchored by a literal
+character the inner quantifier cannot match. `^(a+)+$` and `^(\w+\s?)+$` are refused;
+`^[a-z0-9]+(-[a-z0-9]+)*$` and `^\d+(\.\d+)*$` are accepted. The screen catches the common
+shapes, not every slow pattern, so every pattern also runs only on strings up to
+`maxPatternInputLength`. Set `untrustedPatterns: false` only for schemas you wrote.
+
+`uniqueItems` runs in time linear in the array's size. Issue messages and paths quote at most 200
+characters of any value, pattern or property name.
+
+The compiler snapshots external documents at construction and the root schema at compilation. Each root and the entire document registry have separate `maxSchemaBytes` budgets, measured in UTF-8 bytes of compact JSON. The default is 1 MiB. Reading `validator.schema` returns a copy.
 
 ## Formats
 

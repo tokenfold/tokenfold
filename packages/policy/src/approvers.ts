@@ -1,8 +1,9 @@
-import type { ApprovalOutcome, PolicyApprover } from './types.ts';
+import type { ApprovalOutcome, ApprovalRequest, PolicyApprover } from './types.ts';
 
 /** Declines every request. The safe default where no person is available to approve. */
 export class DenyAllApprover implements PolicyApprover {
-  async approve(): Promise<ApprovalOutcome> {
+  async approve(_request?: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome> {
+    signal?.throwIfAborted();
     return {
       approved: false,
       approver: 'deny-all',

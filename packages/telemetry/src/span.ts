@@ -20,6 +20,16 @@ export interface SpanHost {
   finish(record: SpanRecord): void;
 }
 
+/** Longest event name kept, as for span names. */
+const MAX_NAME_CHARS = 256;
+/** Longest status message kept. */
+const MAX_STATUS_CHARS = 1024;
+
+/** `ms` when it is a finite time, otherwise the clock's current time. */
+function timeOr(ms: number | undefined, clock: Clock): number {
+  return typeof ms === 'number' && Number.isFinite(ms) ? ms : clock.now();
+}
+
 /** Copies attributes through the redactor, up to `max`; returns how many were dropped. */
 export function storeAttributes(
   into: StoredAttributes,
@@ -80,7 +90,8 @@ export class Span {
     this.name = init.name;
     this.kind = init.kind;
     this.parentSpanId = init.parentSpanId;
-    this.startMs = init.startMs;
+    // A non-finite start (NaN from a bad clock or caller) would break export: use now instead.
+    this.startMs = init.host === undefined ? init.startMs : timeOr(init.startMs, init.host.clock);
     this.#host = init.context.sampled ? init.host : undefined;
     this.setAttributes(init.attributes ?? {});
     for (const link of init.links ?? []) this.addLink(link);
@@ -120,7 +131,11 @@ export class Span {
     }
     const stored: StoredAttributes = {};
     storeAttributes(stored, attributes, host.redactor, host.maxAttributes);
-    this.#events.push({ name, timeMs: timeMs ?? host.clock.now(), attributes: stored });
+    this.#events.push({
+      name: host.redactor.redactText(String(name), MAX_NAME_CHARS),
+      timeMs: timeOr(timeMs, host.clock),
+      attributes: stored,
+    });
     return this;
   }
 
@@ -137,13 +152,15 @@ export class Span {
     return this;
   }
 
+  /** Sets the outcome. An error message goes through the redactor and is clipped to 1,024 characters. */
   setStatus(status: SpanStatus): this {
-    if (this.#host === undefined || this.#ended) return this;
+    const host = this.#host;
+    if (host === undefined || this.#ended) return this;
     const { code } = status;
     const message = code === 'error' ? status.message : undefined;
     this.#status =
       code === 'error' && message !== undefined
-        ? { code, message: message.slice(0, 1024) }
+        ? { code, message: host.redactor.redactText(String(message), MAX_STATUS_CHARS) }
         : { code };
     return this;
   }
@@ -153,10 +170,8 @@ export class Span {
    * hold user data.
    */
   recordError(error: unknown): this {
-    const type = error instanceof Error ? error.name : typeof error;
-    this.addEvent('exception', { 'exception.type': type });
-    this.setAttribute('error.type', type);
-    return this.setStatus({ code: 'error' });
+    recordErrorType(this, errorType(error));
+    return this;
   }
 
   /** Ends the span. Only the first call counts. */
@@ -172,7 +187,7 @@ export class Span {
       name: this.name,
       kind: this.kind,
       startMs: this.startMs,
-      endMs: Math.max(this.startMs, endMs ?? host.clock.now()),
+      endMs: Math.max(this.startMs, timeOr(endMs, host.clock)),
       attributes: { ...this.#attributes },
       events: [...this.#events],
       links: [...this.#links],
@@ -183,3 +198,30 @@ export class Span {
 }
 
 type AttributeValueOrUndefined = Attributes[string];
+
+export function errorType(error: unknown): string {
+  try {
+    if (!(error instanceof Error)) return typeof error;
+    for (const type of [
+      TypeError,
+      RangeError,
+      ReferenceError,
+      SyntaxError,
+      URIError,
+      EvalError,
+      AggregateError,
+      DOMException,
+    ]) {
+      if (error instanceof type) return type.name;
+    }
+    return 'Error';
+  } catch {
+    return 'Error';
+  }
+}
+
+export function recordErrorType(span: Span, type: string): void {
+  span.addEvent('exception', { 'exception.type': type });
+  span.setAttribute('error.type', type);
+  span.setStatus({ code: 'error' });
+}

@@ -2,10 +2,28 @@
 import { MemoryCheckpointer } from '../packages/agent/src/index.ts';
 import { checkpointerConformance } from '../packages/agent/src/testing.ts';
 import { modelConformance, ScriptedModel, textReply } from '../packages/ai/src/testing.ts';
-import { MemorySessionStore } from '../packages/harness/src/index.ts';
-import { sessionStoreConformance } from '../packages/harness/src/testing.ts';
+import { CheckScorer } from '../packages/evals/src/index.ts';
+import { judgeConformance, StaticJudge, scorerConformance } from '../packages/evals/src/testing.ts';
+import { AllowAllPolicy, MemorySessionStore } from '../packages/harness/src/index.ts';
+import { sessionStoreConformance, toolPolicyConformance } from '../packages/harness/src/testing.ts';
+import { LoopbackTransport, mcpTransportConformance } from '../packages/mcp/src/testing.ts';
+import {
+  DecisionLog,
+  DenyAllApprover,
+  Enforcer,
+  EnforcerToolPolicy,
+  MemoryDecisionSink,
+  Policy,
+  RuleEngine,
+} from '../packages/policy/src/index.ts';
+import {
+  decisionSinkConformance,
+  policyApproverConformance,
+  policyEngineConformance,
+} from '../packages/policy/src/testing.ts';
 import { QuickJsEngine } from '../packages/quickjs/src/index.ts';
 import {
+  MemoryShell,
   MemoryStep,
   MemoryWebSearchProvider,
   MemoryWorkspace,
@@ -15,24 +33,42 @@ import {
   durableTranscriptConformance,
   promptLockConformance,
   scriptEngineConformance,
+  shellConformance,
   webSearchProviderConformance,
   workspaceConformance,
 } from '../packages/runtime/src/testing.ts';
-import { MemorySink } from '../packages/telemetry/src/index.ts';
+import { MemorySkillSource } from '../packages/skills/src/index.ts';
+import { skillSourceConformance } from '../packages/skills/src/testing.ts';
+import { TracedModel } from '../packages/telemetry/src/genai.ts';
+import { MemorySink, Tracer } from '../packages/telemetry/src/index.ts';
 import { sinkConformance } from '../packages/telemetry/src/testing.ts';
-import { MemoryPromptLock } from '../packages/util/src/index.ts';
+import { ManualClock, MemoryPromptLock, SystemClock } from '../packages/util/src/index.ts';
+import { clockConformance } from '../packages/util/src/testing.ts';
 import wasm from './quickjs.wasm';
 
 export default {
   async test(): Promise<void> {
     const checks = [
       ...modelConformance(() => new ScriptedModel(() => textReply('hello'))),
+      ...modelConformance(
+        () => new TracedModel(new ScriptedModel(() => textReply('hello')), new Tracer()),
+      ),
       ...checkpointerConformance(() => {
         const checkpointer = new MemoryCheckpointer();
         return { checkpointer, read: async () => checkpointer.messages };
       }),
       ...sessionStoreConformance(() => new MemorySessionStore()),
       ...durableTranscriptConformance(() => new MemorySessionStore()),
+      ...policyEngineConformance(() => new RuleEngine()),
+      ...policyApproverConformance(() => new DenyAllApprover()),
+      ...decisionSinkConformance(() => {
+        const sink = new MemoryDecisionSink();
+        return { sink, read: () => sink.records };
+      }),
+      ...shellConformance(
+        () => new MemoryShell([{ command: 'sample', output: 'abcde' }]),
+        'sample',
+      ),
       ...webSearchProviderConformance(
         () =>
           new MemoryWebSearchProvider([
@@ -59,8 +95,38 @@ export default {
       ...scriptEngineConformance(() => new QuickJsEngine({ wasm }), {
         replay: 'return [Date.now(), Math.random()]',
         wait: 'return await tools.wait({})',
+        busy: 'print(1); while (true) {}',
       }),
       ...sinkConformance(() => new MemorySink()),
+      ...clockConformance(() => new SystemClock()),
+      ...clockConformance(() => new ManualClock(1000)),
+      ...toolPolicyConformance(() => new AllowAllPolicy()),
+      ...toolPolicyConformance(
+        async () =>
+          new EnforcerToolPolicy(
+            new Enforcer({
+              policy: await Policy.create({
+                schema: 'tokenfold.policy.v1',
+                version: '1',
+                rules: [],
+              }),
+              log: new DecisionLog(new MemoryDecisionSink()),
+            }),
+            { agent: 'conformance' },
+          ),
+      ),
+      ...skillSourceConformance((files) => new MemorySkillSource(files)),
+      ...scorerConformance(() => new CheckScorer({ type: 'contains', text: 'a' })),
+      ...judgeConformance(() => new StaticJudge('PASS')),
+      ...mcpTransportConformance(
+        () =>
+          new LoopbackTransport({
+            handle: (message) =>
+              'id' in message && 'method' in message
+                ? [{ jsonrpc: '2.0', id: message.id, result: {} }]
+                : [],
+          }),
+      ),
     ];
     for (const check of checks) {
       try {

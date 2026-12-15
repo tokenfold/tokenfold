@@ -2,7 +2,7 @@ import { Glob, isJsonObject } from '@tokenfold/util';
 import { PolicyError } from './errors.ts';
 import type { Constraint, InputType, PolicyDocument, Rule } from './types.ts';
 
-export const LIMITS = {
+const limits = {
   rules: 1000,
   globsPerList: 100,
   constraintsPerRule: 50,
@@ -10,9 +10,22 @@ export const LIMITS = {
   idChars: 128,
 } as const;
 
+export const LIMITS: typeof limits = Object.freeze(limits);
+
 const INPUT_TYPES: ReadonlySet<string> = new Set(['string', 'path', 'int']);
 const EFFECTS: ReadonlySet<string> = new Set(['permit', 'forbid', 'escalate']);
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+/** Names that would reach an object's prototype when used as a key. */
+const RESERVED: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+function notReserved(name: string, at: string): string {
+  if (RESERVED.has(name))
+    throw new PolicyError(
+      `${JSON.stringify(name)} is reserved and cannot name a tool or input`,
+      at,
+    );
+  return name;
+}
 
 function keysOnly(value: Record<string, unknown>, allowed: readonly string[], at: string): void {
   for (const key of Object.keys(value)) {
@@ -58,12 +71,24 @@ function constraint(value: unknown, at: string): Constraint {
   const cid = id(value.id, `${at}.id`);
   if (typeof value.input !== 'string' || value.input === '')
     throw new PolicyError('input must name an input', `${at}.input`);
-  const input = value.input;
+  const input = notReserved(value.input, `${at}.input`);
   switch (value.kind) {
-    case 'prefix':
     case 'one_of':
       keysOnly(value, ['id', 'input', 'kind', 'values'], at);
       return { id: cid, input, kind: value.kind, values: strings(value.values, `${at}.values`) };
+    case 'prefix': {
+      keysOnly(value, ['id', 'input', 'kind', 'values', 'ignoreCase'], at);
+      if (value.ignoreCase !== undefined && typeof value.ignoreCase !== 'boolean') {
+        throw new PolicyError('ignoreCase must be a boolean', `${at}.ignoreCase`);
+      }
+      return {
+        id: cid,
+        input,
+        kind: 'prefix',
+        values: strings(value.values, `${at}.values`),
+        ...(value.ignoreCase === true ? { ignoreCase: true } : {}),
+      };
+    }
     case 'deny_glob': {
       keysOnly(value, ['id', 'input', 'kind', 'values', 'ignoreCase'], at);
       if (value.ignoreCase !== undefined && typeof value.ignoreCase !== 'boolean') {
@@ -153,11 +178,13 @@ export function parsePolicyDocument(value: unknown): PolicyDocument {
       throw new PolicyError('inputs must map tool globs to input declarations', 'inputs');
     inputs = {};
     for (const [tool, declared] of Object.entries(value.inputs)) {
+      notReserved(tool, `inputs.${tool}`);
       globs([tool], `inputs.${tool}`, true);
       if (!isJsonObject(declared))
         throw new PolicyError('Declarations must be an object', `inputs.${tool}`);
       const entry: Record<string, InputType> = {};
       for (const [name, type] of Object.entries(declared)) {
+        notReserved(name, `inputs.${tool}.${name}`);
         if (typeof type !== 'string' || !INPUT_TYPES.has(type)) {
           throw new PolicyError(
             'An input type must be string, path or int',

@@ -10,8 +10,8 @@ import {
   userMessage,
 } from '@tokenfold/ai';
 import { ScriptedModel, type ScriptedReply, textReply, toolCallReply } from '@tokenfold/ai/testing';
-import { s } from '@tokenfold/schema';
-import { ManualClock } from '@tokenfold/util';
+import { s, ValidationError } from '@tokenfold/schema';
+import { type JsonObject, ManualClock } from '@tokenfold/util';
 import {
   Agent,
   type AgentOptions,
@@ -1033,4 +1033,72 @@ describe('agent loop integrity', () => {
     limits.maxTurns = 0;
     assert.equal((await run()).end.reason, 'complete');
   });
+});
+
+it('keeps unexpected tool exceptions out of the transcript and subsequent model requests', async () => {
+  for (const phase of ['execute', 'parse'] as const) {
+    const error = new Error('private adapter diagnostic');
+    const tool = echoTool();
+    const broken = {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      parse: (input: JsonObject) => {
+        if (phase === 'parse') throw error;
+        return input;
+      },
+      execute: async () => {
+        throw error;
+      },
+    };
+    const { run, model } = setup([toolCallReply('echo', {}), textReply('done')], {
+      tools: [broken],
+    });
+    const result = await run();
+    assert.equal(toolResults(result.messages)[0]?.isError, true);
+    assert.doesNotMatch(JSON.stringify(model.requests), /private adapter diagnostic/);
+  }
+});
+
+it('keeps observer end events free of private checkpoint diagnostics', async () => {
+  const { run, observer } = setup([textReply('done')]);
+  const reason = new Error('private store diagnostic');
+  await assert.rejects(
+    run([], {
+      checkpointer: {
+        save: async () => {
+          throw reason;
+        },
+      },
+    }),
+    (e) => e === reason,
+  );
+  assert.equal(observer.events.at(-1)?.type, 'end');
+  assert.doesNotMatch(JSON.stringify(observer.events), /private store diagnostic/);
+});
+
+it('advertises the same input schema a function tool enforces', () => {
+  const input = s.object({ text: s.string({ maxLength: 3 }) });
+  const tool = new FunctionTool({
+    name: 'echo',
+    description: 'Echo text',
+    input,
+    run: async ({ text }) => text,
+  });
+  Object.assign(input, { properties: {} });
+  Object.assign(tool.parameters, { properties: {} });
+  assert.deepEqual(tool.parameters.properties, { text: { type: 'string', maxLength: 3 } });
+  assert.throws(() => tool.parse({ text: 'long' }), /Invalid input/);
+  assert.deepEqual(tool.parse({ text: 'ok' }), { text: 'ok' });
+});
+
+it('keeps custom parser diagnostics private when they wrap a schema failure', async () => {
+  const tool = echoTool();
+  tool.parse = () => {
+    throw new TypeError('private parser detail', { cause: new ValidationError([]) });
+  };
+  const { run, model } = setup([toolCallReply('echo', {}), textReply('done')], { tools: [tool] });
+  const result = await run();
+  assert.match(messageText(toolResults(result.messages)[0]!), /Invalid tool input/);
+  assert.doesNotMatch(JSON.stringify(model.requests), /private parser detail/);
 });

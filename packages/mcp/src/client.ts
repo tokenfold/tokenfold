@@ -1,16 +1,22 @@
 import {
   type Clock,
+  canonicalJson,
   isJsonObject,
+  type Json,
   type JsonObject,
   raceAbort,
   requireInteger,
   requireOneOf,
   requireString,
+  Semaphore,
   SystemClock,
   safeCall,
   TokenfoldError,
 } from '@tokenfold/util';
-import { McpError, McpHttpError, McpProtocolError, McpTimeoutError } from './errors.ts';
+import { McpError } from './errors/mcp-error.ts';
+import { McpHttpError } from './errors/mcp-http-error.ts';
+import { McpProtocolError } from './errors/mcp-protocol-error.ts';
+import { McpTimeoutError } from './errors/mcp-timeout-error.ts';
 import {
   parsePrompt,
   parsePromptResult,
@@ -21,7 +27,14 @@ import {
   parseToolResult,
   requiredList,
 } from './parse.ts';
-import type { McpTransport, Replies, SendOptions } from './transport.ts';
+import {
+  type McpTransport,
+  type Replies,
+  type SendOptions,
+  StreamableHttpTransport,
+  toMessage,
+} from './transport.ts';
+import { readIterator, readTransportValue } from './transport-iterator.ts';
 import {
   type CallToolResult,
   type ClientInfo,
@@ -54,8 +67,21 @@ export interface McpClientOptions {
   readonly maxPrompts?: number;
   /** Most bytes `readResource` accepts in one read. Defaults to 8 MiB. */
   readonly maxResourceBytes?: number;
+  /** Most messages consumed for one finite request. Defaults to 10,000. */
+  readonly maxReplyMessages?: number;
+  /** Largest incoming message or outgoing tool/prompt arguments in UTF-8 bytes of canonical JSON. Defaults to the HTTP transport limit or 16 MiB. */
+  readonly maxMessageBytes?: number;
   /** Most pages in one listing. Defaults to 100. */
   readonly maxPages?: number;
+  /** Most resource URIs to subscribe to at once. Defaults to 100. */
+  readonly maxWatchedResources?: number;
+  /** Most callbacks registered per notification kind. Defaults to 64. */
+  readonly maxListeners?: number;
+  /**
+   * Most replies to server-initiated requests (ping, and refusals of sampling or elicitation) in
+   * flight at once. A request that arrives while all are busy goes unanswered. Defaults to 16.
+   */
+  readonly maxPendingReplies?: number;
   /**
    * `auto` (default) asks `server/discover` and falls back to the `initialize` handshake when the
    * server does not know the modern revision; `modern` or `legacy` forces one.
@@ -83,7 +109,7 @@ export interface ReadOptions {
 }
 
 export interface ListenOptions {
-  /** Resource URIs to watch for `onResourceUpdated`. At most 100. */
+  /** Resource URIs to watch for `onResourceUpdated`. Bounded by the client’s maxWatchedResources. */
   readonly resources?: readonly string[];
   /** Ends listening when it aborts. */
   readonly signal?: AbortSignal;
@@ -130,8 +156,6 @@ interface StreamAttempt {
   readonly lastEventId: string | undefined;
 }
 
-const MAX_LISTENERS = 64;
-const MAX_WATCHED = 100;
 const LIST_CHANGED = /^notifications\/(tools|resources|prompts)\/list_changed$/;
 
 /**
@@ -147,6 +171,11 @@ export class McpClient {
   readonly maxPrompts: number;
   readonly maxResourceBytes: number;
   readonly maxPages: number;
+  readonly maxReplyMessages: number;
+  readonly maxMessageBytes: number;
+  readonly maxWatchedResources: number;
+  readonly maxListeners: number;
+  readonly maxPendingReplies: number;
   readonly #transport: McpTransport;
   readonly #clientInfo: ClientInfo;
   readonly #era: 'auto' | 'modern' | 'legacy';
@@ -162,6 +191,7 @@ export class McpClient {
   #listening = false;
   #nextId = 1;
   readonly #lifetime = new AbortController();
+  readonly #replies: Semaphore;
 
   constructor(options: McpClientOptions) {
     if (typeof options?.transport?.send !== 'function')
@@ -175,7 +205,10 @@ export class McpClient {
         | 'maxResources'
         | 'maxPrompts'
         | 'maxResourceBytes'
-        | 'maxPages',
+        | 'maxReplyMessages'
+        | 'maxMessageBytes'
+        | 'maxPages'
+        | 'maxPendingReplies',
       fallback: number,
     ): number => requireInteger(options[name] ?? fallback, name, { min: 1 });
     this.requestTimeoutMs = limit('requestTimeoutMs', 60_000);
@@ -184,6 +217,20 @@ export class McpClient {
     this.maxPrompts = limit('maxPrompts', 1000);
     this.maxResourceBytes = limit('maxResourceBytes', 8 * 1024 * 1024);
     this.maxPages = limit('maxPages', 100);
+    this.maxReplyMessages = limit('maxReplyMessages', 10_000);
+    this.maxPendingReplies = limit('maxPendingReplies', 16);
+    this.#replies = new Semaphore({ limit: this.maxPendingReplies, maxWaiting: 0 });
+    this.maxMessageBytes = limit(
+      'maxMessageBytes',
+      options.transport instanceof StreamableHttpTransport
+        ? options.transport.maxMessageBytes
+        : 16 * 1024 * 1024,
+    );
+    this.maxWatchedResources = requireInteger(
+      options.maxWatchedResources ?? 100,
+      'maxWatchedResources',
+    );
+    this.maxListeners = requireInteger(options.maxListeners ?? 64, 'maxListeners');
     this.#era = requireOneOf(options.era ?? 'auto', 'era', ['auto', 'modern', 'legacy']);
     this.#clock = options.clock ?? new SystemClock();
   }
@@ -225,11 +272,26 @@ export class McpClient {
     args: JsonObject,
     options: CallOptions = {},
   ): Promise<CallToolResult> {
-    options.signal?.throwIfAborted();
+    const { signal, timeoutMs } = options;
+    signal?.throwIfAborted();
+    requireString(name, 'name', { maxLength: 256 });
+    let onProgress: CallOptions['onProgress'];
+    try {
+      onProgress = options.onProgress;
+    } catch {
+      // A progress observer can be unavailable without affecting the call.
+    }
+    const snapshot = this.#snapshot(args);
+    if (!isJsonObject(snapshot)) throw new TypeError('Tool arguments must be an object.');
     const result = await this.#request(
       'tools/call',
-      { name, arguments: structuredClone(args) },
-      { ...options, name },
+      { name, arguments: snapshot },
+      {
+        signal,
+        name,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(typeof onProgress === 'function' ? { onProgress } : {}),
+      },
     );
     return parseToolResult(result);
   }
@@ -269,11 +331,14 @@ export class McpClient {
     options: ReadOptions = {},
   ): Promise<GetPromptResult> {
     requireString(name, 'name', { maxLength: 256 });
-    for (const value of Object.values(args))
+    options.signal?.throwIfAborted();
+    const snapshot = this.#snapshot(args);
+    if (!isJsonObject(snapshot)) throw new TypeError('Prompt arguments must be an object.');
+    for (const value of Object.values(snapshot))
       if (typeof value !== 'string') throw new TypeError('Prompt arguments must be strings.');
     const result = await this.#request(
       'prompts/get',
-      { name, arguments: { ...args } },
+      { name, arguments: snapshot },
       { ...options, name },
     );
     return parsePromptResult(result, this.maxPrompts);
@@ -297,10 +362,14 @@ export class McpClient {
     this.#lifetime.signal.throwIfAborted();
     if (this.#listening)
       throw new TokenfoldError('already_listening', 'This client is already listening.');
-    const watched = [...(options.resources ?? [])];
-    if (watched.length > MAX_WATCHED)
-      throw new RangeError(`listen watches at most ${MAX_WATCHED} resources.`);
-    for (const uri of watched) requireString(uri, 'resources[]', { maxLength: 8192 });
+    const resources = options.resources ?? [];
+    if (!Array.isArray(resources)) throw new TypeError('resources must be an array.');
+    const count = resources.length;
+    if (!Number.isSafeInteger(count) || count < 0 || count > this.maxWatchedResources)
+      throw new RangeError(`listen watches at most ${this.maxWatchedResources} resources.`);
+    const watched = Array.from({ length: count }, (_, index) =>
+      requireString(resources[index], 'resources[]', { maxLength: 8192 }),
+    );
     const reconnect = options.reconnect ?? {};
     const initialDelay = requireInteger(reconnect.initialDelayMs ?? 1000, 'initialDelayMs', {
       min: 1,
@@ -336,7 +405,7 @@ export class McpClient {
               if (everOpened && (hello?.era === 'modern' || lastEventId === undefined))
                 this.#reportMissed(watched);
               everOpened = true;
-              safeCall(options.onOpen, []);
+              safeCall(() => options.onOpen?.(), []);
             },
             delivered: (id) => {
               delivered = true;
@@ -367,8 +436,11 @@ export class McpClient {
         if (failures >= maxAttempts)
           throw failure ?? new McpProtocolError('notification stream closed repeatedly.');
         try {
-          await this.#clock.sleep(
-            Math.min(initialDelay * 2 ** Math.max(0, failures - 1), maxDelay),
+          await raceAbort(
+            this.#clock.sleep(
+              Math.min(initialDelay * 2 ** Math.max(0, failures - 1), maxDelay),
+              signal,
+            ),
             signal,
           );
         } catch (error) {
@@ -387,17 +459,17 @@ export class McpClient {
    * any reply stream or on `listen`). Returns a function that stops listening.
    */
   onToolsChanged(listener: () => void): () => void {
-    return add(this.#lists.tools, listener);
+    return add(this.#lists.tools, listener, this.maxListeners);
   }
 
   /** Called when the server says its resource list changed. Returns a function that stops listening. */
   onResourcesChanged(listener: () => void): () => void {
-    return add(this.#lists.resources, listener);
+    return add(this.#lists.resources, listener, this.maxListeners);
   }
 
   /** Called when the server says its prompt list changed. Returns a function that stops listening. */
   onPromptsChanged(listener: () => void): () => void {
-    return add(this.#lists.prompts, listener);
+    return add(this.#lists.prompts, listener, this.maxListeners);
   }
 
   /**
@@ -405,14 +477,23 @@ export class McpClient {
    * Resources are watched through `listen`. Returns a function that stops listening.
    */
   onResourceUpdated(listener: (uri: string) => void): () => void {
-    return add(this.#updated, listener);
+    return add(this.#updated, listener, this.maxListeners);
   }
 
-  async close(): Promise<void> {
+  async close(signal?: AbortSignal): Promise<void> {
     this.#lifetime.abort(new McpProtocolError('the client is closed.'));
     this.#hello = undefined;
     for (const set of [...Object.values(this.#lists), this.#updated]) set.clear();
-    await this.#transport.close();
+    const timeout = AbortSignal.timeout(this.requestTimeoutMs);
+    const cleanup = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      await raceAbort(this.#transport.close(cleanup), cleanup);
+    } catch (error) {
+      if (timeout.aborted && cleanup.reason === timeout.reason)
+        throw new McpTimeoutError('close', this.requestTimeoutMs);
+      cleanup.throwIfAborted();
+      throw error;
+    }
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -458,21 +539,19 @@ export class McpClient {
       resourcesListChanged: true,
     };
     if (attempt.watched.length > 0) notifications.resourceSubscriptions = [...attempt.watched];
-    const replies = await this.#sendRequest(
-      id,
-      'subscriptions/listen',
-      { notifications },
-      hello,
-      signal,
-    );
+    const pending = this.#sendRequest(id, 'subscriptions/listen', { notifications }, hello, signal);
+    const replies = await openIterator(pending, signal);
     try {
-      for await (const message of replies) {
+      for await (const value of readIterator(replies, signal)) {
+        const message = this.#message(value);
+        signal.throwIfAborted();
         if (isReply(message, id)) {
           if (!('error' in message)) return 'ended';
           if (message.error.code === -32601) return 'unsupported';
           throw new McpError(message.error.code);
         }
         attempt.opened();
+        signal.throwIfAborted();
         attempt.delivered(undefined);
         this.#handle(message, undefined, {}, signal);
       }
@@ -486,20 +565,41 @@ export class McpClient {
   async #listenLegacy(hello: ServerHello, attempt: StreamAttempt): Promise<StreamOutcome> {
     if (this.#transport.openStream === undefined) return 'unsupported';
     const { signal } = attempt;
-    const stream = await this.#transport.openStream({
+    const stream = await openIterator(
+      this.#transport.openStream({
+        signal,
+        headers: { 'mcp-protocol-version': hello.protocolVersion },
+        ...(attempt.lastEventId === undefined ? {} : { lastEventId: attempt.lastEventId }),
+      }),
       signal,
-      headers: { 'mcp-protocol-version': hello.protocolVersion },
-      ...(attempt.lastEventId === undefined ? {} : { lastEventId: attempt.lastEventId }),
-    });
-    if (stream === undefined) return 'unsupported';
+    );
+    if (stream === undefined) {
+      signal.throwIfAborted();
+      return 'unsupported';
+    }
     // Subscriptions belong to the session, so they are made again on every stream.
-    for (const uri of attempt.watched)
-      await this.#request('resources/subscribe', { uri }, { signal });
-    attempt.opened();
     try {
-      for await (const event of stream) {
-        attempt.delivered(event.id);
-        this.#handle(event.message, undefined, {}, signal);
+      signal.throwIfAborted();
+      for (const uri of attempt.watched)
+        await this.#request('resources/subscribe', { uri }, { signal });
+      attempt.opened();
+    } catch (error) {
+      safeCall(() => stream.return?.(), []);
+      throw error;
+    }
+    try {
+      for await (const event of readIterator(stream, signal)) {
+        if (!isJsonObject(event as unknown)) throw new McpProtocolError('invalid stream event.');
+        const { id, message } = readTransportValue(() => ({
+          id: event.id,
+          message: event.message,
+        }));
+        if (id !== undefined && (typeof id !== 'string' || id.length > 256 || /[\r\n\0]/.test(id)))
+          throw new McpProtocolError('invalid stream event id.');
+        const checked = this.#message(message);
+        signal.throwIfAborted();
+        attempt.delivered(id);
+        this.#handle(checked, undefined, {}, signal);
       }
     } catch (error) {
       if (!dropped(error, signal)) throw error;
@@ -600,7 +700,9 @@ export class McpClient {
     const signal = AbortSignal.any([this.#openSignal(options.signal), timeout]);
     try {
       signal.throwIfAborted();
-      return await work(signal);
+      const result = await work(signal);
+      signal.throwIfAborted();
+      return result;
     } catch (error) {
       if (timeout.aborted && signal.reason === timeout.reason)
         throw new McpTimeoutError(method, ms);
@@ -622,7 +724,8 @@ export class McpClient {
 
   async #sendWithoutReply(message: JsonRpcMessage, options: SendOptions): Promise<void> {
     const replies = this.#transport.send(message, options);
-    for await (const _ of receive(replies, options.signal)) {
+    for await (const value of receive(replies, options.signal, this.maxReplyMessages)) {
+      this.#message(value);
       // A notification has no reply; anything sent is ignored.
     }
   }
@@ -669,7 +772,8 @@ export class McpClient {
     const { signal } = options;
     signal.throwIfAborted();
     const replies = this.#sendRequest(id, method, params, era, signal, options);
-    for await (const message of receive(replies, signal)) {
+    for await (const value of receive(replies, signal, this.maxReplyMessages)) {
+      const message = this.#message(value);
       signal.throwIfAborted();
       if (isReply(message, id)) {
         if ('error' in message) throw new McpError(message.error.code);
@@ -678,6 +782,18 @@ export class McpClient {
       this.#handle(message, id, options, signal);
     }
     throw new McpProtocolError(`${method} ended without a reply.`);
+  }
+
+  #snapshot(value: unknown): Json {
+    try {
+      return JSON.parse(canonicalJson(value as Json, { maxBytes: this.maxMessageBytes })) as Json;
+    } catch (cause) {
+      throw new McpProtocolError('unreadable or oversized JSON payload.', { cause });
+    }
+  }
+
+  #message(value: unknown): JsonRpcMessage {
+    return toMessage(this.#snapshot(value));
   }
 
   /** Handles a message that is not the awaited reply: progress, list changes, server requests. */
@@ -716,43 +832,60 @@ export class McpClient {
         message.method === 'ping'
           ? { result: {} }
           : { error: { code: -32601, message: 'Method not found' } };
-      void this.#sendWithoutReply({ jsonrpc: '2.0', id: message.id, ...answer }, { signal }).catch(
-        () => undefined,
-      );
+      this.#reply({ jsonrpc: '2.0', id: message.id, ...answer }, signal);
     }
+  }
+
+  /** Answers a server request in the background, bounded in number and time. Drops it when full. */
+  #reply(message: JsonRpcMessage, attempt: AbortSignal): void {
+    if (this.#replies.running >= this.#replies.limit) return;
+    const signal = AbortSignal.any([attempt, AbortSignal.timeout(this.requestTimeoutMs)]);
+    void this.#replies
+      .run(() => this.#sendWithoutReply(message, { signal }), signal)
+      .catch(() => undefined);
   }
 }
 
-/** Close late replies even when the caller has already stopped waiting for the transport. */
+type Source<T> = AsyncIterable<T> | Iterable<T>;
+type SourceIterator<T> = AsyncIterator<T> | Iterator<T>;
+
+/** Release late streams even if the caller stopped waiting during transport setup. */
+function openIterator<T>(
+  pending: Promise<Source<T>>,
+  signal: AbortSignal,
+): Promise<SourceIterator<T>>;
+function openIterator<T>(
+  pending: Promise<Source<T> | undefined>,
+  signal: AbortSignal,
+): Promise<SourceIterator<T> | undefined>;
+async function openIterator<T>(
+  pending: Promise<Source<T> | undefined>,
+  signal: AbortSignal,
+): Promise<SourceIterator<T> | undefined> {
+  const opening = pending.then((source) =>
+    source === undefined
+      ? undefined
+      : readTransportValue(() =>
+          Symbol.asyncIterator in source
+            ? source[Symbol.asyncIterator]()
+            : source[Symbol.iterator](),
+        ),
+  );
+  try {
+    return await raceAbort(opening, signal);
+  } catch (error) {
+    if (signal.aborted)
+      void opening.then((iterator) => iterator?.return?.()).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function* receive(
   pending: Promise<Replies>,
   signal: AbortSignal,
+  maxMessages: number,
 ): AsyncGenerator<JsonRpcMessage> {
-  const opening = pending.then((replies) =>
-    Symbol.asyncIterator in replies ? replies[Symbol.asyncIterator]() : replies[Symbol.iterator](),
-  );
-  let iterator: AsyncIterator<JsonRpcMessage> | Iterator<JsonRpcMessage>;
-  try {
-    iterator = await raceAbort(opening, signal);
-  } catch (error) {
-    if (signal.aborted) void opening.then((late) => late.return?.()).catch(() => undefined);
-    throw error;
-  }
-  let finished = false;
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const next = await raceAbort(Promise.resolve(iterator.next()), signal);
-      signal.throwIfAborted();
-      if (next.done) {
-        finished = true;
-        return;
-      }
-      yield next.value;
-    }
-  } finally {
-    if (!finished) await raceAbort(Promise.resolve(iterator.return?.()), signal);
-  }
+  yield* readIterator(await openIterator(pending, signal), signal, maxMessages);
 }
 
 function isReply(message: JsonRpcMessage, id: RequestId): message is JsonRpcResult | JsonRpcError {
@@ -770,9 +903,9 @@ function notify<A extends unknown[]>(listeners: Set<(...args: A) => void>, args:
   }
 }
 
-function add<F>(set: Set<F>, listener: F): () => void {
+function add<F>(set: Set<F>, listener: F, max: number): () => void {
   if (typeof listener !== 'function') throw new TypeError('listener must be a function.');
-  if (set.size >= MAX_LISTENERS) throw new RangeError(`At most ${MAX_LISTENERS} listeners.`);
+  if (set.size >= max) throw new RangeError(`At most ${max} listeners.`);
   set.add(listener);
   return () => set.delete(listener);
 }

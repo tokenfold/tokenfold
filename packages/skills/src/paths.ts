@@ -1,3 +1,5 @@
+import { clip } from '@tokenfold/util';
+
 const SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_PATH = 512;
 
@@ -20,11 +22,19 @@ export function skillPathProblem(path: string): string | undefined {
 
 /** `dir` without leading or trailing slashes; `''` is the root. Throws for an invalid directory. */
 export function normalizeDir(dir: string): string {
+  const result = tryNormalizeDir(dir);
+  if (typeof result !== 'string') throw new TypeError(result.problem);
+  return result;
+}
+
+/** `dir` normalized as `normalizeDir` does, or why it is not a valid skill directory. */
+export function tryNormalizeDir(dir: unknown): string | { readonly problem: string } {
+  if (typeof dir !== 'string') return { problem: 'A skill directory must be a string.' };
   const trimmed = dir.replace(/^\/+|\/+$/g, '');
   if (trimmed === '') return '';
   const problem = skillPathProblem(trimmed);
   if (problem !== undefined)
-    throw new TypeError(`Invalid skill directory ${JSON.stringify(dir)}: it ${problem}.`);
+    return { problem: `Invalid skill directory ${JSON.stringify(clip(dir, 200))}: it ${problem}.` };
   return trimmed;
 }
 
