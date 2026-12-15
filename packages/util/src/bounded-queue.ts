@@ -102,10 +102,17 @@ export class BoundedQueue<T> {
     this.close();
   }
 
+  /** Returns a new array of the retained items in FIFO order. */
+  toArray(): T[] {
+    const items: T[] = [];
+    for (let i = this.#front.length - 1; i >= 0; i--) items.push(this.#front[i]!.item);
+    for (const entry of this.#back) items.push(entry.item);
+    return items;
+  }
+
   /** Removes and returns every item, oldest first. */
   drain(): T[] {
-    const items = this.#front.reverse().map((entry) => entry.item);
-    for (const entry of this.#back) items.push(entry.item);
+    const items = this.toArray();
     this.#front.length = 0;
     this.#back.length = 0;
     return items;

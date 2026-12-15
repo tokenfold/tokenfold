@@ -3,6 +3,7 @@
 // (a type, a const, an enum, bounds) are registered with a code and an argument, so object and array
 // loops run them inline instead of calling them.
 
+import type { BoundedPattern } from './bounded-pattern.ts';
 import type { Check } from './types.ts';
 
 export const ALWAYS: Check = () => true;
@@ -95,7 +96,7 @@ function leafOk(code: number, x: unknown, arg: unknown): boolean {
     case 12:
       return typeof x === 'string' && lengthOk(x, (arg as Bounds).min, (arg as Bounds).max);
     case 13:
-      return typeof x === 'string' && (arg as RegExp).test(x);
+      return typeof x === 'string' && (arg as BoundedPattern).test(x);
     default:
       return true;
   }
@@ -238,7 +239,7 @@ export function stringCheck(
   strict: boolean,
   min: number,
   max: number,
-  re: RegExp | undefined,
+  re: BoundedPattern | undefined,
   format: ((value: string) => boolean) | undefined,
 ): Check {
   if (re !== undefined && min === 0 && max === Number.POSITIVE_INFINITY && format === undefined) {
@@ -359,7 +360,7 @@ export function openObject(
   entries: readonly unknown[],
   keys: readonly string[],
   extraRequired: readonly string[],
-  patterns: readonly (readonly [RegExp, Check])[],
+  patterns: readonly (readonly [BoundedPattern, Check])[],
   additional: Check | undefined,
   guard: Guard,
 ): Check {
@@ -487,23 +488,53 @@ export function containsCheck(check: Check, min: number, max: number): Check {
   };
 }
 
-/** `uniqueItems` (`v` is an array). */
+/**
+ * `uniqueItems` (`v` is an array). Objects and arrays are bucketed by a canonical encoding that
+ * equal values always share, so the check is linear in the array's size; `deepEqual` settles the
+ * rare encodings that values which are not equal share.
+ */
 export function uniqueCheck(v: unknown): boolean {
   const list = v as unknown[];
   if (list.length < 2) return true;
   const primitives = new Set<unknown>();
-  const objects: object[] = [];
+  const objects = new Map<string, object[]>();
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (typeof item === 'object' && item !== null) {
-      if (objects.some((prior) => deepEqual(prior, item))) return false;
-      objects.push(item);
+      const key = canonicalKey(item);
+      const bucket = objects.get(key);
+      if (bucket === undefined) objects.set(key, [item]);
+      else if (bucket.some((prior) => deepEqual(prior, item))) return false;
+      else bucket.push(item);
     } else if (!Number.isNaN(item)) {
       if (primitives.has(item)) return false;
       primitives.add(item);
     }
   }
   return true;
+}
+
+/**
+ * An encoding of a JSON value under which `deepEqual` values are always equal: object keys are
+ * sorted, and primitives are tagged by type. Values `deepEqual` tells apart can still collide
+ * (`NaN`, values JSON cannot hold), so callers confirm a collision with `deepEqual`.
+ */
+function canonicalKey(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value !== 'object' || value === null) return `${typeof value}:${String(value)}`;
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i++) out += `${i === 0 ? '' : ','}${canonicalKey(value[i])}`;
+    return `${out}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  let out = '{';
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    out += `${i === 0 ? '' : ','}${JSON.stringify(k)}:${canonicalKey(record[k])}`;
+  }
+  return `${out}}`;
 }
 
 /** `enum`: up to 8 primitives by a scan, more by a Set, objects and arrays by deep equality. */

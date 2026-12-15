@@ -73,7 +73,8 @@ export class TrajectoryScorer implements Scorer<Json> {
     this.name = options.name ?? `trajectory(${this.#mode})`;
   }
 
-  async score(_case: EvalCase<Json>, trial: Trial): Promise<Score> {
+  async score(_case: EvalCase<Json>, trial: Trial, signal: AbortSignal): Promise<Score> {
+    signal.throwIfAborted();
     const grade = gradeTrajectory(
       this.#expected,
       trial.toolCalls.map((c) => c.name),

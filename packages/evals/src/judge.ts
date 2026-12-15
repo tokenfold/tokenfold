@@ -1,4 +1,5 @@
 import {
+  type Clock,
   clip,
   type Json,
   raceAbort,
@@ -7,7 +8,6 @@ import {
   SystemClock,
 } from '@tokenfold/util';
 import { EvalDeadline } from './deadline.ts';
-import { EvalsError } from './errors.ts';
 import type { EvalCase, Judge, Score, Scorer, Trial } from './types.ts';
 
 /** The regions a judge prompt opens. */
@@ -45,7 +45,10 @@ export function judgeSystem(scale: 'verdict' | 'score'): string {
   }`;
 }
 
-const VERDICT = /^[\s*_#>"'`]*(PASS|FAIL)\b[\s*_:.,;\-–—]*([\s\S]*)$/i;
+/** A verdict word standing alone at the start: `PASS/FAIL` or `Pass?` is not one. */
+const VERDICT = /^[\s*_#>"'`]*(PASS|FAIL)(?=$|[\s*_:.,;"'`!\-–—])[\s*_:.,;"'`!\-–—]*([\s\S]*)$/i;
+const PASS_WORD = /\bPASS\b/i;
+const FAIL_WORD = /\bFAIL\b/i;
 const SCORED =
   /^[\s*_#>"'`]*SCORE\b\**\s*[:=]?\s*\**\s*(\d{1,3})(?:\s*\/\s*100)?\**(?!\s*[/%])(?=$|\s|[.,-](?!\d)|[:;–—])[\s_:.,;–—-]*([\s\S]*)$/i;
 
@@ -65,12 +68,15 @@ export interface LlmJudgeOptions {
   /** How long one judgment may take. Defaults to 60 s. */
   readonly timeoutMs?: number;
   readonly name?: string;
+  /** Times each judgment. Defaults to `SystemClock`. */
+  readonly clock?: Clock;
 }
 
 /**
  * Grades a trial's answer against a rubric with a model. The rubric, input and answer are fenced as
  * data the answer cannot escape. Fails closed: a judge that errors, times out or answers in any
- * other form is a failed score, never a pass.
+ * other form is a failed score, never a pass. A verdict must start with PASS or FAIL standing
+ * alone, and a reply that names both is a failure.
  */
 export class LlmJudge implements Scorer<Json> {
   readonly name: string;
@@ -80,6 +86,7 @@ export class LlmJudge implements Scorer<Json> {
   readonly maxChars: number;
   readonly timeoutMs: number;
   readonly #judge: Judge;
+  readonly #clock: Clock;
 
   constructor(options: LlmJudgeOptions) {
     if (typeof options?.judge?.judge !== 'function') throw new TypeError('judge must be a Judge.');
@@ -94,6 +101,10 @@ export class LlmJudge implements Scorer<Json> {
     this.maxChars = requireInteger(options.maxChars ?? 8000, 'maxChars', { min: 100 });
     this.timeoutMs = requireInteger(options.timeoutMs ?? 60_000, 'timeoutMs', { min: 1 });
     this.name = options.name ?? 'rubric';
+    const clock = options.clock ?? new SystemClock();
+    if (typeof clock?.now !== 'function' || typeof clock.sleep !== 'function')
+      throw new TypeError('clock must be a Clock.');
+    this.#clock = clock;
   }
 
   async score(evalCase: EvalCase<Json>, trial: Trial, signal: AbortSignal): Promise<Score> {
@@ -113,7 +124,7 @@ export class LlmJudge implements Scorer<Json> {
       fence('output', clip(trial.output, this.maxChars)),
     ].join('\n\n');
     let text: string;
-    const deadline = new EvalDeadline(new SystemClock(), this.timeoutMs, signal);
+    const deadline = new EvalDeadline(this.#clock, this.timeoutMs, signal);
     try {
       text = (
         await raceAbort(
@@ -131,6 +142,8 @@ export class LlmJudge implements Scorer<Json> {
     if (this.scale === 'verdict') {
       const verdict = VERDICT.exec(text);
       if (verdict === null) return fail('The judge gave no PASS or FAIL.');
+      if (PASS_WORD.test(text) && FAIL_WORD.test(text))
+        return fail('The judge gave both PASS and FAIL.');
       const passed = verdict[1]!.toUpperCase() === 'PASS';
       return {
         name: this.name,
@@ -154,79 +167,4 @@ export class LlmJudge implements Scorer<Json> {
     };
   }
 }
-
-/** A model as the eval package sees it: anything with `@tokenfold/ai`'s `Model.stream` shape. */
-export interface ModelLike {
-  stream(request: {
-    system?: string;
-    messages: readonly { role: 'user'; content: readonly { type: 'text'; text: string }[] }[];
-    signal: AbortSignal;
-    cache?: false;
-    reasoning?: 'low';
-  }): AsyncIterable<{
-    readonly type: string;
-    readonly message?: {
-      readonly stopReason?: string;
-      readonly interrupted?: boolean;
-      readonly content: readonly { readonly type: string; readonly text?: string }[];
-    };
-  }>;
-}
-
-/** Adapts a model to the `Judge` port: one user message in, the reply's text out. */
-export class ModelJudge implements Judge {
-  readonly #model: ModelLike;
-
-  constructor(model: ModelLike) {
-    if (typeof model?.stream !== 'function')
-      throw new TypeError('model must have a stream method.');
-    this.#model = model;
-  }
-
-  async judge(request: { system: string; user: string; signal: AbortSignal }): Promise<string> {
-    const { signal } = request;
-    signal.throwIfAborted();
-    const events = this.#model
-      .stream({
-        system: request.system,
-        messages: [{ role: 'user', content: [{ type: 'text', text: request.user }] }],
-        signal,
-        cache: false,
-      })
-      [Symbol.asyncIterator]();
-    let finished = false;
-    try {
-      while (true) {
-        signal.throwIfAborted();
-        const next = await raceAbort(events.next(), signal);
-        signal.throwIfAborted();
-        if (next.done) {
-          finished = true;
-          throw new TypeError('The judge model ended without a reply.');
-        }
-        const event = next.value;
-        if (event.type === 'done' && event.message !== undefined) {
-          const { content, stopReason, interrupted } = event.message;
-          if (
-            interrupted ||
-            (stopReason !== undefined && stopReason !== 'stop') ||
-            content.some((part) => part.type === 'tool_call')
-          )
-            throw new EvalsError(
-              'incomplete_judgment',
-              'The judge model did not finish a text reply.',
-            );
-          return content.map((p) => (p.type === 'text' ? (p.text ?? '') : '')).join('');
-        }
-      }
-    } finally {
-      if (!finished && events.return) {
-        try {
-          await raceAbort(events.return(), signal);
-        } finally {
-          signal.throwIfAborted();
-        }
-      }
-    }
-  }
-}
+export { ModelJudge, type ModelLike } from './model-judge.ts';

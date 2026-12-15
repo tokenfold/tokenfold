@@ -201,11 +201,27 @@ export interface RunLimits {
   readonly maxConcurrency?: number;
   /** Longest text a tool result keeps; longer text is cut with a note. Defaults to 50,000. */
   readonly maxToolResultChars?: number;
+  /**
+   * Most image data one tool result keeps, counted as the base64 text's length. Images past it are
+   * dropped with a note. Defaults to 10 MiB.
+   */
+  readonly maxToolResultImageBytes?: number;
+  /** Most content parts one tool result keeps; the rest are dropped with a note. Defaults to 100. */
+  readonly maxToolResultParts?: number;
+  /**
+   * Largest `structured` output kept, in bytes of canonical JSON. Larger output, or output that is
+   * not JSON, is dropped with a note. Defaults to 1 MiB.
+   */
+  readonly maxToolResultStructuredBytes?: number;
+  /** Longest `tool_progress` text; longer text is clipped. Defaults to 4,096. */
+  readonly maxProgressChars?: number;
 }
 
 export interface AgentOptions {
   readonly model: Model;
   readonly tools?: readonly Tool[];
+  /** Most tools held by the registry, including later additions. Defaults to 10,000. */
+  readonly maxTools?: number;
   readonly limits: RunLimits;
   /** `sequential` (default) runs calls one at a time; `parallel` runs a batch concurrently, up to `maxConcurrency`. */
   readonly toolExecution?: 'sequential' | 'parallel';
@@ -215,6 +231,7 @@ export interface AgentOptions {
   readonly context?: ContextPreparer;
   readonly overflow?: OverflowRecovery;
   readonly selector?: ToolSelector;
+  readonly maxObservers?: number;
   readonly observers?: readonly AgentObserver[];
   /** Request settings passed to every turn. */
   readonly request?: Pick<
@@ -223,6 +240,13 @@ export interface AgentOptions {
   >;
   /** How long a running tool may take to settle after the run is stopped. Defaults to 5,000 ms. */
   readonly stopGraceMs?: number;
+  /**
+   * After a stop, how long saving the honest record (results for unanswered calls, a partial reply)
+   * may take. Tool results get at least `stopGraceMs`. Defaults to 1,000 ms.
+   */
+  readonly stopSaveMs?: number;
+  /** How long the run waits on one observer's `onEvent` before moving on. Defaults to 5,000 ms. */
+  readonly observerTimeoutMs?: number;
   /** Added to the system prompt on the last allowed turn, asking for an answer instead of more calls. */
   readonly finalTurnNote?: string;
   readonly clock?: Clock;

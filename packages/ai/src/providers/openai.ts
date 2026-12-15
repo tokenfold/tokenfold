@@ -1,4 +1,4 @@
-import type { BaseModelOptions } from '../base-model.ts';
+import { type BaseModelOptions, checkCredential } from '../base-model.ts';
 import { type ChatCompletionsCompat, ChatCompletionsModel } from './chat-completions.ts';
 
 export {
@@ -18,9 +18,7 @@ export interface OpenAIChatOptions extends BaseModelOptions {
 /** OpenAI's own Chat Completions endpoint, with storage off and prompt-cache keys on. */
 export class OpenAIChatModel extends ChatCompletionsModel {
   constructor(options: OpenAIChatOptions) {
-    if (typeof options.apiKey !== 'string' || options.apiKey === '') {
-      throw new TypeError('apiKey must be a non-empty string.');
-    }
+    checkCredential(options.apiKey, 'apiKey');
     super({
       ...options,
       provider: 'openai',

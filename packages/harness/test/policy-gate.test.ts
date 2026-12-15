@@ -171,3 +171,63 @@ it('keeps existing grants when the clock cannot supply a finite expiry', () => {
   now = -Infinity;
   assert.equal(grants.has('one'), false);
 });
+
+it('honors cancellation from the grant clock on lookup and insertion', async () => {
+  for (const existing of [true, false]) {
+    const controller = new AbortController();
+    let cancel = false;
+    const grants = new GrantCache({
+      clock: {
+        now() {
+          if (cancel) controller.abort(new Error('grant cancelled'));
+          return 0;
+        },
+        sleep: async () => {},
+      },
+    });
+    if (existing) grants.grant(call.name, 100);
+    cancel = true;
+    const gate = new PolicyGate({
+      grants,
+      policy: { decide: async () => ({ ask: { prompt: 'Allow?' } }) },
+      approver: { approve: async () => ({ approved: true, grant: { ttlMs: 100 } }) },
+    });
+    await assert.rejects(
+      gate.check(call, controller.signal),
+      (e) => e === controller.signal.reason,
+    );
+    assert.equal(grants.has(call.name), existing);
+  }
+});
+
+it('skips the approver if scheduling its deadline cancels the run', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const gate = new PolicyGate({
+    policy: { decide: async () => ({ ask: { prompt: 'Allow?' } }) },
+    clock: {
+      now: () => 0,
+      sleep: async () => {
+        controller.abort();
+      },
+    },
+    approver: {
+      approve: async () => {
+        calls++;
+        return { approved: true };
+      },
+    },
+  });
+  await assert.rejects(gate.check(call, controller.signal), (e) => e === controller.signal.reason);
+  assert.equal(calls, 0);
+});
+
+it('revokes a timed grant when the clock moves before issuance', () => {
+  let now = 100;
+  const grants = new GrantCache({ clock: { now: () => now, sleep: async () => {} } });
+  grants.grant('read', 10);
+  now = 99;
+  assert.equal(grants.has('read'), false);
+  now = 105;
+  assert.equal(grants.has('read'), false);
+});

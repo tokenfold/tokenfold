@@ -1,4 +1,4 @@
-import { McpProtocolError } from './errors.ts';
+import { McpProtocolError } from './errors/mcp-protocol-error.ts';
 
 /** Stop serialization on oversized leaves or collections before building the complete string. */
 export function stringifyBounded(value: object, maxBytes: number): string {

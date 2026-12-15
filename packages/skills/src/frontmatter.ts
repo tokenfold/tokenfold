@@ -1,5 +1,6 @@
 import { requireInteger } from '@tokenfold/util';
 import type { Diagnostic, Frontmatter, FrontmatterValue } from './types.ts';
+import { YamlProblem } from './yaml-problem.ts';
 
 export interface FrontmatterLimits {
   /** Largest frontmatter block, in characters. Defaults to 64 KiB. */
@@ -20,6 +21,8 @@ export interface ParsedSkillMarkdown {
 }
 
 const KEY = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+/** Keys that would reach or shadow `Object.prototype` machinery. Refused everywhere. */
+const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const BOOLEANS: Readonly<Record<string, boolean>> = {
   true: true,
   True: true,
@@ -107,7 +110,7 @@ export class FrontmatterParser {
   ): string {
     const out: string[] = ['---'];
     for (const [key, value] of Object.entries(fields)) {
-      if (!KEY.test(key)) throw new TypeError(`Invalid frontmatter key: ${JSON.stringify(key)}.`);
+      if (!validKey(key)) throw new TypeError(`Invalid frontmatter key: ${JSON.stringify(key)}.`);
       if (typeof value === 'string') out.push(`${key}: ${JSON.stringify(value)}`);
       else if (typeof value === 'boolean') out.push(`${key}: ${value}`);
       else if (Array.isArray(value)) {
@@ -119,7 +122,7 @@ export class FrontmatterParser {
         if (entries.length === 0) continue;
         out.push(`${key}:`);
         for (const [name, item] of entries) {
-          if (!KEY.test(name))
+          if (!validKey(name))
             throw new TypeError(`Invalid frontmatter key: ${JSON.stringify(name)}.`);
           out.push(`  ${name}: ${JSON.stringify(item)}`);
         }
@@ -156,8 +159,8 @@ export class FrontmatterParser {
         skipNested();
         continue;
       }
-      if (key === '<<') {
-        diagnostics.push(error('unsupported_yaml', 'Merge keys are not supported.', line.number));
+      if (RESERVED_KEYS.has(key)) {
+        diagnostics.push(error('reserved_key', `The key ${key} is reserved.`, line.number));
         skipNested();
         continue;
       }
@@ -185,16 +188,16 @@ export class FrontmatterParser {
           while (i < lines.length && (isBlank(lines[i]!) || lines[i]!.indent > 0))
             nested.push(lines[i++]!);
           const value = this.#nested(nested, line.number);
-          if (value !== undefined) fields[key] = value;
+          if (value !== undefined) setOwn(fields, key, value);
         } else if (/^[|>][+-]?\d?$/.test(raw)) {
           // A block string keeps `#` lines as text; it ends at the next unindented line.
           const nested: Line[] = [];
           while (i < lines.length && (lines[i]!.text.trim() === '' || lines[i]!.indent > 0))
             nested.push(lines[i++]!);
-          fields[key] = blockScalar(raw, nested);
+          setOwn(fields, key, blockScalar(raw, nested));
         } else {
           const value = this.#inline(raw, line.number);
-          if (value !== undefined) fields[key] = value;
+          if (value !== undefined) setOwn(fields, key, value);
         }
       } catch (problem) {
         if (!(problem instanceof YamlProblem)) throw problem;
@@ -270,6 +273,8 @@ export class FrontmatterParser {
       const name = colon < 0 ? '' : text.slice(0, colon).trim();
       if (colon < 0 || !KEY.test(name))
         throw new YamlProblem('invalid_value', 'Expected `key: value` in a map.', l.number);
+      if (RESERVED_KEYS.has(name))
+        throw new YamlProblem('reserved_key', `The key ${name} is reserved.`, l.number);
       const raw = stripComment(text.slice(colon + 1)).trim();
       refuseSpecial(raw, l.number);
       if (raw === '' || raw.startsWith('[') || raw.startsWith('{') || /^[|>]/.test(raw)) {
@@ -281,21 +286,24 @@ export class FrontmatterParser {
       }
       if (Object.hasOwn(map, name))
         throw new YamlProblem('duplicate_key', `Duplicate key ${name}.`, l.number);
-      map[name] = scalarText(raw, l.number);
+      setOwn(map, name, scalarText(raw, l.number));
     }
     return map;
   }
 }
 
-class YamlProblem extends Error {
-  readonly code: string;
-  readonly line: number;
+function validKey(key: string): boolean {
+  return KEY.test(key) && !RESERVED_KEYS.has(key);
+}
 
-  constructor(code: string, message: string, line: number) {
-    super(message);
-    this.code = code;
-    this.line = line;
-  }
+/** Defines an own property, so no key can reach a prototype setter such as `__proto__`. */
+function setOwn<V>(target: Record<string, V>, key: string, value: V): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 function error(code: string, message: string, line: number): Diagnostic {

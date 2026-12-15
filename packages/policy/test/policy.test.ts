@@ -392,6 +392,15 @@ describe('DecisionLog', () => {
     finalCode: 'permitted',
   });
 
+  it('releases in-memory audit records only on explicit sink disposal', async () => {
+    const sink = new MemoryDecisionSink();
+    const row = await new DecisionLog(sink).append(body(1));
+    assert.equal(sink.records.length, 1);
+    await sink[Symbol.asyncDispose]();
+    assert.deepEqual(sink.records, []);
+    await assert.rejects(sink.append(row), { code: 'closed' });
+  });
+
   it('bounds verification and closes a pending reader on cancellation', async () => {
     const log = new DecisionLog(new MemoryDecisionSink());
     const rows = [await log.append(body(1)), await log.append(body(2))];
@@ -854,6 +863,7 @@ describe('Enforcer', () => {
       { at: NaN },
       { reason: 4 },
       { args: [] },
+      { args: { amount: 5 }, grant: { ttlMs: 100 } },
       { grant: { once: 'yes' } },
       { grant: new Map() },
       { grant: new Date() },
@@ -1087,33 +1097,34 @@ describe('Enforcer', () => {
     assert.equal(calls, 4);
   });
 
-  it('asks again when the clock cannot verify a cached grant', async () => {
-    let invalidReading = false;
-    let approvals = 0;
-    const { enforcer } = await setup({
-      clock: {
-        now: () => {
-          if (!invalidReading) return 100;
-          invalidReading = false;
-          return -Infinity;
+  for (const reading of [-Infinity, 99])
+    it(`asks again when the grant clock reads ${reading} after issuance at 100`, async () => {
+      let invalidReading = false;
+      let approvals = 0;
+      const { enforcer } = await setup({
+        clock: {
+          now: () => {
+            if (!invalidReading) return 100;
+            invalidReading = false;
+            return reading;
+          },
+          sleep: async () => {},
         },
-        sleep: async () => {},
-      },
-      approver: {
-        approve: async () => ({
-          approved: ++approvals === 1,
-          approver: 'reviewer',
-          reason: 'decision',
-          at: 100,
-          ...(approvals === 1 ? { grant: { ttlMs: 500 } } : {}),
-        }),
-      },
+        approver: {
+          approve: async () => ({
+            approved: ++approvals === 1,
+            approver: 'reviewer',
+            reason: 'decision',
+            at: 100,
+            ...(approvals === 1 ? { grant: { ttlMs: 500 } } : {}),
+          }),
+        },
+      });
+      assert.equal((await enforcer.enforce(payment)).allowed, true);
+      invalidReading = true;
+      assert.equal((await enforcer.enforce(payment)).allowed, false);
+      assert.equal(approvals, 2);
     });
-    assert.equal((await enforcer.enforce(payment)).allowed, true);
-    invalidReading = true;
-    assert.equal((await enforcer.enforce(payment)).allowed, false);
-    assert.equal(approvals, 2);
-  });
 
   it('rejects an unavailable audit timestamp without exposing the clock diagnostic', async () => {
     const cause = new Error('private clock diagnostic');

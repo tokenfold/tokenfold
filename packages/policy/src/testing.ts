@@ -1,4 +1,5 @@
 import { canonicalJson, type Json, TokenfoldError } from '@tokenfold/util';
+import { type ConformanceCase, conformanceCases } from '@tokenfold/util/testing';
 import { DecisionLog, type DecisionSink, GENESIS } from './decision-log.ts';
 import type {
   ApprovalOutcome,
@@ -16,10 +17,7 @@ export interface DecisionSinkFixture {
   read(signal?: AbortSignal): readonly DecisionRecord[] | Promise<readonly DecisionRecord[]>;
 }
 
-export interface ConformanceCase {
-  readonly name: string;
-  run(signal?: AbortSignal): Promise<void>;
-}
+export type { ConformanceCase } from '@tokenfold/util/testing';
 
 function body(id: string): DecisionBody {
   return {
@@ -48,11 +46,10 @@ function contents(records: readonly DecisionRecord[]): string {
 export function decisionSinkConformance(
   create: (signal?: AbortSignal) => DecisionSinkFixture | Promise<DecisionSinkFixture>,
 ): ConformanceCase[] {
-  return [
+  return conformanceCases([
     {
       name: 'persists independent decision records in append order',
       async run(signal) {
-        signal?.throwIfAborted();
         const { sink, read } = await create(signal);
         const chain = new DecisionLog({ append: async () => {} });
         const first = await chain.append(body('first'), signal);
@@ -71,7 +68,6 @@ export function decisionSinkConformance(
     {
       name: 'rejects an aborted append and preserves the existing decision chain',
       async run(signal) {
-        signal?.throwIfAborted();
         const { sink, read } = await create(signal);
         const chain = new DecisionLog({ append: async () => {} });
         const first = await chain.append(body('first'), signal);
@@ -92,11 +88,13 @@ export function decisionSinkConformance(
         throw new TokenfoldError('conformance_failed', 'An aborted decision append must reject.');
       },
     },
-  ];
+  ]);
 }
 
 /** Checks the precedence of the policy language against a fresh engine per case. */
-export function policyEngineConformance(create: () => PolicyEngine): ConformanceCase[] {
+export function policyEngineConformance(
+  create: (signal?: AbortSignal) => PolicyEngine,
+): ConformanceCase[] {
   const cases: readonly { name: string; effects: readonly Rule['effect'][]; outcome: Outcome }[] = [
     { name: 'denies a request without a matching permit', effects: [], outcome: 'deny' },
     { name: 'allows a matching permit', effects: ['permit'], outcome: 'allow' },
@@ -111,35 +109,42 @@ export function policyEngineConformance(create: () => PolicyEngine): Conformance
       outcome: 'deny',
     },
   ];
-  return cases.map(({ name, effects, outcome }) => ({
-    name,
-    async run(signal?: AbortSignal): Promise<void> {
-      signal?.throwIfAborted();
-      const doc: PolicyDocument = {
-        schema: 'tokenfold.policy.v1',
-        version: '1',
-        rules: effects.map((effect) => ({ id: effect, effect, tools: ['lookup'] })),
-      };
-      const result = create().evaluate(doc, { agent: 'sample', tool: 'lookup', inputs: {} });
-      if (result.outcome !== outcome || result.errors.length !== 0)
-        throw new TokenfoldError('conformance_failed', name);
-    },
-  }));
+  return conformanceCases(
+    cases.map(({ name, effects, outcome }) => ({
+      name,
+      async run(signal: AbortSignal): Promise<void> {
+        signal?.throwIfAborted();
+        const doc: PolicyDocument = {
+          schema: 'tokenfold.policy.v1',
+          version: '1',
+          rules: effects.map((effect) => ({ id: effect, effect, tools: ['lookup'] })),
+        };
+        const result = create(signal).evaluate(doc, {
+          agent: 'sample',
+          tool: 'lookup',
+          inputs: {},
+        });
+        if (result.outcome !== outcome || result.errors.length !== 0)
+          throw new TokenfoldError('conformance_failed', name);
+      },
+    })),
+  );
 }
 
 /** An already cancelled request can be declined or rejected, but can never be approved. */
-export function policyApproverConformance(create: () => PolicyApprover): ConformanceCase[] {
-  return [
+export function policyApproverConformance(
+  create: (signal?: AbortSignal) => PolicyApprover,
+): ConformanceCase[] {
+  return conformanceCases([
     {
       name: 'refuses an approval request whose signal is already aborted',
-      async run(signal?: AbortSignal): Promise<void> {
-        signal?.throwIfAborted();
+      async run(signal: AbortSignal): Promise<void> {
         const sample = body('cancelled');
         const request = {
           request: sample.request,
           decision: { ...sample.decision, outcome: 'escalate' as const, code: 'approval_required' },
         };
-        const approver = create();
+        const approver = create(signal);
         let response: ApprovalOutcome;
         try {
           response = await approver.approve(request, AbortSignal.abort());
@@ -153,5 +158,5 @@ export function policyApproverConformance(create: () => PolicyApprover): Conform
           );
       },
     },
-  ];
+  ]);
 }

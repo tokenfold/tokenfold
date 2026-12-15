@@ -8,7 +8,11 @@ import { SkillError } from './errors.ts';
 export interface SkillSource {
   /** Every file path that starts with `prefix` (`''` lists everything). Order does not matter. */
   list(prefix: string, signal?: AbortSignal): AsyncIterable<string>;
-  /** A file's bytes, optionally limited to the first maxBytes bytes. Rejects with `SkillError` (`not_found`) when there is no such file. */
+  /**
+   * A file's bytes. With `maxBytes`, at most that many: the file's first `maxBytes` bytes, or the
+   * whole file when it is shorter. Rejects with `SkillError` (`not_found`) when there is no such
+   * file.
+   */
   read(path: string, signal?: AbortSignal, maxBytes?: number): Promise<Uint8Array>;
 }
 

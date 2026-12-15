@@ -2,6 +2,7 @@
 // NOTICE). Annotating checks record which properties and items a schema evaluated. Only schemas that
 // use those keywords compile into these closures.
 
+import type { BoundedPattern } from './bounded-pattern.ts';
 import { isObject } from './checks.ts';
 import type { Check } from './types.ts';
 
@@ -93,7 +94,7 @@ export function annotateAll(plain: Check, parts: readonly AnnotatingCheck[]): An
 /** `properties`, `patternProperties` and `additionalProperties`. */
 export function annotateObject(
   props: readonly (readonly [string, Check])[],
-  patterns: readonly (readonly [RegExp, Check])[],
+  patterns: readonly (readonly [BoundedPattern, Check])[],
   additional: Check | undefined,
 ): AnnotatingCheck {
   const declared = new Set(props.map(([k]) => k));

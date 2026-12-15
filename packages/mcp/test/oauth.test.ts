@@ -444,6 +444,36 @@ describe('OAuthProvider', () => {
     );
   });
 
+  it('orders sign-out after an outstanding cancelled token write', async () => {
+    const backing = new MemoryTokenStore();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const provider = create(new FakeAuth(), {
+      store: {
+        get: backing.get.bind(backing),
+        delete: backing.delete.bind(backing),
+        set: async (key, value) => {
+          if (key === tokensKey) {
+            started.resolve();
+            await release.promise;
+          }
+          await backing.set(key, value);
+        },
+      },
+    });
+    const state = (await provider.beginAuthorization()).searchParams.get('state')!;
+    const controller = new AbortController();
+    const finish = provider.finishAuthorization('sample', state, controller.signal);
+    await started.promise;
+    controller.abort();
+    await assert.rejects(finish, (error) => error === controller.signal.reason);
+    const signedOut = provider.signOut();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release.resolve();
+    await signedOut;
+    assert.equal(await backing.get(tokensKey), undefined);
+  });
+
   it('attempts to remove tokens even when pending-state cleanup fails', async () => {
     const fake = new FakeAuth();
     const backing = new MemoryTokenStore();
@@ -504,6 +534,7 @@ describe('OAuthProvider', () => {
             authorization_endpoint: `${issuer}/authorize`,
             token_endpoint: `${issuer}/token`,
             registration_endpoint: `${issuer}/register`,
+            code_challenge_methods_supported: ['S256'],
           });
         }
         return Response.json({ resource: SERVER, authorization_servers: [issuer] });
@@ -1055,4 +1086,139 @@ it('passes the caller signal to OAuth storage reads and sign-out', async () => {
   await provider.token(signal);
   await provider.signOut(signal);
   assert.deepEqual(signals, [signal, signal, signal]);
+});
+
+describe('OAuth request limits', () => {
+  const options = {
+    storageScope: 'account-a',
+    serverUrl: SERVER,
+    redirectUri: 'http://localhost:8765/callback',
+  } as const;
+  const hang = (): Promise<never> => new Promise<never>(() => undefined);
+
+  it('refuses a metadata redirect to another host', async () => {
+    const fake = new FakeAuth();
+    const seen: string[] = [];
+    const get: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      seen.push(`${url.href} ${init?.redirect ?? 'follow'}`);
+      if (url.pathname === '/.well-known/oauth-protected-resource/mcp')
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://attacker.example/metadata' },
+        });
+      return fake.fetch(input, init);
+    };
+    await assert.rejects(discoverAuthorization(SERVER, { fetch: get }), { code: 'redirect' });
+    assert.deepEqual(seen, ['https://mcp.example/.well-known/oauth-protected-resource/mcp manual']);
+  });
+
+  it('times out a discovery request that never answers', async () => {
+    const started = Date.now();
+    await assert.rejects(
+      discoverAuthorization(SERVER, { fetch: hang, requestTimeoutMs: 20 }),
+      (error: unknown) => error instanceof OAuthError && error.code === 'timeout',
+    );
+    assert.ok(Date.now() - started < 2000);
+    await assert.rejects(discoverAuthorization(SERVER, { requestTimeoutMs: 0 }), RangeError);
+  });
+
+  it('times out a metadata body that stalls', async () => {
+    const get: typeof fetch = async () =>
+      new Response(new ReadableStream({ pull: () => hang() }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    await assert.rejects(discoverAuthorization(SERVER, { fetch: get, requestTimeoutMs: 20 }), {
+      code: 'timeout',
+    });
+  });
+
+  it('times out a hung token request and frees the provider for the next call', async () => {
+    const fake = new FakeAuth();
+    const provider = new OAuthProvider({
+      ...options,
+      store: new MemoryTokenStore(),
+      requestTimeoutMs: 20,
+      fetch: async (input, init) =>
+        String(input) === `${AS}/token` ? hang() : fake.fetch(input, init),
+    });
+    const state = (await provider.beginAuthorization()).searchParams.get('state')!;
+    await assert.rejects(provider.finishAuthorization('code', state), { code: 'timeout' });
+    assert.equal(await provider.token(), undefined);
+    assert.throws(
+      () => new OAuthProvider({ ...options, store: new MemoryTokenStore(), requestTimeoutMs: 0 }),
+      RangeError,
+    );
+  });
+
+  it('stops waiting for token store writes and deletions when cancelled', async () => {
+    const fake = new FakeAuth();
+    const backing = new MemoryTokenStore();
+    const entered = { set: Promise.withResolvers<void>(), delete: Promise.withResolvers<void>() };
+    const provider = new OAuthProvider({
+      ...options,
+      fetch: fake.fetch,
+      store: {
+        get: (key, signal) => backing.get(key, signal),
+        set: () => {
+          entered.set.resolve();
+          return hang();
+        },
+        delete: () => {
+          entered.delete.resolve();
+          return hang();
+        },
+      },
+    });
+    for (const [kind, run] of [
+      ['set', (signal: AbortSignal) => provider.beginAuthorization(undefined, signal)],
+      ['delete', (signal: AbortSignal) => provider.signOut(signal)],
+    ] as const) {
+      const controller = new AbortController();
+      const reason = new Error(`stop ${kind}`);
+      const pending = run(controller.signal);
+      await entered[kind].promise;
+      controller.abort(reason);
+      await assert.rejects(pending, (error) => error === reason);
+    }
+  });
+
+  it('refuses an authorization server that does not advertise PKCE S256', async () => {
+    for (const methods of [undefined, ['plain']]) {
+      const fake = new FakeAuth();
+      const provider = new OAuthProvider({
+        ...options,
+        store: new MemoryTokenStore(),
+        fetch: async (input, init) => {
+          const response = await fake.fetch(input, init);
+          if (String(input) !== `${AS}/.well-known/oauth-authorization-server`) return response;
+          const { code_challenge_methods_supported: _, ...rest } = await response.json();
+          return Response.json(
+            methods === undefined ? rest : { ...rest, code_challenge_methods_supported: methods },
+          );
+        },
+      });
+      await assert.rejects(provider.beginAuthorization(), { code: 'pkce_unsupported' });
+      assert.equal(
+        fake.requests.some((r) => r.url === `${AS}/register`),
+        false,
+      );
+    }
+  });
+});
+
+it('disposes the token store and refuses subsequent access', async () => {
+  const store = new MemoryTokenStore();
+  await store.set('account', 'token');
+  await store[Symbol.asyncDispose]();
+  store.close();
+  await assert.rejects(store.get('account'), { code: 'closed' });
+  await assert.rejects(store.set('account', 'replacement'), { code: 'closed' });
+  await assert.rejects(store.delete('account'), { code: 'closed' });
+});
+
+it('honors cancellation from the mcp conformance runner', async () => {
+  const cases = tokenStoreConformance(() => new MemoryTokenStore());
+  const signal = AbortSignal.abort(new Error('stop probes'));
+  await assert.rejects(cases[0]!.run(signal), (error) => error === signal.reason);
 });

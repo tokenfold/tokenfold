@@ -997,6 +997,24 @@ describe('Compactor', () => {
     await assert.rejects(compactor.recover(messages, cancelled), /cancelled/);
   });
 
+  it('honors cancellation from the tool-result clearing listener', async () => {
+    const controller = new AbortController();
+    const compactor = new Compactor({
+      store: new MemorySessionStore(),
+      contextWindow: 4096,
+      keepRecentTokens: 1,
+      summarizer: new ScriptedModel([]),
+      onEvent: (event) => {
+        if (event.type === 'tool_results_cleared') controller.abort();
+      },
+    });
+    const messages = [userMessage('start'), ...toolTurn('one', big(6000)), userMessage('next')];
+    await assert.rejects(
+      compactor.prepare(messages, controller.signal),
+      (e) => e === controller.signal.reason,
+    );
+  });
+
   it('clears large old tool results before summarizing', async () => {
     const events: CompactionEvent[] = [];
     const store = new MemorySessionStore();

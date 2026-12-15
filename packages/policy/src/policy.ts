@@ -180,9 +180,13 @@ export class Policy {
   }
 }
 
-/** A canonical path, or undefined when it escapes with `..` or carries control characters. */
-export function canonicalPath(path: string): string | undefined {
+/**
+ * A canonical path in Unicode NFC, or undefined when it escapes with `..` or carries control
+ * characters.
+ */
+export function canonicalPath(input: string): string | undefined {
   // An empty path is the root, as workspaces read it.
+  const path = input.normalize('NFC');
   if (/%2e%2e/i.test(path)) return undefined;
   for (const char of path) {
     const code = char.codePointAt(0)!;

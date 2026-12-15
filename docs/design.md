@@ -77,6 +77,8 @@ Contributor instructions and required checks are in [AGENTS.md](../AGENTS.md).
     `ProviderError extends TokenfoldError`). Errors carry `cause` and never include secrets or
     response bodies.
 
+Adapter conformance cases in the package `/testing` entry points accept `run(signal?, timeoutMs?)`. Each probe defaults to a 5,000 ms deadline. Model and MCP transport suites also accept a suite-wide timeout. An aborted probe rejects with its caller’s reason.
+
 ### Modern TypeScript
 
 17. **TypeScript 7, targeting ES2024, with strict settings:** `strict`, `exactOptionalPropertyTypes`,
@@ -102,15 +104,39 @@ Contributor instructions and required checks are in [AGENTS.md](../AGENTS.md).
 | `@tokenfold/ai` | Message model, the `Model` port and `BaseModel`, fetch-based providers, model decorators, cost | util | 1,500 core + about 600 per provider |
 | `@tokenfold/agent` | `Agent` (one run of the tool loop), the `Tool` port and `BaseTool`, the ports the agent uses. `/wire` is the run-event stream | ai, schema, util | 1,600 + 300 wire |
 | `@tokenfold/harness` | `Harness`, `SessionStore`, `Compactor`, `SystemPromptBuilder`, `ToolPolicy`, approvals | agent, ai, util | 1,500 |
-| `@tokenfold/runtime` | `Workspace`, `Shell`, `ScriptEngine` and `DurableStep` ports; memory implementations; workspace, shell and codemode tools; `DurableAgent` | agent, util | 1,200 |
+| `@tokenfold/runtime` | `Workspace`, `Shell`, `ScriptEngine` and `DurableStep` ports; memory implementations; workspace, shell and codemode tools; `DurableAgent` | agent, ai, schema, util | 1,200 |
 | `@tokenfold/skills` | `FrontmatterParser`, `SkillLoader`, `SkillRegistry`, `buildBundle`, `BundleSigner`, `SkillBundle`, `SkillTool` | util | 1,000 |
 | `@tokenfold/evals` | `EvalSuite`, scorers, `LlmJudge`, `Comparator`, reporters | util | 1,000 |
 | `@tokenfold/policy` | `Policy`, `RuleEngine`, `Enforcer`, `DecisionLog`, `PolicyReplayer`, `EnforcerToolPolicy` | util | 1,200 |
 | `@tokenfold/telemetry` | `Tracer`, `Span`, `Meter`, samplers, `Redactor`, sinks. `/otlp`, `/genai` and `/testing` | util | 1,300 |
-| `@tokenfold/mcp` | `McpClient`, `StreamableHttpTransport`, `McpToolset`. `/oauth` and `/server` | agent, util (+ optional peer `@modelcontextprotocol/server`) | 1,800 |
-| `@tokenfold/quickjs` | `QuickJsEngine implements ScriptEngine`, with a fixed seed and clock so scripts replay | runtime, `quickjs-wasi` | 400 |
+| `@tokenfold/mcp` | `McpClient`, `StreamableHttpTransport`, `McpToolset`. `/oauth`, `/server` and `/testing` | agent, ai, util (+ optional peer `@modelcontextprotocol/server`) | 1,800 |
+| `@tokenfold/quickjs` | `QuickJsEngine implements ScriptEngine`, with a fixed seed and clock so scripts replay | runtime, util, `quickjs-wasi` | 400 |
 
 A package that grows past its budget by more than 50% gets reviewed to see whether it should split.
+
+### December 2026 package review
+
+Nine packages crossed the review threshold, counting all TypeScript lines under each package’s
+`src/`, including comments and conformance helpers. The review retained the existing public
+imports for all nine.
+
+| Package | Source lines | Reason to keep the boundary |
+|---|---:|---|
+| util | 1,183 | The shared primitives have no package dependencies. Consumers can import them individually. |
+| schema | 3,872 | Compilation, validation and diagnostics share schema traversal and reference resolution. Optional formats already have a separate entry. |
+| harness | 2,469 | Session restoration, compaction and approvals are parts of the same agent-run lifecycle. Conformance helpers have their own entry. |
+| runtime | 3,658 | Workspace, shell and durable-step implementations can be imported independently. The conformance entry accounts for 856 lines. |
+| skills | 2,676 | Loading, bundling and registration share the skill representation. A registry-only import excludes the loader and bundle signer. |
+| evals | 1,806 | The suite coordinates checks, judges and comparisons. Importing the suite excludes the reporters. |
+| policy | 1,885 | Rule evaluation, enforcement and replay share one decision model. Importing `Policy` excludes the enforcer and replayer. |
+| telemetry | 2,576 | OTLP export and GenAI instrumentation already have separate entries. Importing the redactor pulls in only its option and text helpers. |
+| mcp | 3,934 | The client and transport share protocol handling. OAuth and the optional server integration already have separate entries. |
+
+Source lines measure maintenance scope. To check the cost to consumers, the review also bundled
+individual named imports from the packed ESM packages. For example, a minified, gzipped
+`MemoryWorkspace` import measured 1,956 bytes and included only workspace, option and error
+modules. `pnpm size` enforces gzip budgets for the package roots and the runtime subpaths listed
+in `scripts/check-size.ts`. The packed-package checks cover public entry-point resolution.
 
 ### Dependency graph
 
@@ -120,10 +146,19 @@ graph TD
   ai --> util
   agent --> ai
   agent --> schema
+  agent --> util
   harness --> agent
+  harness --> ai
+  harness --> util
   runtime --> agent
+  runtime --> ai
+  runtime --> schema
+  runtime --> util
   mcp --> agent
+  mcp --> ai
+  mcp --> util
   quickjs --> runtime
+  quickjs --> util
   skills --> util
   evals --> util
   policy --> util
@@ -145,7 +180,7 @@ conformance suites check that the shapes stay compatible.
 
 | Conflict | Resolution |
 |---|---|
-| Three tool shapes: `ToolSpec` (ai), `Tool` (agent), `AgentTool` (mcp) | `ai.ToolSpec` is what is sent to the model. `agent.Tool` is the only executable tool interface. `McpToolset` returns `Tool[]` |
+| Three tool shapes: `ToolSpec` (ai), `Tool` (agent), `McpTool` (mcp) | `ai.ToolSpec` is what is sent to the model. `agent.Tool` is the only executable tool interface. `McpTool` is the server's description of a tool, and `McpToolset` turns each approved one into a `Tool` |
 | Content types for tool results | `ToolResult.content` uses `ai.Part`, limited to text and image |
 | Two policy hooks | The agent has `ToolGate`. Harness has `ToolPolicy` (allow, deny, ask, rewrite) and turns it into a `ToolGate`. `policy` provides `EnforcerToolPolicy` |
 | Two approval types | Harness: `ApprovalPrompt` and `Approver`. Policy: `ApprovalRequest` and `PolicyApprover` |
@@ -168,8 +203,14 @@ export type JsonObject = { [k: string]: Json };
 export type Digest = string & { readonly __brand: 'Digest' };                    // "sha256:<hex>"
 
 export function sha256(data: string | Uint8Array, signal?: AbortSignal): Promise<Digest>;
+export function isDigest(value: unknown): value is Digest;
+export function parseDigest(value: unknown): Digest;                              // throws TokenfoldError('invalid_digest')
+export function digestEquals(a: Digest, b: Digest): boolean;                      // constant time
+export function isJsonObject(value: unknown): value is JsonObject;
+export function randomId(): string;
+export function copyJson<T extends Json>(value: T, options?: { maxBytes?: number; maxDepth?: number }): T; // detached copy in property order; same byte and depth budgets as canonicalJson
 export function canonicalJson(value: Json, options?: { maxBytes?: number; maxDepth?: number }): string;                               // RFC 8785
-export function globMatch(pattern: string, value: string, o?: { ignoreCase?: boolean }): boolean;
+export function globMatch(pattern: string, value: string, o?: { ignoreCase?: boolean }): boolean;  // a `**` segment before `/` matches zero or more directories
 export function clip(text: string, maxChars: number, marker?: string): string;
 export function base64Encode(bytes: Uint8Array, o?: { url?: boolean }): string;
 export function base64Decode(text: string): Uint8Array;
@@ -179,21 +220,23 @@ export class SystemClock implements Clock { constructor(options?: { maxPending?:
 export class ManualClock implements Clock { constructor(start?: number, options?: { maxPending?: number }); advance(ms: number): void; close(): void; [Symbol.asyncDispose](): Promise<void> } // maxPending defaults to 10,000
 
 export class Semaphore {
-  constructor(o: { limit: number; maxWaiting?: number });
+  constructor(o: { limit: number; maxWaiting?: number; maxMapItems?: number }); // map_limit above 100,000 results per call by default
   run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T>;
   close(): void; [Symbol.asyncDispose](): Promise<void>; // refuse waiting and future work
-  map<T, R>(items: Iterable<T>, fn: (item: T, i: number) => Promise<R>, signal?: AbortSignal): Promise<R[]>;
+  map<T, R>(items: Iterable<T>, fn: (item: T, i: number) => Promise<R>, signal?: AbortSignal): Promise<R[]>;  // pool of `limit` workers pulling lazily; never fills the waiting queue
 }
+export class MemoryPromptLock { run<T>(name: string, work: () => Promise<T>, signal: AbortSignal): Promise<T>; complete(name: string, signal: AbortSignal): Promise<void>; close(): void; [Symbol.asyncDispose](): Promise<void> }
 export class BoundedQueue<T> {                                                    // drops the oldest item and counts drops
   constructor(o: { maxItems: number; maxSize?: number; sizeOf?(item: T): number });
   close(): void; [Symbol.asyncDispose](): Promise<void>; // release buffered entries
-  push(item: T): void; drain(): T[]; readonly length: number; readonly size: number; readonly dropped: number;
+  push(item: T): void; toArray(): T[]; drain(): T[]; readonly length: number; readonly size: number; readonly dropped: number;
 }
 export class Glob { constructor(pattern: string, o?: { ignoreCase?: boolean }); matches(value: string): boolean; readonly literal: boolean }
 export function requireString(...): string; /* also requireInteger, requireNumber, requireFunction, requireOneOf: option checks for constructors */
 export function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T>;  // stops waiting when the signal aborts
 export function readChunks(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Uint8Array>;  // cancels the reader on abort or early exit
 export function safeCall<A extends unknown[]>(fn: ((...a: A) => unknown) | undefined, args: A, onError?: (e: unknown) => void): void;  // calls an observer; throws and rejections go to onError
+// '/testing': clockConformance(create, { timeoutMs? }?), conformanceCases(probes, { timeoutMs?, maxCases? }?) // run(signal?) forwards cancellation; 5 s default per case
 ```
 
 ### `@tokenfold/schema`
@@ -204,7 +247,8 @@ Suite for both drafts, except for the documented gaps listed in its README.
 ```ts
 export class SchemaCompiler {
   constructor(o?: { draft?: '2020-12' | '7'; formats?: Readonly<Record<string, FormatCheck>>; documents?: Readonly<Record<string, JsonSchema>>;
-    unknownKeywords?: 'ignore' | 'reject'; unresolvedRefs?: 'throw' | 'reject'; maxIssues?: number; maxDepth?: number; maxPatterns?: number; maxSchemaBytes?: number });
+    unknownKeywords?: 'ignore' | 'reject'; unresolvedRefs?: 'throw' | 'reject'; maxIssues?: number; maxDepth?: number; maxPatterns?: number; maxSchemaBytes?: number;
+    maxPatternLength?: number; maxPatternInputLength?: number; untrustedPatterns?: boolean });  // 1,000 / 10,000 / true
   compile<const S extends JsonSchema>(schema: S): Validator<Static<S>>;           // throws SchemaError
 }
 export class Validator<T> implements StandardSchemaV1<unknown, T> {
@@ -225,6 +269,13 @@ export function jsonEqual(a: unknown, b: unknown): boolean;
 Not in this version: coercion of loosely typed input (`"42"` to `42`). Add it as a `Coercer` class if
 model output needs it.
 
+Patterns are screened before they run. With `untrustedPatterns` (the default) `compile` refuses a
+backreference, or a repeated group containing a quantifier whose repetitions are not separated by a
+literal the inner quantifier cannot match; `false` opts out for trusted schemas. Every pattern runs
+only on strings and property names up to `maxPatternInputLength`; longer ones do not match.
+`uniqueItems` buckets objects by a canonical encoding, so it is linear. Issue messages and path
+segments quote at most 200 characters.
+
 The compiler snapshots external documents at construction and the root schema at compilation. Each root and the entire document registry have separate `maxSchemaBytes` budgets, measured in UTF-8 bytes of compact JSON. The default is 1 MiB. Reading `validator.schema` returns a copy.
 
 ### `@tokenfold/ai`
@@ -240,11 +291,16 @@ earlier sketch:
 ```ts
 export interface Model { readonly id: string; readonly provider: string; readonly info: ModelInfo; stream(r: ModelRequest): AsyncIterable<ModelEvent> }
 export abstract class BaseModel implements Model { protected abstract request(r): ProviderRequest; protected abstract parse(body, r): AsyncIterable<ModelEvent>; protected mapError(res, signal?): Promise<ProviderError> }
-export class RetryingModel, TimeoutModel, FallbackModel implements Model;   // retry and fallback only before the first event
+export class RetryingModel, TimeoutModel, FallbackModel implements Model;   // retry and fallback only before the first event; FallbackModel(models, { maxModels? }?) defaults to 64 models
 // TimeoutModel accepts firstEventMs, idleMs and an optional Clock for deadlines.
 // Bedrock honors maxEventBytes for binary frames (16 MiB by default).
 // BaseModelOptions.maxResponseBytes bounds successful streams (64 MiB by default).
 // maxErrorBodyBytes bounds the prefix used to classify HTTP errors (16 KiB by default, zero disables reading).
+// maxToolCallChars (1,000,000), maxToolCalls (128) and maxContentBlocks (512) bound each reply; maxRetryAfterMs (10 min) caps Retry-After.
+// checkCredential(value, name): keys must be visible ASCII; errors name the option, never the value.
+// Extra header names must be valid HTTP tokens.
+// Failures while building a request (request(), finalize()) become ProviderError request_failed, with no cause.
+// parseRetryAfter(headers, now?, maxMs?); parseToolArguments(raw, maxChars?). Calls without an id get a generated call_ id.
 // BaseModel passes the request signal to onPayload(body, signal). Hook failures stop the request with payload_error.
 // SigV4Signer reports credential acquisition or validation failures as invalid_credentials.
 export function complete(model, request, observer?): Promise<{ message: AssistantMessage; usage?: Usage }>;
@@ -259,12 +315,14 @@ export class ProviderError, AuthenticationError, RateLimitError, ContextOverflow
 // and epoch milliseconds as numbers when safe or bigint otherwise.
 // strictTools option on every provider: a StrictToolTransform port (StrictSchemaTransform satisfies it)
 // '/sse':        SseDecoder
-// '/testing':    ScriptedModel, textReply, toolCallReply, modelConformance
+// '/testing':    ScriptedModel(replies, { maxRequests? }), textReply, toolCallReply, modelConformance(create, { maxEvents?, timeoutMs? }?) // run(signal?) checks up to 10,000 events within 5,000 ms; latest 10,000 requests by default, original signals, close and async disposal
 ```
 
 Not yet built: `OpenAIResponsesModel`, Vertex AI, and Anthropic's message-threads beta.
 
 ### `@tokenfold/agent`
+
+The constructor snapshots its observer list. `AgentOptions.maxObservers` defaults to 64.
 
 Built. Changes from the earlier sketch, made while building:
 - `Tool.parse` is optional and takes and returns `JsonObject`. `BaseTool` implements it with a
@@ -280,22 +338,26 @@ Built. Changes from the earlier sketch, made while building:
 
 ```ts
 export class Agent {
-  constructor(o: AgentOptions);                // model, tools, limits, toolExecution, gate, resultFilter, steering, context, overflow, selector, observers, request, stopGraceMs, finalTurnNote, clock
+  constructor(o: AgentOptions);                // model, tools, limits, toolExecution, gate, resultFilter, steering, context, overflow, selector, observers, request, stopGraceMs, stopSaveMs (1,000 ms), observerTimeoutMs (5,000 ms), finalTurnNote, clock
+  // limits: maxTurns, maxToolCalls, maxInputTokens, maxOutputTokens, deadlineMs, maxConcurrency (4), maxToolResultChars (50,000),
+  //   maxToolResultImageBytes (10 MiB), maxToolResultParts (100), maxToolResultStructuredBytes (1 MiB; non-JSON dropped), maxProgressChars (4,096)
   run(input: RunInput): Promise<RunResult>;    // { system?, messages, checkpointer, signal, resume?, operationScope? } -> { messages, added, usage, end }
   static unresolvedCalls(messages): ToolCallPart[];
   readonly tools: ToolRegistry;
 }
 export abstract class BaseTool<I> implements Tool;   // validates input against its schema; normalizes string results
 export class FunctionTool<S extends Schema> extends BaseTool<Static<S>>;
-export class ToolRegistry;
+export class ToolRegistry { constructor(tools?, { maxTools? }?); readonly maxTools } // 10,000 by default, AgentOptions.maxTools configures the agent registry
 export function parseGateDecision(value: unknown): GateDecision; // throws on malformed verdicts
-export class MemoryCheckpointer implements Checkpointer;
+export class MemoryCheckpointer implements Checkpointer { close(): void; [Symbol.asyncDispose](): Promise<void> }
 export class PendingCheckpointError extends TokenfoldError { readonly settled: Promise<void> }
 export function awaitCheckpoint(write: Promise<void>, signal: AbortSignal): Promise<void>;
 // ports: Checkpointer, ToolGate, ToolResultFilter, SteeringSource, ContextPreparer, OverflowRecovery, ToolSelector, AgentObserver
-// internal collaborators: ToolExecutor, TurnRunner, BudgetTracker, EventDispatcher, Transcript
+//   (a port returning the wrong shape fails the run with a TypeError naming it; observers are bounded by observerTimeoutMs,
+//    and progress is coalesced to one delivery in flight per call, all delivered before its tool_end)
+// internal collaborators, one module each: ToolExecutor, TurnRunner, BudgetTracker, EventDispatcher, Transcript
 // '/wire':    RunEvent, Frame, parseFrame, toRunEvent, ReplayBuffer (subscribe, since, gap, async disposal; maxEvents 5,000, maxBytes 2,000,000, maxWaiters 1,024 by default; excess waiters get queue_full), WireObserver, SseCodec
-// '/testing': RecordingObserver, checkpointerConformance
+// '/testing': RecordingObserver({ maxEvents? }), checkpointerConformance // latest 10,000 by default, detached snapshots, close and async disposal
 ```
 
 If a checkpoint is still pending when its signal expires, the agent rejects with
@@ -311,25 +373,51 @@ Built. Changes from the earlier sketch, made while building:
 - `Compactor` takes `summarizer: Model | Summarizer`, plus `overheadTokens`, `onEvent`, `maxRetainedKeys` and `maxRetainedChars`. It adds
   `compactNow(signal, focus)`.
 - `SessionStore` methods take an optional signal. `HarnessOptions.maxRestoredMessages` bounds the messages accepted from a store read (default 100,000, or the configured memory store capacity).
+- The policy conformance suite snapshots up to 1,024 sample calls by default and supplies an independent copy to each policy invocation. Set `maxCalls` to change the limit.
 - Built-in policies accept an optional signal as the third argument to `decide`.
-- `GateChain` runs the policy before the agent's own gate. Successful chains return the last
+- `Harness` puts its `PolicyGate` ahead of the agent's own gate in a `GateChain`. The chain runs
+  gates in the order given and needs at least one. The constructor accepts up to 1,024 gates by default.
+  Set `maxGates` in the second constructor argument for larger chains. Successful chains return the last
   decision ID supplied by an allowing gate. A denial carries the denying gate’s decision.
-- `GrantCache.grant(tool, ttlMs, principal?)` and `has(tool, principal?)` scope timed approvals
+- `GrantCache.grant(tool, ttlMs, principal?, signal?)` and `has(tool, principal?, signal?)` scope timed approvals
   by tool, subject, tenant and delegated principal. Omitting the principal selects anonymous grants.
-  Identity fields longer than 256 characters require fresh approval.
+  Identity fields longer than 256 characters require fresh approval. Options: `clock`, `maxGrants`
+  (default 256) and `maxTtlMs` (default 1 hour). A longer `ttlMs` is shortened to `maxTtlMs`.
+  A clock reading earlier than issuance revokes that grant. Closing or disposing the cache revokes its grants. Later grants fail with code `closed`.
+- `ToolRulesPolicy` accepts up to `maxPatterns` tool-name globs across allow, ask and deny (default 10,000).
+- `ScriptedApprover` accepts up to `maxAnswers` scripted answers (default 10,000), independently of its request history.
+- Closing or disposing a `ScriptedApprover` releases both pending answers and request history.
+- `PolicyGate` options: `policy`, `approver?`, `principal?`, `grants?`, `approvalTimeoutMs?`
+  (default 600,000 ms, matching `Enforcer`) and `clock?`. An unanswered approval is denied with
+  `approval_timeout`. An approval that both edits the input and grants the tool is refused.
+  `HarnessOptions.approvalTimeoutMs` passes through.
+- Prompt, follow-up and steering input is bounded by `maxPromptChars` (default 1,000,000) and
+  `maxPromptImageBytes` (default 20 MiB), on `HarnessOptions` and `SteerQueue`. Invalid input
+  rejects; it never throws synchronously. A disposed `SteerQueue` refuses `open` and `push` with `closed`.
+- `Harness[Symbol.asyncDispose]` waits for the active run and a pending checkpoint write, bounded by
+  the agent's `stopGraceMs`.
+- `Compactor.compactNow` validates the store read as the harness does, bounded by
+  `CompactorOptions.maxRestoredMessages`. A non-array read fails with `invalid_session`.
+- Overridable limits: `Summarizer` `maxMessageChars` (4,000), `maxFocusChars` (2,000) and
+  `maxSummaryChars` (65,536); `MemorySessionStore`/`Compactor` `maxSummaryChars`; `untrustedWith({ maxValueChars })`
+  (2,000). The summarizer counts tool-call labels and escaped delimiters toward each rendered message’s limit.
+  It applies the summary limit to both the caller’s previous summary and each model-written update.
 
 ```ts
 export class Harness { constructor(o: HarnessOptions); prompt(input, signal?); followUp(input, signal?); resume(signal?); steer(input, signal?): Promise<void>; stop(reason?); close(reason?); readonly running; readonly pending; [Symbol.asyncDispose]() }
 export interface SessionStore { read(signal?); append(message, signal?); readCompaction(signal?); writeCompaction(c, signal?) }
 export class SteerQueue implements SteeringSource { push(message, signal?): Promise<void>; open(); close(reason?); take(signal?); [Symbol.asyncDispose](): Promise<void> }
-export class MemorySessionStore implements SessionStore { close(): void; [Symbol.asyncDispose](): Promise<void> } // also supports appendOnce(operationId, message, signal?)
+export class MemorySessionStore implements SessionStore { close(): void; [Symbol.asyncDispose](): Promise<void> } // closes its prompt lock on disposal, also supports appendOnce(operationId, message, signal?)
 export class Compactor implements ContextPreparer, OverflowRecovery { prepare; recover; compactNow(signal, focus?); render(transcript) }
-export class Summarizer { summarize(messages, previous, signal, focus?) }
-export class SystemPromptBuilder { constructor(sections?, { maxSections?, maxChars? }?); with(section); build(ctx, signal?) }  ; export class StaticSection ; export function untrusted`...`
+export class Summarizer { constructor(model, SummarizerOptions?); summarize(messages, previous, signal, focus?) }
+export class SystemPromptBuilder { constructor(sections?, { maxSections?, maxChars? }?); with(section); build(ctx, signal?) }  ; export class StaticSection ; export function untrusted`...` ; export function untrustedWith({ maxValueChars? })
 export interface ToolPolicy { decide(call, principal, signal): Promise<PolicyDecision> }   // allow | deny | ask | rewrite
-export class ToolRulesPolicy, AllowAllPolicy implements ToolPolicy ; export class PolicyGate, GateChain implements ToolGate ; export class GrantCache
+export class ToolRulesPolicy, AllowAllPolicy implements ToolPolicy ; export class PolicyGate(PolicyGateOptions), GateChain(gates, { maxGates? }?) implements ToolGate ; export class GrantCache(GrantCacheOptions?)
 export class CharTokenEstimator implements TokenEstimator
-// '/testing': sessionStoreConformance
+export function parseCompaction(value, transcript, { maxSummaryChars? }?): Compaction
+export function interruptedResult(callId, replaySafe): ToolMessage ; export function summaryMessage(summary): Message
+export type Retainer = (call, result) => { key, text } | undefined ; export type CompactionEvent   // tool_results_cleared | compaction
+// '/testing': sessionStoreConformance, toolPolicyConformance(create, calls?, { maxCalls? }?), ScriptedApprover(answers, { maxRequests?, maxAnswers? }) // retains the latest 1,000 by default
 ```
 
 ### `@tokenfold/runtime`
@@ -337,13 +425,13 @@ export class CharTokenEstimator implements TokenEstimator
 Built. Ports with in-memory implementations; no platform implementations ship.
 
 ```ts
-export interface Workspace { read; readBytes; write(path, content, { expectedVersion? }); list(path, { limit?, recursive? }); stat(path, signal?); remove(path, signal?); rename(from, to, signal?) }
+export interface Workspace { read; readBytes; write(path, content, { expectedVersion? }); list(path, { limit?, recursive? }); stat(path, signal?); remove(path, signal?); rename(from, to, signal?) }  // list returns exactly min(limit, total) entries
 export class MemoryWorkspace implements Workspace;   // bounded files/bytes; versions v<n>
-export class FilteredWorkspace implements Workspace; // { workspace, hide: globs, ignoreCase?, maxRemoveScan? }; hidden paths read as absent, writes into them are invalid_path
+export class FilteredWorkspace implements Workspace; // { workspace, hide: globs, ignoreCase?, maxRemoveScan?, maxListScan? }; hidden paths read as absent, writes into them are invalid_path; listings refill past hidden entries; remove refuses when its scan fills its limit
 export function normalizePath(path): string;          // refuses absolute, '..', '\', control chars
 export class WorkspaceToolkit { tools(): Tool[] }     // read_file, write_file, edit_file (unique match, version-checked), list_files, find_files, grep (bounded)
-// requireReadBeforeEdit binds edit_file to text displayed by this session's WorkspaceToolkit.
-export class ReadUrlTool { constructor({ allowedOrigins, fetch?, maxBytes?, maxRedirects?, timeoutMs?, maxUrlChars?, maxOrigins? }) }  // read_url fetches bounded text from app-approved HTTPS origins
+// requireReadBeforeEdit binds edit_file, and write_file over an existing file, to text displayed by this session's WorkspaceToolkit. grep refuses backreferences and nested quantifiers.
+export class ReadUrlTool { constructor({ allowedOrigins, fetch?, maxBytes?, maxRedirects?, timeoutMs?, maxUrlChars?, maxOrigins?, clock? }) }  // read_url fetches bounded text from app-approved HTTPS origins
 export interface WebSearchProvider { search(query, { limit, signal }): Promise<readonly WebSearchResult[]> }
 export class WebSearchTool { constructor(provider, options?) }  // web_search uses an injected WebSearchProvider for bounded title, URL and snippet results
 export class MemoryWebSearchProvider implements WebSearchProvider
@@ -351,12 +439,13 @@ export interface Shell { exec(command, { timeoutMs, maxOutputBytes, signal?, onO
 export class MemoryShell implements Shell; // exact command or argv fixtures, shellConformance in /testing
 export interface ScriptEngine { run(script, host: { call, print, tools }, { deadline, signal, clock?, seed?, startedAt? }): Promise<Json> }
 export class ScriptToolDenialError extends TokenfoldError; // explicit policy denial safe to show a script
-export class CodemodeTool;                            // gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript
-export interface DurableStep { do(name, fn, { retries?, timeoutMs? }); sleepUntil; waitForEvent } ; export class MemoryStep (snapshot/send, maxSteps?, maxQueuedEvents?) ; TransientStepError ; durableStepConformance (from /testing)
+export class CodemodeTool;                            // maxTools? inherits registry capacity, defaults to 10,000 for an array; gate required (or null on purpose); script calls parsed, gated, bounded; tools rendered as TypeScript; maxOutputChars also cuts return and error text; maxStructuredBytes? (1 MiB)
+export class CodemodeError extends TokenfoldError;   // host-side code-mode failures: script_timeout, too_many_calls, run_stopping, unknown_tool, invalid_input, approval_failed, tool_failed
+export interface DurableStep { do(name, fn: ({ attempt, signal }) => Promise<T>, { retries?, timeoutMs?, signal }); sleepUntil(name, at, signal); waitForEvent(name, { type, timeoutMs, signal }) } ; export class MemoryStep (snapshot/send/close, maxSteps?, maxQueuedEvents?, maxRecordBytes? /* 16 MiB per value */) ; TransientStepError ; durableStepConformance (from /testing)
 export interface PromptLock { run(name, work, signal); complete(name, signal) } // MemoryPromptLock in util
 export interface DurableTranscript { readonly promptLock: PromptLock; read; append; appendOnce(operationId, message, signal?) }
 export class DurableAgent { constructor({ agent, step, transcript, stepOptions? }); run({ name, message?, system?, signal, operationScope? }) }  // one recorded run step per prompt
-// '/testing': webSearchProviderConformance, workspaceConformance, scriptEngineConformance, promptLockConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?)
+// '/testing': webSearchProviderConformance, workspaceConformance, scriptEngineConformance(create, { replay, wait, busy? }), promptLockConformance, FakeScriptEngine(scripts, { clock?, maxRuns? }?) // unknown_script for missing fixtures, script_timeout at the deadline
 ```
 
 `CodemodeTool` sends every call a script makes through a `ToolGate`, and the gate is a required
@@ -366,7 +455,10 @@ catches the error.
 
 `MemoryStep.do` reserves a step name and one capacity slot for the lifetime of its callback.
 On timeout it rejects waiting callers. A callback that succeeds later records its result for replay.
-A callback that fails after timeout frees the slot for an explicit retry.
+A callback that fails after timeout frees the slot for an explicit retry. Cancelling through the
+signal aborts the callback's signal and stops retry delays, sleeps and event waits; the call
+rejects once the callback settles. `close()` stops every timer and rejects pending work with
+`step_closed`. `DurableAgent` passes each run's signal to its step.
 
 `DurableAgent` guarantees:
 - A completed prompt never reruns. Each active attempt holds an exclusive lock on its transcript, including across workers using the same persistent store. The store retains the pending prompt name between attempts until its step result is recorded. A retry of a recorded step clears only its own reservation.
@@ -398,12 +490,18 @@ smaller parser would accept silently. The `.gitignore` matcher and promotion add
 raised the gzipped size budget from 11 to 12 KB.
 
 ```ts
-export class FrontmatterParser { parse(text): { fields, body, diagnostics, hasFrontmatter }; compose(fields, body) }  // YAML subset; refuses anchors, aliases, tags, merge keys, flow maps, deep nesting, multi-docs
-export interface SkillSource { list(prefix, signal?): AsyncIterable<string>; read(path, signal?, maxBytes?): Promise<Uint8Array> }
+export class FrontmatterParser { parse(text): { fields, body, diagnostics, hasFrontmatter }; compose(fields, body) }  // YAML subset; refuses anchors, aliases, tags, merge keys, flow maps, deep nesting, multi-docs, and __proto__/constructor/prototype keys
+export interface SkillSource { list(prefix, signal?): AsyncIterable<string>; read(path, signal?, maxBytes?): Promise<Uint8Array> }  // read returns at most maxBytes bytes
 export class MemorySkillSource implements SkillSource { constructor(files?, options?: { maxFiles?: number; maxBytes?: number }); close(): void; [Symbol.asyncDispose](): Promise<void> }
-export class Skill { name; description; activation: 'model'|'manual'|'always'; fields; dir; entry; files: Map<path, Digest>; digest; body(args?) }  // entry: 'SKILL.md', or '<name>.md' for a single-file skill
-export class SkillLoader { constructor({ source, parser?, limits? }); load(dir, signal?); loadFile(path, signal?): Promise<{ skill?, diagnostics }> }  // bounded; diagnostics, not throws; honors the skill's .gitignore
-export class SkillRegistry implements SkillProvider { static discover(loader, roots, { maxSkills?, maxPaths?, maxRoots?, maxDiagnostics?, signal? }); get; list; always(); activate(name, args?, signal?); index({ toolName? }) }  // first root wins collisions; directories before single files
+export class Skill { name; description; activation: 'model'|'manual'|'always'; fields; dir; entry; files: Map<path, Digest>; digest; body(args?) }  // entry: 'SKILL.md', or '<name>.md' for a single-file skill; the constructor checks dir, file paths and digests
+export class SkillLoader { constructor({ source, parser?, limits? }); load(dir, signal?); loadFile(path, signal?): Promise<{ skill?, diagnostics }> }  // bounded; diagnostics, not throws (invalid_path, invalid_source, read_failed); only an abort rejects; honors the skill's .gitignore
+export const DEFAULT_SKILL_LIMITS: SkillLimits;  // skillBytes 256 KiB, fileBytes 1 MiB, files 200, totalBytes 8 MiB, paths 10,000
+export class SkillRegistry implements SkillProvider { constructor(skills?, { maxSkills? }?); static discover(loader, roots, { maxSkills?, maxPaths?, maxRoots?, maxDiagnostics?, signal? }); get; list; always(); activate(name, args?, signal?); index({ toolName? }) }  // first root wins collisions; directories before single files; a bad root is a diagnostic
+export function skillIndex(skills: readonly SkillMeta[], options?: { toolName? }): string;  // the <available_skills> block for any skill list
+export function skillPathProblem(path: string): string | undefined;                       // why a path cannot be a file inside a skill
+export function splitArguments(args: string): string[];
+export function withArguments(body: string, args: string): string;                        // fills $ARGUMENTS, or appends
+export function parseManifest(value: unknown): BundleManifest;                            // throws SkillError('invalid_manifest')
 export class GitignoreMatcher { constructor(text, { maxPatterns?, maxPatternChars? }); ignores(path): boolean }  // the common subset; no regular expressions, so matching time is bounded by pattern and path length
 export class SkillPromotion { constructor({ minTrials?, minLowerBound?, maxRegression? }); decide(candidate, current?): PromotionDecision }  // reads tokenfold.evals.report.v1 structurally; fails closed
 export class SkillLinter { constructor(options?: { maxDiagnostics?: number; maxBodyLines?: number }); lint(skill): Diagnostic[] }
@@ -411,7 +509,7 @@ export function buildBundle(skills, signal?): Promise<{ manifest, digest }>    /
 export class BundleSigner { static importKey(jwk, use, signal?); static generateKeyPair(signal?); sign(digest, signal?): BundleSignature }  // 'tokenfold.skills.signature.v1'; signs a domain prefix plus the digest
 export function verifyBundleSignature(signature, digest, keys, signal?): Promise<boolean>;
 export class SkillBundle implements SkillProvider { static open(source, manifestPath, { digest?, keys? }, options?); list(allowed?); activate(name, args?); readFile(name, path) }  // every read re-checks digests
-export class SkillTool;   // structurally an agent Tool; loads 'model' skills, refuses 'manual'
+export class SkillTool;   // structurally an agent Tool; loads only 'model' skills on demand and checks the declared argument schema
 ```
 
 Changes from the earlier sketch:
@@ -447,22 +545,24 @@ Both `buildBundle(skills, signal?)` and `skillDigest(files, signal?)` accept an 
 Built. It depends only on `util` at runtime; the model, message and usage types are structural.
 
 ```ts
-export class EvalSuite<I extends Json = string> { constructor({ name, cases, maxCases?, scorers?, judge?, repeat?, concurrency?, timeoutMs?, clock? }); run(subject, { arm?, signal?, onResult? }): Promise<SuiteReport>; ablate(control, treatment, { signal?, onResult? }): Promise<{ control, treatment, comparison }>; digest(signal?): Promise<Digest> }
+export class EvalSuite<I extends Json = string> { constructor({ name, cases, maxCases?, maxScorers?, maxTrialBytes?, scorers?, judge?, repeat?, concurrency?, timeoutMs?, observerTimeoutMs?, clock? }); run(subject, { arm?, signal?, onResult? }): Promise<SuiteReport>; ablate(control, treatment, { signal?, onResult? }): Promise<{ control, treatment, comparison }>; digest(signal?): Promise<Digest> }
 export interface Subject<I> { run(case, signal): Promise<Trial> }   ; export interface Scorer<I> { name; score(case, trial, signal): Promise<Score> }
 export class CheckScorer implements Scorer;   // equals | contains | not_contains | matches | tool_called | tool_not_called | tool_denied | max_tool_calls | trajectory | rubric
-export class LlmJudge implements Scorer;      // fenced rubric/input/output, strict PASS|FAIL or SCORE parsing, fails closed
-export interface Judge { judge({ system, user, signal }): Promise<string> } ; export class ModelJudge implements Judge   // any @tokenfold/ai Model, structurally
+export class LlmJudge implements Scorer;      // fenced rubric/input/output, strict PASS|FAIL or SCORE parsing, fails closed; { judge, rubric, scale?, threshold?, maxChars?, timeoutMs?, name?, clock? }
+export interface Judge { judge({ system, user, signal }): Promise<string> } ; export class ModelJudge implements Judge { constructor(model, { clock?, timeoutMs?, maxEvents?, maxParts?, maxReplyChars? }?) }   // any @tokenfold/ai Model, structurally
 export class TrajectoryScorer ; export function gradeTrajectory(expected, actual, mode?, ignore?)
 export class Comparator { compare(control, treatment): Comparison }   // lift null when any pair is incomplete or the case digests differ
 export class MarkdownReporter, JsonReporter implements Reporter ; export function wilsonInterval(passes, trials) ; export function trialFromMessages(messages, { usage?, ms?, end?, deniedCallIds? })
+// '/testing': scorerConformance(create, sample?), judgeConformance(create), StaticJudge (scripted replies, detached request snapshots, close and async disposal). Each case accepts run(signal?).
 ```
 
-Suites accept up to `maxCases` indexed cases (default 10,000). Reports use stage-specific descriptions for unexpected subject, scorer and clock failures. Timeouts include the configured duration, and cancelling the run rejects with the caller’s reason.
+The output, tool calls and optional artifacts of a trial together accept up to `maxTrialBytes` of canonical UTF-8 JSON (default 16 MiB). Case checks and suite scorers together are limited to `maxScorers` per trial (default 1,000). Suites accept up to `maxCases` indexed cases (default 10,000). Every case must be JSON: the constructor throws `EvalsError` (`invalid_suite`) otherwise, before any trial runs. `onResult` is awaited at most `observerTimeoutMs` (default 5,000) per result. Reports use stage-specific descriptions for unexpected subject, scorer and clock failures. Timeouts include the configured duration, and cancelling the run rejects with the caller’s reason.
 
 What a run does:
 - **Reports:** each one has schema `tokenfold.evals.report.v1`. It carries `casesDigest` (sha256 of
   the cases as canonical JSON), the pass rate and its Wilson 95% interval, and results sorted by
   case and trial.
+- Direct model judgments default to a 60-second deadline, 100,000 events, 512 reply parts and 1,000,000 characters of text. Malformed final replies fail with `incomplete_judgment`. Exceeding a size limit fails with `judgment_limit`.
 - **Model judgments:** `ModelJudge` accepts a text reply with an omitted stop reason or with
   `stopReason: 'stop'`. An interrupted reply or another stop reason fails the judgment.
 - **Trials:** a trial that throws or times out is recorded with a safe failure description, and the suite
@@ -470,7 +570,11 @@ What a run does:
 - **Ablation:** the arms alternate which goes first on each repeat.
 - **Flags:** `no-lift`, `negative`, `control-saturated`, `treatment-saturated`, `flaky`, `incomplete`.
 - **The judge fails closed:** an unreachable judge, a reply that doesn't open with the verdict, or a
-  score outside 0 to 100 is a failed score.
+  score outside 0 to 100 is a failed score. The verdict must stand alone (`PASS/FAIL` or `Pass?`
+  is not one), and a reply naming both PASS and FAIL fails.
+- **`matches` checks:** patterns with backreferences or nested unbounded quantifiers (`(a+)+`)
+  are refused when the check is built, and a pattern reads at most the first 20,000 characters of
+  the answer.
 
 Changes from the earlier sketch, made while building:
 - `trialFromMessages` is a function, not a static-only class.
@@ -488,19 +592,27 @@ outcome, a reason code, the rule ids behind it and the policy digest.
 
 ```ts
 export class Policy { static create(doc, { engine?, signal? }): Promise<Policy>; readonly document; readonly digest; decide(req): Decision /* never throws */; recordable(req): { request, problem? } }
-export class RuleEngine implements PolicyEngine { constructor(options?: { maxPatterns?: number }); evaluate(doc, request): EngineVerdict } // rules: { id, effect, tools, agents?, onBehalfOf?, constraints? }; constraints: prefix | deny_glob | one_of | min | max
-export class Enforcer { constructor({ policy, log, approver?, approvalTimeoutMs?, mode?, shadow?, revoked?, clock?, maxGrants?, maxRevocationPatterns? }); enforce(req, { args?, principal?, signal? }): Promise<{ allowed, code, decision, approval?, record }> }
+export class RuleEngine implements PolicyEngine { constructor(options?: { maxPatterns?: number }); evaluate(doc, request): EngineVerdict } // rules: { id, effect, tools, agents?, onBehalfOf?, constraints? }; constraints: prefix (ignoreCase?) | deny_glob (ignoreCase?) | one_of | min | max
+export class Enforcer { constructor({ policy, log, approver?, approvalTimeoutMs?, mode?, shadow?, revoked?, clock?, maxGrants?, maxRevocationPatterns? }); enforce(req, { args?, principal?, signal?, mapArgs? }): Promise<{ allowed, code, decision, approval?, edit?, record }> }
 export class DecisionLog { constructor(sink, { last?, maxWaiting? }); append(body, signal?): Promise<DecisionRecord>; static verify(records, { last?, expectedHead?, signal?, maxRecords? }?): Promise<{ ok, count, brokenAt? }> }
 // verify rejects malformed iterator results with log_read_failed; unreadable rows fail at the expected sequence.
 // @tokenfold/policy/testing: decisionSinkConformance(create), policyEngineConformance(create), policyApproverConformance(create). Each case accepts run(signal?).
-export class MemoryDecisionSink implements DecisionSink; export class DenyAllApprover implements PolicyApprover; // approve(request?, signal?)
+export class MemoryDecisionSink implements DecisionSink { close(): void; [Symbol.asyncDispose](): Promise<void> } export class DenyAllApprover implements PolicyApprover; // approve(request?, signal?)
 export class PolicyReplayer { replay(records, { maxRecords? }?): { total, changed, unreplayable? } }
-export class EnforcerToolPolicy { constructor(enforcer, { agent, map? }); decide(call, principal, signal) }   // structurally @tokenfold/harness ToolPolicy
+export class EnforcerToolPolicy { constructor(enforcer, { agent, map? }); decide(call, principal, signal) }   // structurally @tokenfold/harness ToolPolicy, propagates cancellation after enforcement
 ```
 
 How it behaves:
 - **Logged inputs:** only declared inputs (`string`, `path`, `int` per tool glob) are evaluated and
-  logged. Paths are made canonical, and `..` (including an encoded `%2e%2e`) is denied.
+  logged. Paths are made canonical in Unicode NFC, and `..` (including an encoded `%2e%2e`) is
+  denied. `prefix` constraints compare in NFC too. `__proto__`, `constructor` and `prototype`
+  cannot name a tool glob or an input.
+- **Edited arguments:** arguments an approver edits are a new request. `mapArgs` (or, by default,
+  the edited arguments' top-level strings and numbers) builds it, and it must keep the agent and
+  tool. The call goes ahead only if the policy allows the edited request, or escalates it under
+  exactly the rules just approved; otherwise it is denied as `approval_edit_denied`. The record
+  keeps the edited decision as `edit` and `approval.argsDigest` (sha256 of the edited arguments as
+  canonical JSON), never the arguments themselves. An approval containing both edited `args` and `grant.ttlMs` is denied with `approval_error` before recording an approval or caching a grant.
 - **Approvals:** an escalation goes to the approver with a timeout. A timeout and an approver
   failure are logged separately. An unavailable audit timestamp rejects enforcement with `audit_clock_failed`. Revocations are rechecked after the wait. A `ttlMs` grant becomes reusable after
   the log accepts the approval. Reuse requires the same agent, tool, request `onBehalfOf` and
@@ -520,7 +632,7 @@ Changes from the earlier sketch, made while building:
 - `revoked` is a function returning glob lists.
 - `DecisionLog` can continue an existing chain.
 - `EnforcerToolPolicy` takes `{ agent, map? }`, and returns an approver's edited input to the
-  harness as `rewrite`.
+  harness as `rewrite` once the policy allows it. Edited input is mapped with the same mapper.
 
 ### `@tokenfold/telemetry`
 
@@ -541,25 +653,36 @@ Built. Changes from the earlier sketch:
 - Cancelling a flush before dispatch leaves its spans, metrics and drop counts queued. Cancelling
   after dispatch releases the waiter. Each sink receives the signal, and the next export waits
   for the current sinks to settle.
+- Every sink export, background flushes included, is bounded by `exportTimeoutMs` (default
+  30,000, timed by the tracer's clock). On expiry the sink's signal aborts and `onError` receives
+  an `export_timeout` error.
+- `OtlpSink` never follows a redirect (`redirect: 'manual'`); a 3xx is a non-retryable
+  `OtlpExportError` with `reason: 'redirect'`. Requests are at most `maxRequestBytes` (default
+  4 MiB); a single span or metric larger than that is dropped and reported as `too_large`.
+- Non-finite span, event and end times are replaced with the clock's time; the encoder also leaves
+  out records whose times cannot be encoded instead of failing the batch.
+- Event names are clipped to 256 characters and status messages to 1,024, both through
+  `Redactor.redactText`. `TracedModel` times calls with the tracer's clock.
+- `sinkConformance` failures throw `TokenfoldError` (`conformance_failed`).
 
 ```ts
-export class Tracer { constructor(o?: { sinks?, sampler?, redactor?, limits?, clock?, onError?, enabled? });
-  startSpan(o: SpanOptions): Span; startActiveSpan<T>(o, fn): Promise<T>; inject(span|ctx); extract(headers|record): SpanContext|undefined;
+export class Tracer { constructor(o?: { sinks?, sampler?, redactor?, limits?, clock?, onError?, enabled?, exportTimeoutMs? }); readonly clock; readonly exportTimeoutMs;
+  startSpan(o: SpanOptions): Span; startActiveSpan<T>(o, fn, signal?): Promise<T>; inject(span|ctx); extract(headers|record): SpanContext|undefined;
   readonly meter: Meter; take(): Batch; flush(signal?): Promise<void> /* never rejects */; close(signal?); [Symbol.asyncDispose]() }
 export class NoopTracer extends Tracer; export class Span { setAttributes; addEvent; addLink; setStatus; recordError(e) /* type only */; end() }
 export class Meter { counter; upDownCounter; histogram }   // delta aggregates per attribute set, bounded series
 export interface Sink { export(batch: Batch, signal?): Promise<void> }  // Batch { spans, metrics, droppedSpans, droppedMetrics }
 export class AlwaysSampler, NeverSampler, RatioSampler implements Sampler;  // parent-based, deterministic on trace id
-export class Redactor;  // secret keys -> [redacted], content dropped unless allowed, clipping
-export class MemorySink, ConsoleSink, TeeSink implements Sink; formatTraceparent/parseTraceparent
-// '/otlp':    OtlpEncoder, OtlpSink (split, timeout, one retry, OtlpExportError), otlpSinkFromEnv(env, service), otlpResource(env, service)
+export class Redactor;  // secret keys -> [redacted], URL query/userinfo and Bearer/Basic credentials stripped, content dropped unless allowed, clipping; redactText(text, max?)
+export class MemorySink, ConsoleSink, TeeSink implements Sink; // Tracer limits.maxSinks and TeeSink(sinks, { maxSinks? }?) default to 64 sinks. MemorySink.close() and async disposal release batches. formatTraceparent/parseTraceparent
+// '/otlp':    OtlpEncoder, OtlpSink (split by count and maxRequestBytes, timeout, one retry, redirects refused, OtlpExportError { status, reason, dropped }), otlpSinkFromEnv(env, service), otlpResource(env, service)
 // '/genai':   GenAI constants, TracedModel<M> (chat spans and token/duration metrics), AgentTracer (invoke_agent / turn / execute_tool spans), usageAttributes
 // '/testing': sinkConformance, sampleBatch, TraceRenderer
 ```
 
 ### `@tokenfold/mcp`
 
-The `/testing` entry exports `mcpTransportConformance` for transport adapters.
+The `/testing` entry exports `mcpTransportConformance` for transport adapters, `tokenStoreConformance`, and `LoopbackTransport`, an in-process `McpTransport` for tests.
 JSON-RPC failures expose the numeric `rpcCode`. Server-provided error messages and data are discarded.
 
 Built. A fetch-only client speaking both MCP eras: the 2026-07-28 revision through
@@ -567,20 +690,23 @@ Built. A fetch-only client speaking both MCP eras: the 2026-07-28 revision throu
 as agent tools behind an approval check, OAuth, and a server handler on the official SDK.
 
 ```ts
-export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes? }) }  // HTTPS except localhost; redirects refused (redirect: 'manual', since Workers rejects 'error'); 401 -> one refresh + retry; bounded; body never in errors
-export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxResources?, maxPrompts?, maxResourceBytes?, maxPages?, maxReplyMessages?, maxMessageBytes?, maxWatchedResources?, maxListeners?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); listResources(); listResourceTemplates(); readResource(uri, { signal?, timeoutMs? }); listPrompts(); getPrompt(name, args?, { signal?, timeoutMs? }); listen({ resources?, signal?, onOpen?, reconnect? }): Promise<ListenEnd>; ping(); onToolsChanged(fn); onResourcesChanged(fn); onPromptsChanged(fn); onResourceUpdated(fn); close(signal?); [Symbol.asyncDispose] }
+export class StreamableHttpTransport implements McpTransport { constructor({ url, headers?, auth?, fetch?, maxMessageBytes?, closeTimeoutMs? }) }  // refuses sends after close(); an oversized JSON reply or SSE event is McpProtocolError; HTTPS except localhost; redirects refused (redirect: 'manual', since Workers rejects 'error'); 401 -> one refresh + retry; bounded; body never in errors
+export class McpClient { constructor({ transport, clientInfo?, requestTimeoutMs?, maxTools?, maxResources?, maxPrompts?, maxResourceBytes?, maxPages?, maxReplyMessages?, maxMessageBytes?, maxWatchedResources?, maxListeners?, maxPendingReplies?, era? }); connect(); listTools(); callTool(name, args, { signal?, timeoutMs?, onProgress? }); listResources(); listResourceTemplates(); readResource(uri, { signal?, timeoutMs? }); listPrompts(); getPrompt(name, args?, { signal?, timeoutMs? }); listen({ resources?, signal?, onOpen?, reconnect? }): Promise<ListenEnd>; ping(); onToolsChanged(fn); onResourcesChanged(fn); onPromptsChanged(fn); onResourceUpdated(fn); close(signal?); [Symbol.asyncDispose] }
 // maxMessageBytes bounds incoming envelopes and outgoing tool/prompt arguments. maxReplyMessages bounds finite exchanges.
 // McpTransport gains an optional openStream({ signal, headers?, lastEventId? }): the session's GET stream, or undefined when the server offers none (405)
 export class McpToolset { constructor(client, { server, approval /* required, or null */, trustReadOnlyHint?, maxOutputChars?, frame?, naming?, timeoutMs? }); tools(signal?): Promise<Tool[]>; readonly withheld }
 export interface McpToolApproval { check(server, tool, digest): true | { denied: 'disabled' | 'unapproved' | 'changed' } }
-export class ApprovalCatalog implements McpToolApproval { approve(server, tool, digest); disable(server, tool); forget(server, tool) }
+export class ApprovalCatalog implements McpToolApproval { constructor({ maxEntries? }); readonly maxEntries; approve(server, tool, digest); disable(server, tool); forget(server, tool); close(); [Symbol.asyncDispose]() }
 export class ToolNamer { constructor(isTaken?, maxNames?); name(server, tool) }  // maxNames bounds reservations and suffix attempts per allocation (default 10,000)
 export function toolDigest(tool, signal?: AbortSignal): Promise<Digest>
-export class McpError, McpHttpError, McpProtocolError, McpTimeoutError extends TokenfoldError
+export class McpError, McpHttpError, McpProtocolError, McpTimeoutError extends TokenfoldError  // one module each under src/errors/
+// Server-initiated requests are answered with at most maxPendingReplies (default 16) in flight, each bounded by requestTimeoutMs; extras go unanswered.
+// Prompt and tool-result messages share content validation and preserve extension blocks.
 // HTTP transport validates bearer tokens and media types. Body read failures use network and request serialization failures use protocol_error.
 // StaticTokenAuth.token(signal?) honors cancellation.
-// './oauth':  discoverAuthorization, parseChallenge, OAuthProvider (beginAuthorization, finishAuthorization, token, onUnauthorized, signOut(signal?)), TokenStore (get/set/delete accept signal?), MemoryTokenStore({ maxEntries? }), OAuthError; tokenStoreConformance from /testing
-// './server': McpServerHandler({ name, version, tools, authorizer /* required, or null */, instructions?, legacy?, maxRequestBodySize?, toolTimeoutMs? }).fetch(request)  // peer @modelcontextprotocol/server
+// './oauth':  discoverAuthorization(serverUrl, { fetch?, signal?, resourceMetadataUrl?, maxResponseBytes?, requestTimeoutMs? }), parseChallenge, OAuthProvider({ ..., maxResponseBytes?, maxRecordBytes?, requestTimeoutMs? }; readonly requestTimeoutMs; beginAuthorization, finishAuthorization, token, onUnauthorized, signOut(signal?)), TokenStore (get/set/delete accept signal?), MemoryTokenStore({ maxEntries? }; readonly maxEntries; close(); [Symbol.asyncDispose]()), OAuthError; tokenStoreConformance from /testing
+// './testing': mcpTransportConformance(create, { maxReplyMessages?, timeoutMs? }), tokenStoreConformance(create), LoopbackTransport({ handle, stream?, sessionId?, maxMessageBytes?, maxMessages? })
+// './server': McpServerHandler({ name, version, tools, authorizer /* required, or null */, instructions?, legacy?, maxTools?, maxRequestBodySize?, toolTimeoutMs?, maxResultBytes? }).fetch(request)  // peer @modelcontextprotocol/server
 ```
 
 Client shutdown forwards cancellation to the transport and waits up to `requestTimeoutMs`. The HTTP transport accepts `closeTimeoutMs` (default 5,000 ms) for its best-effort session DELETE.
@@ -589,20 +715,25 @@ How it behaves:
 - **Fail-closed defaults:** `McpToolset.approval` and `McpServerHandler.authorizer` are required.
   `null` opts out on purpose. A forgotten option would otherwise offer every tool a server lists,
   or serve a public route to anyone.
+- The server accepts up to `maxTools` tool definitions (default 1,000) and rejects larger lists before compiling schemas.
 - The server bounds each serialized tool result, including structured content, with `maxResultBytes` (default 16 MiB). Oversized results become generic tool errors.
 - The HTTP transport keeps its validated endpoint for its lifetime. Its public URL is a copy.
   Constructor and per-request headers reserve credentials and session IDs for the transport.
-  Both the transport and server handler support async disposal. Request cancellation ends
+  Both the transport and server handler support async disposal. The server handler accepts an optional signal in `close(signal?)` to cancel the wait for SDK shutdown. Request cancellation ends
   the server’s wait for authorization before dispatch.
 - **Sessions:** an expired session is re-established once.
 - **Approval:** checked when tools are listed and again on each call. A changed tool description
   withholds the tool until it is approved again.
-- **Results:** framed as data from the server and clipped at both ends. Read-only hints count only
+- **Results:** the text limit includes the server attribution and data warning. Long results retain both ends. Read-only hints count only
   when trusted.
 - **OAuth:** PKCE with S256 is required, the state is checked, and the issuer in the server's
   metadata must match. OAuthProvider requires a stable application-supplied `storageScope` for the
   signed-in account. Store keys also include the MCP server, redirect URI and client metadata URL.
-  OAuth discovery and the provider accept `maxResponseBytes` (default 64 KiB). The provider checks
+  OAuth discovery and the provider accept `maxResponseBytes` (default 64 KiB) and `requestTimeoutMs`
+  (default 30 s, covering each request and its body; `OAuthError` code `timeout`). Discovery,
+  registration and token requests refuse redirects. Metadata without `S256` in
+  `code_challenge_methods_supported`, including metadata that omits the field, is refused with
+  `pkce_unsupported`. Store reads, writes and deletions are raced against the caller's signal. A cancelled write or deletion keeps its record reserved on that provider until the store settles. Later access to the same record waits up to `requestTimeoutMs` for the reservation. The provider checks
   `maxRecordBytes` (default 256 KiB) on stored JSON before parsing and before writing it back.
   Token requests honor the registered authentication method and the issuer's advertised methods.
   Tokens, client registrations and pending grants are bound to their issuer. Upgrading requires
@@ -628,15 +759,17 @@ Built. It depends on `quickjs-wasi` 3.7.0, the one runtime dependency outside to
 
 ```ts
 export class QuickJsEngine implements ScriptEngine {
-  constructor(o: { wasm: BufferSource | WebAssembly.Module | (() => Promise<...>); memoryLimitBytes?: number /* 64 MiB */; maxStackBytes?: number /* 256 KiB */; maxPrints?: number });
+  constructor(o: { wasm: BufferSource | WebAssembly.Module | ((signal?: AbortSignal) => Promise<...>); memoryLimitBytes?: number /* 64 MiB */; maxStackBytes?: number /* 256 KiB */; maxPrints?: number; maxScriptChars?: number /* 1,000,000 */; maxTransferBytes?: number /* 1 MiB */ });
+  close(): void; [Symbol.asyncDispose](): Promise<void>;
 }
-export class ScriptError extends TokenfoldError;   // 'Name: message (line L:C)' for script errors; host call failures are generic except ScriptToolDenialError
+export class ScriptError extends TokenfoldError;   // fixed error category and optional validated line/column for guest exceptions; host call failures are generic except ScriptToolDenialError
 ```
 
-- **Loading:** the app supplies the binary however its runtime loads files, so the package has no
+- **Loading:** the shared loader receives the engine’s lifetime signal. Closing the engine aborts the loader and active runs. The app supplies the binary however its runtime loads files, so the package has no
   file-system or bundler-specific import.
 - **Each script:** runs in a fresh VM with `tools.<name>`, `call`, `print` and `console` as its only
-  way out. Memory and stack are capped.
+  way out. Memory and stack are capped. Values leave the VM as JSON serialized inside it, under its
+  memory limit and deadline, and capped at `maxTransferBytes`; guest exceptions expose only a category and optional script coordinates. The host never expands a script value itself.
 - **Stopping:** a script is interrupted at its deadline or on abort. A script waiting on a promise
   nothing can settle fails at once.
 - **Replay:** with a seed, randomness and the clock are fixed by the seed and `startedAt` (defaulting to the unsigned 32-bit seed), so a

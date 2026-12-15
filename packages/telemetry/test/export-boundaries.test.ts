@@ -257,3 +257,35 @@ it('validates the same sink list that it retains', async () => {
   await new TeeSink(sources).export(sampleBatch());
   assert.equal(sink.batches.length, 1);
 });
+
+it('closes a memory sink and releases its batches', async () => {
+  const sink = new MemorySink();
+  await sink.export(sampleBatch());
+  await sink[Symbol.asyncDispose]();
+  sink.close();
+  assert.deepEqual(sink.batches, []);
+  await assert.rejects(sink.export(sampleBatch()), { code: 'closed' });
+});
+
+for (const kind of ['console', 'tee']) {
+  it(`cancels a pending ${kind} export`, async () => {
+    const stop = new AbortController();
+    const pending = Promise.withResolvers<void>();
+    const sink =
+      kind === 'console'
+        ? new ConsoleSink(() => pending.promise)
+        : new TeeSink([{ export: () => pending.promise }]);
+    const output = sink.export(sampleBatch(), stop.signal);
+    stop.abort();
+    pending.resolve();
+    await assert.rejects(output, (e) => e === stop.signal.reason);
+  });
+}
+
+it('bounds the sinks retained by a tracer or tee', () => {
+  const sinks = [new MemorySink(), new MemorySink()];
+  assert.throws(() => new Tracer({ sinks, limits: { maxSinks: 1 } }), RangeError);
+  assert.throws(() => new TeeSink(sinks, { maxSinks: 1 }), RangeError);
+  assert.doesNotThrow(() => new Tracer({ sinks, limits: { maxSinks: 2 } }));
+  assert.doesNotThrow(() => new TeeSink(sinks, { maxSinks: 2 }));
+});

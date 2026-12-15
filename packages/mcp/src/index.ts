@@ -14,7 +14,10 @@ export {
   type Progress,
   type ReadOptions,
 } from './client.ts';
-export { McpError, McpHttpError, McpProtocolError, McpTimeoutError } from './errors.ts';
+export { McpError } from './errors/mcp-error.ts';
+export { McpHttpError } from './errors/mcp-http-error.ts';
+export { McpProtocolError } from './errors/mcp-protocol-error.ts';
+export { McpTimeoutError } from './errors/mcp-timeout-error.ts';
 export { ToolNamer } from './naming.ts';
 export { McpToolset, type McpToolsetOptions, type WithheldTool } from './toolset.ts';
 export {

@@ -55,12 +55,17 @@ messages, system text, signal, and checkpointer before asynchronous work begins.
   and can correct. Built-in schema diagnostics reach the model. Unexpected parser and tool exceptions produce generic error results. Tools can explicitly return a model-safe error result. End events report a generic run failure while the caller receives the original exception.
 - **Stopping is honest.** When the signal aborts, a running tool gets `stopGraceMs` to finish. Then
   the loop attempts to record a result for each unanswered call: "not run", or "may have partly taken
-  effect". Text that had streamed is kept as an `interrupted` reply.
+  effect". Text that had streamed is kept as an `interrupted` reply. These saves get `stopSaveMs`
+  (default 1,000 ms; tool results get at least `stopGraceMs`). When a parallel batch fails, for
+  example because a result could not be saved, the calls still running see their `context.signal`
+  abort and the batch waits at most `stopGraceMs` for them.
 - **Resume repeats only what is safe.** `run({ resume: true })` runs the calls a lost run left
   unanswered, and only if their tools are `replaySafe`. Each call's `context.operationId` is stable
   across runs, so a tool with side effects can pass it on as an idempotency key.
 
 ## Ports
+
+Closing or disposing a `MemoryCheckpointer` releases its saved messages. Later saves reject with code `closed`.
 
 Each is a small interface passed as an option. All are optional except the checkpointer.
 
@@ -73,7 +78,11 @@ Each is a small interface passed as an option. All are optional except the check
 | `ContextPreparer` | Builds the model-visible context before each turn (compaction, for example) |
 | `OverflowRecovery` | Returns a smaller context when the provider says it is too large; the turn is retried once |
 | `ToolSelector` | Which tools are declared to the next turn (deferred tools) |
-| `AgentObserver` | Receives events. Guarded: an observer that throws cannot change the run |
+| `AgentObserver` | Receives events. Guarded: an observer that throws cannot change the run, and one that takes longer than `observerTimeoutMs` (default 5,000 ms) is left behind |
+
+A port that returns the wrong shape fails the run with a `TypeError` naming it: `ToolSelector.active`
+must return a set of names, and `ContextPreparer.prepare` and `OverflowRecovery.recover` an array of
+messages.
 
 Retries and fallback between models are not part of the loop. Wrap the model in `RetryingModel` and
 `FallbackModel` from `@tokenfold/ai` instead.
@@ -88,6 +97,10 @@ Retries and fallback between models are not part of the loop. Wrap the model in 
 | `deadlineMs` | Wall-clock budget from the start of the run |
 | `maxConcurrency` | Parallel calls at once (default 4) |
 | `maxToolResultChars` | Longest text a result keeps; longer text is cut with a note (default 50,000) |
+| `maxToolResultImageBytes` | Most image data a result keeps, as base64 length; later images are dropped with a note (default 10 MiB) |
+| `maxToolResultParts` | Most content parts a result keeps; the rest are dropped with a note (default 100) |
+| `maxToolResultStructuredBytes` | Largest `structured` output kept, as canonical JSON bytes. Larger or non-JSON output is dropped with a note (default 1 MiB) |
+| `maxProgressChars` | Longest `tool_progress` text; longer text is clipped (default 4,096) |
 
 ## Tools
 
@@ -97,7 +110,9 @@ validate input against the schema before the gate sees it. A tool returns text, 
 application and never sent to a model.
 
 `context.endRun()` ends the run after the batch without another turn, unless steering arrived.
-`context.progress(text)` reports progress to observers.
+`context.progress(text)` reports progress to observers. At most one progress event per call is
+delivered at a time; progress reported meanwhile is coalesced to the newest. All of a call's
+progress is delivered before its `tool_end`.
 
 ## Streaming a run to a UI
 
@@ -122,6 +137,12 @@ unknown versions and event types.
 ## Testing
 
 `@tokenfold/agent/testing` provides `RecordingObserver` and `checkpointerConformance(create)`, the
-checks every `Checkpointer` implementation should pass.
+checks every `Checkpointer` implementation should pass. `new RecordingObserver({ maxEvents })` keeps the latest 10,000 events by default. Both `events` and `of(type)` return detached snapshots. Closing or disposing the observer releases its history and later recordings fail with code `closed`.
 
 `BaseTool.parameters` returns a copy of the schema used to validate input.
+
+The agent snapshots up to 64 observers at construction. Set `maxObservers` to change that limit.
+
+`AgentOptions.maxTools` and `new ToolRegistry(tools, { maxTools })` set registry capacity (default 10,000). Registering another tool at capacity fails with `registry_full`.
+
+Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.

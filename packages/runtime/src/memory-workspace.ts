@@ -1,5 +1,4 @@
 import { requireInteger } from '@tokenfold/util';
-import { WorkspaceError } from './errors.ts';
 import { integerOptions } from './options.ts';
 import {
   type Entry,
@@ -12,6 +11,7 @@ import {
   type Workspace,
   type WriteOptions,
 } from './workspace.ts';
+import { WorkspaceError } from './workspace-error.ts';
 
 export interface MemoryWorkspaceOptions {
   /** Most files held. */

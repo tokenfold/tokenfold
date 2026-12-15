@@ -23,6 +23,8 @@ const system = `You are helpful.\n\n${registry.index({ toolName: 'skill' })}`;
 const tools = [new SkillTool(registry)]; // an @tokenfold/agent Tool, structurally
 ```
 
+Direct construction with `new SkillRegistry(skills, { maxSkills })` uses the same default limit of 1,000 skills as discovery.
+
 ## SKILL.md
 
 ```markdown
@@ -47,7 +49,9 @@ Instructions. $ARGUMENTS is replaced by the arguments; without it they are appen
 `FrontmatterParser` reads the small YAML subset skills use. It handles plain and quoted strings,
 `true`/`false`, `|` and `>` block strings, flow and block string lists, and a one-level map.
 Anchors, aliases, tags, merge keys, flow maps, deeper nesting and multiple documents are refused
-with a diagnostic, never half-understood. `compose` writes SKILL.md that reads back to the same
+with a diagnostic, never half-understood. The keys `__proto__`, `constructor` and `prototype` are
+refused with `reserved_key`, at the top level and inside maps, and values are stored as own
+properties only. `compose` writes SKILL.md that reads back to the same
 fields.
 
 ## Loading and discovery
@@ -56,7 +60,7 @@ fields.
 across UTF-8 path names and file contents. An oversized replacement preserves the previous file.
 `close()` or `await using` releases the retained files and ends access to the source.
 
-Loaders pass a byte count as the optional third argument to `read(path, signal, maxBytes)`. An adapter can return just that prefix or the whole file. The count includes one extra byte so oversized files are detected.
+Loaders pass a byte count as the optional third argument to `read(path, signal, maxBytes)`. An adapter must return at most that many bytes: the file's first `maxBytes` bytes, or the whole file when it is shorter. The count includes one extra byte so oversized files are detected without reading them whole.
 
 `SkillSource` is two methods, `list(prefix)` and `read(path)`, so skills can live on a filesystem,
 in an object store or in memory (`MemorySkillSource`). To check an adapter, pass a factory that
@@ -64,8 +68,10 @@ seeds the supplied path-to-text map to `skillSourceConformance` from `@tokenfold
 Register each returned case's `name` and `run` with your test runner.
 
 - `SkillLoader.load(dir)` reads one skill. It records a SHA-256 digest of every file, and a digest
-  over those. Invalid skills and missing files produce diagnostics. Discovery continues with the
-  next candidate when a listed file disappears. Cancellation and other source failures propagate.
+  over those. It never throws except on cancellation: an invalid directory is `invalid_path`, a
+  source that returns malformed values is `invalid_source`, a source that fails to list or read is
+  `read_failed`, and invalid skills and missing files produce their own diagnostics. Discovery
+  turns the same problems with a root into diagnostics and continues with the next root.
 - `SkillRegistry.discover(loader, roots)` treats every directory with a SKILL.md as a skill and
   does not look inside it for more. When two skills share a name, the first root wins and the other
   is reported as `name_collision`. When a root exceeds `maxPaths` (default 100,000), discovery
@@ -161,7 +167,9 @@ if (!decision.promote) console.log(decision.reasons); // every reason, with a co
 | Same suite and cases as the current version's report | `different_cases` |
 | Pass rate no more than `maxRegression` (default 0) below the current one | `regression` |
 
-`SkillTool` works with a `SkillRegistry` or a `SkillBundle`. It loads `model` skills, refuses
+`SkillTool` works with a `SkillRegistry` or a `SkillBundle`. It loads only `model` skills on demand. It refuses
 `manual` ones, and names the available skills when asked for one that doesn't exist.
 
 `new SkillLinter({ maxDiagnostics, maxBodyLines })` defaults to 100 warnings per skill and a long-body warning above 500 lines. It returns the first warnings in check order.
+
+Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.

@@ -1,9 +1,16 @@
 import { parseRetryAfter } from '@tokenfold/ai';
 import { SseDecoder } from '@tokenfold/ai/sse';
-import { isJsonObject, raceAbort, readChunks, requireInteger } from '@tokenfold/util';
+import {
+  isJsonObject,
+  raceAbort,
+  readChunks,
+  requireInteger,
+  TokenfoldError,
+} from '@tokenfold/util';
 import { type AuthProvider, validBearerToken } from './auth.ts';
 import { stringifyBounded } from './bounded-json.ts';
-import { McpHttpError, McpProtocolError } from './errors.ts';
+import { McpHttpError } from './errors/mcp-http-error.ts';
+import { McpProtocolError } from './errors/mcp-protocol-error.ts';
 import type { JsonRpcMessage } from './types.ts';
 
 /** The messages a server sends back for one message, in order. */
@@ -96,6 +103,7 @@ export class StreamableHttpTransport implements McpTransport {
   readonly #sse: SseDecoder;
   #sessionId: string | undefined;
   #sessionGeneration = 0;
+  #closed = false;
 
   constructor(options: StreamableHttpOptions) {
     this.#closeTimeoutMs = requireInteger(options.closeTimeoutMs ?? 5000, 'closeTimeoutMs', {
@@ -132,6 +140,7 @@ export class StreamableHttpTransport implements McpTransport {
 
   async send(message: JsonRpcMessage, options: SendOptions): Promise<Replies> {
     options.signal.throwIfAborted();
+    this.#checkOpen();
     const body = stringifyBounded(message, this.maxMessageBytes);
     const response = await this.#request(options, body);
     const type = contentType(response);
@@ -161,6 +170,8 @@ export class StreamableHttpTransport implements McpTransport {
 
   /** Opens the GET stream. A 405 means the server offers none. */
   async openStream(options: StreamOptions): Promise<AsyncIterable<StreamEvent> | undefined> {
+    options.signal.throwIfAborted();
+    this.#checkOpen();
     const response = await this.#request(options);
     const type = contentType(response);
     if (response.ok && response.body !== null && type === 'text/event-stream') {
@@ -175,8 +186,12 @@ export class StreamableHttpTransport implements McpTransport {
     throw new McpProtocolError('the server answered with an unexpected content type.');
   }
 
-  /** Ends the session on the server, best effort. */
+  /**
+   * Ends the session on the server, best effort, and refuses later sends. Exchanges already in
+   * flight finish. Safe to call more than once.
+   */
   async close(caller?: AbortSignal): Promise<void> {
+    this.#closed = true;
     const session = this.#sessionId;
     this.resetSession();
     caller?.throwIfAborted();
@@ -196,6 +211,10 @@ export class StreamableHttpTransport implements McpTransport {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
+  }
+
+  #checkOpen(): void {
+    if (this.#closed) throw new McpProtocolError('the transport is closed.');
   }
 
   /** Sends a request; on 401 the `auth` provider gets one chance to refresh before it is sent again. */
@@ -325,6 +344,9 @@ export class StreamableHttpTransport implements McpTransport {
           }
         }
       } catch (cause) {
+        // An event over the decoder's limit is the server's fault, as for an oversized JSON reply.
+        if (cause instanceof TokenfoldError && cause.code === 'sse_event_too_large')
+          throw new McpProtocolError('the message is too large.', { cause });
         if (!lifetime.signal.aborted || cause !== lifetime.signal.reason || signal.aborted)
           throw cause;
       }

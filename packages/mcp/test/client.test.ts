@@ -24,14 +24,15 @@ import {
   ToolNamer,
   toolDigest,
 } from '../src/index.ts';
+import { MemoryTokenStore } from '../src/oauth.ts';
 import { McpServerHandler } from '../src/server.ts';
 
 const URL_ = 'https://mcp.example/mcp';
 const signal = (): AbortSignal => new AbortController().signal;
 
-function echoTool() {
+function echoTool(name = 'echo') {
   return new FunctionTool({
-    name: 'echo',
+    name,
     description: 'Echo text',
     input: s.object({ text: s.string() }),
     traits: { readOnly: true },
@@ -555,6 +556,23 @@ describe('McpClient against a legacy server', () => {
     assert.ok(pong && 'result' in pong.body!);
   });
 
+  it('rejects malformed tool schema descriptors during listing', async () => {
+    const server = new FakeLegacyServer();
+    const client = new McpClient({
+      transport: new StreamableHttpTransport({ url: URL_, fetch: server.fetch }),
+      era: 'legacy',
+    });
+    for (const descriptor of [
+      { inputSchema: false },
+      { inputSchema: { type: 'string' } },
+      { inputSchema: { properties: [] } },
+      { inputSchema: {}, outputSchema: null },
+    ]) {
+      server.tools = [{ name: 'a', ...descriptor }];
+      await assert.rejects(client.listTools(), McpProtocolError);
+    }
+  });
+
   it('pages through tools and refuses repeated cursors and runaway lists', async () => {
     const server = new FakeLegacyServer();
     server.pages = {
@@ -1023,6 +1041,34 @@ describe('McpToolset', () => {
     assert.equal(descriptor!.inputSchema.title, undefined);
   });
 
+  it('rejects a tool result returned by a client after cancellation', async () => {
+    const client = connected(handler);
+    const controller = new AbortController();
+    try {
+      const [tool] = await new McpToolset(client, { server: 'demo', approval: null }).tools();
+      client.callTool = async () => {
+        controller.abort(new Error('tool cancelled'));
+        return { content: [] };
+      };
+      await assert.rejects(
+        tool!.execute(
+          {},
+          {
+            callId: 'c',
+            operationId: 'c',
+            signal: controller.signal,
+            progress() {},
+            endRun() {},
+            stopRun() {},
+          },
+        ),
+        (e) => e === controller.signal.reason,
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
   it('keeps the previous listing when a refresh is cancelled during approval', async () => {
     const client = connected(handler);
     const controller = new AbortController();
@@ -1125,7 +1171,7 @@ describe('McpToolset', () => {
         server: 'd',
         approval: null,
         maxOutputChars: 500,
-        frame: false,
+        frame: true,
       },
     );
     const [longTool, echo] = await toolset.tools();
@@ -2082,6 +2128,125 @@ it('bounds tool and prompt arguments and sanitizes unreadable fields before tran
       await assert.rejects(invoke({ text: '界'.repeat(40) }), McpProtocolError);
     }
     assert.equal(sends, 0);
+  } finally {
+    await client.close();
+  }
+});
+
+describe('option validation', () => {
+  const base = { name: 'demo', version: '1', authorizer: null, tools: [] };
+
+  it('validates server handler tools, instructions and legacy mode', () => {
+    assert.throws(() => new McpServerHandler({ ...base, tools: undefined as never }), TypeError);
+    assert.throws(() => new McpServerHandler({ ...base, tools: {} as never }), /tools/);
+    assert.throws(() => new McpServerHandler({ ...base, tools: [null as never] }), /tools/);
+    assert.throws(
+      () => new McpServerHandler({ ...base, tools: [{ ...echoTool(), name: '' } as never] }),
+      /name/,
+    );
+    assert.throws(
+      () => new McpServerHandler({ ...base, instructions: 42 as never }),
+      /instructions/,
+    );
+    assert.throws(() => new McpServerHandler({ ...base, legacy: 'sometimes' as never }), /legacy/);
+    assert.ok(new McpServerHandler({ ...base, instructions: 'Be brief.', legacy: 'reject' }));
+  });
+
+  it('requires a toolset client', () => {
+    assert.throws(
+      () => new McpToolset(undefined as never, { server: 'demo', approval: null }),
+      /client/,
+    );
+    assert.throws(() => new McpToolset({} as never, { server: 'demo', approval: null }), /client/);
+  });
+
+  it('caps the approval catalog and exposes token store capacity', async () => {
+    const catalog = new ApprovalCatalog({ maxEntries: 2 });
+    const tool: McpTool = { name: 'a', inputSchema: { type: 'object' } };
+    const digest = await toolDigest(tool);
+    catalog.approve('s', 'a', digest);
+    catalog.disable('s', 'b');
+    assert.throws(() => catalog.approve('s', 'c', digest), RangeError);
+    catalog.approve('s', 'a', digest);
+    assert.equal(catalog.check('s', tool, digest), true);
+    catalog.forget('s', 'b');
+    catalog.approve('s', 'c', digest);
+    assert.throws(() => new ApprovalCatalog({ maxEntries: 0 }), RangeError);
+    assert.equal(new MemoryTokenStore().maxEntries, 1000);
+    assert.equal(new MemoryTokenStore({ maxEntries: 3 }).maxEntries, 3);
+  });
+});
+
+it('honors cancellation of the server shutdown wait', async () => {
+  const handler = new McpServerHandler({ name: 'test', version: '1', tools: [], authorizer: null });
+  const cancelled = AbortSignal.abort(new Error('stop waiting'));
+  await assert.rejects(handler.close(cancelled), (e) => e === cancelled.reason);
+  await handler.close();
+});
+
+it('closing or disposing an approval catalog permanently revokes its grants', async () => {
+  const tool: McpTool = { name: 'a', inputSchema: { type: 'object' } };
+  const digest = await toolDigest(tool);
+  for (const dispose of [false, true]) {
+    const catalog = new ApprovalCatalog();
+    catalog.approve('s', tool.name, digest);
+    if (dispose) await catalog[Symbol.asyncDispose]();
+    else catalog.close();
+    assert.deepEqual(catalog.check('s', tool, digest), { denied: 'disabled' });
+    assert.throws(() => catalog.approve('s', tool.name, digest), { code: 'closed' });
+    assert.throws(() => catalog.disable('s', tool.name), { code: 'closed' });
+    assert.throws(() => catalog.forget('s', tool.name), { code: 'closed' });
+    catalog.close();
+    await catalog[Symbol.asyncDispose]();
+  }
+});
+
+it('registers the same server tools it validated', () => {
+  const tool = echoTool();
+  const tools = [tool];
+  let reads = 0;
+  Object.defineProperty(tools, 0, {
+    get() {
+      reads++;
+      return tool;
+    },
+  });
+  new McpServerHandler({ name: 'test', version: '1', tools, authorizer: null });
+  assert.equal(reads, 1);
+});
+
+it('bounds server tool registration before reading tool definitions', () => {
+  const base = { name: 'test', version: '1', authorizer: null };
+  const tools = Array.from({ length: 1000 }, (_, i) => echoTool(`echo_${i}`));
+  assert.doesNotThrow(() => new McpServerHandler({ ...base, tools }));
+  tools.push(echoTool());
+  assert.throws(() => new McpServerHandler({ ...base, tools }), RangeError);
+  assert.doesNotThrow(() => new McpServerHandler({ ...base, tools, maxTools: 1001 }));
+  assert.throws(() => new McpServerHandler({ ...base, tools: [], maxTools: -1 }), RangeError);
+  Object.defineProperty(tools, 0, { get: () => assert.fail('read beyond capacity') });
+  assert.throws(() => new McpServerHandler({ ...base, tools, maxTools: 1 }), RangeError);
+});
+
+it('rejects a completed request when reply cleanup cancels its signal', async () => {
+  const controller = new AbortController();
+  let connected = false;
+  const client = discoveryClient((id) => ({
+    *[Symbol.iterator](): Generator<JsonRpcMessage> {
+      try {
+        if (connected) yield { jsonrpc: '2.0', id, result: { tools: [] } };
+        else yield { jsonrpc: '2.0', id, result: { supportedVersions: ['2026-07-28'] } };
+      } finally {
+        if (connected) controller.abort(new Error('cancelled during cleanup'));
+      }
+    },
+  }));
+  try {
+    await client.connect();
+    connected = true;
+    await assert.rejects(
+      client.listTools(controller.signal),
+      (e) => e === controller.signal.reason,
+    );
   } finally {
     await client.close();
   }

@@ -437,7 +437,7 @@ describe('Semaphore', () => {
     assert.equal(semaphore.running, 0);
   });
 
-  it('stops reading map input when the waiting queue fills', async () => {
+  it('maps past a small waiting queue without filling it', async () => {
     const semaphore = new Semaphore({ limit: 1, maxWaiting: 1 });
     const read: number[] = [];
     let closed = false;
@@ -451,11 +451,8 @@ describe('Semaphore', () => {
         closed = true;
       }
     }
-    await assert.rejects(
-      semaphore.map(items(), async (i) => i),
-      (e: unknown) => e instanceof TokenfoldError && e.code === 'queue_full',
-    );
-    assert.deepEqual(read, [0, 1, 2]);
+    assert.deepEqual(await semaphore.map(items(), async (i) => i), [0, 1, 2, 3]);
+    assert.deepEqual(read, [0, 1, 2, 3]);
     assert.equal(closed, true);
   });
 
@@ -810,4 +807,15 @@ it('bounds canonical JSON by encoded bytes and configurable depth', () => {
   });
   assert.throws(() => canonicalJson(wide, { maxBytes: 10 }), oversized);
   assert.throws(() => canonicalJson(null, { maxBytes: -1 }), RangeError);
+});
+
+it('reads a queue snapshot in FIFO order after eviction without draining it', () => {
+  const queue = new BoundedQueue<number>({ maxItems: 3 });
+  for (const item of [1, 2, 3, 4]) queue.push(item);
+  const snapshot = queue.toArray();
+  assert.deepEqual(snapshot, [2, 3, 4]);
+  snapshot.pop();
+  queue.push(5);
+  assert.deepEqual(snapshot, [2, 3]);
+  assert.deepEqual(queue.toArray(), queue.drain());
 });

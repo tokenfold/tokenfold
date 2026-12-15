@@ -54,18 +54,24 @@ in Cedar for example.
 
 | Constraint | Holds when |
 |---|---|
-| `prefix` | the input starts with one of `values`; `secrets/` also matches `secrets` itself |
+| `prefix` | the input starts with one of `values`, compared in Unicode NFC; `secrets/` also matches `secrets` itself (`ignoreCase` optional) |
 | `deny_glob` | the input matches none of the globs in `values` (`ignoreCase` optional) |
 | `one_of` | the input is one of `values` |
 | `min` / `max` | the numeric input is at least / at most `value` |
+
+Globs use `*` (within one path segment), `**` (across segments) and `?`. A `**/` segment also
+matches zero directories, so `**/.env` covers a root-level `.env` as well as `a/b/.env`. This
+applies everywhere a glob appears: in `deny_glob`, where it widens what is refused, and in tool,
+agent and principal globs, where it widens what a rule covers.
 
 ## Declared inputs
 
 Only inputs declared in `inputs` (per tool glob, typed `string`, `path` or `int`) are evaluated and
 logged. Everything else in a call is dropped, so secrets in arguments don't reach the audit log.
-Paths are made canonical (an empty path is the root, `.`), and a path that escapes with `..`, an encoded `..`, or a control
+Paths are made canonical and normalized to Unicode NFC (an empty path is the root, `.`), and a path that escapes with `..`, an encoded `..`, or a control
 character is denied as `path_traversal`. A constraint on an undeclared input is an
-`evaluation_error`, which is a denial.
+`evaluation_error`, which is a denial. `__proto__`, `constructor` and `prototype` cannot name a
+tool glob or an input.
 
 ## Enforcement and approvals
 
@@ -75,10 +81,19 @@ the decision log before returning:
 - **Escalations** go to the `PolicyApprover`, with `approvalTimeoutMs`. With no approver, or if it
   declines, throws or times out, the call is denied (`approval_unavailable`, `approval_declined`,
   `approval_error`, `approval_timeout`). The configured clock drives the deadline. A reply at or after the deadline cannot create a grant.
+- **Edited arguments:** an approver may return edited `args`. They are evaluated again as a new
+  request, built by the `mapArgs` option (by default, the original request with inputs taken from
+  the edited arguments' top-level strings and numbers; it must keep the agent and tool). The call
+  goes ahead only if the policy allows the edited request, or escalates it under exactly the rules
+  just approved; otherwise it is denied as `approval_edit_denied`. The record holds the edited
+  request's decision as `edit` and `approval.argsDigest`, the sha256 of the edited arguments as
+  canonical JSON, but never the arguments. `EnforcerToolPolicy` maps edited input with the same
+  mapper and returns it as `rewrite` only when it is allowed.
+  An approver returning edited `args` must omit `grant.ttlMs`. Combining the two yields `approval_error` and installs no grant. To migrate a timed approval that edits arguments, omit the TTL so the edit applies only to the reviewed call.
 - **Revocations** come from an optional `revoked()` source. They're checked again after an approval
   wait, so a revocation made meanwhile still applies (`tool_revoked_during_approval`). Each list accepts up to `maxRevocationPatterns` entries (default 100). An oversized or unreadable list produces `revocation_check_failed`.
 - **Grants:** an approval with `grant: { ttlMs }` approves the same agent, tool and principal for a
-  while. If the clock cannot verify expiry, the enforcer skips the grant. An unavailable audit timestamp rejects the call with `audit_clock_failed` before the log is written.
+  while. A clock reading outside the grant’s validity interval requires fresh approval. An unavailable audit timestamp rejects the call with `audit_clock_failed` before the log is written.
   `grant: { once: true }` approves only this call.
 - **Shadow mode** (`mode: 'shadow'`) allows every call but records what the policy would have done.
   It never asks the approver: an escalation is recorded as `shadow:approval_required`.
@@ -131,3 +146,9 @@ Older records have no `requestValid` marker. Replay conservatively skips denials
 those codes.
 
 `Policy.create(document, { signal })` checks cancellation before parsing and during hashing. Direct calls to `DenyAllApprover.approve(request?, signal?)` honor cancellation too.
+
+`EnforcerToolPolicy.decide` propagates caller cancellation after the enforcer records its decision.
+
+Closing or disposing a `MemoryDecisionSink` releases its in-memory audit records. Further appends reject with code `closed`.
+
+Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000 ms default deadline per case.

@@ -107,7 +107,7 @@ export class DecisionLog {
   ): Promise<{ ok: boolean; count: number; brokenAt?: number }> {
     const { signal } = options;
     signal?.throwIfAborted();
-    const limit = requireInteger(options.maxRecords ?? 100_000, 'maxRecords');
+    const limit = requireInteger(options.maxRecords ?? 100_000, 'maxRecords', { min: 1 });
     let count = 0;
     let previous =
       options.last === undefined ? { seq: 0, hash: GENESIS } : checkpoint(options.last);

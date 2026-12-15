@@ -1,8 +1,10 @@
 import type { ToolCall } from '@tokenfold/agent';
-import { Glob } from '@tokenfold/util';
+import { Glob, requireInteger } from '@tokenfold/util';
 import type { PolicyDecision, Principal, ToolPolicy } from './policy.ts';
 
 export interface ToolRules {
+  /** Maximum total globs across allow, ask and deny. Defaults to 10,000. */
+  readonly maxPatterns?: number;
   /** Tool-name globs that run without asking. */
   readonly allow?: readonly string[];
   /** Tool-name globs that need a person's approval. */
@@ -21,9 +23,18 @@ export class ToolRulesPolicy implements ToolPolicy {
   readonly #otherwise: 'allow' | 'ask' | 'deny';
 
   constructor(rules: ToolRules) {
-    this.#allow = (rules.allow ?? []).map((g) => new Glob(g));
-    this.#ask = (rules.ask ?? []).map((g) => new Glob(g));
-    this.#deny = (rules.deny ?? []).map((g) => new Glob(g));
+    const maxPatterns = requireInteger(rules.maxPatterns ?? 10_000, 'maxPatterns');
+    const { allow = [], ask = [], deny = [] } = rules;
+    if (!Array.isArray(allow) || !Array.isArray(ask) || !Array.isArray(deny))
+      throw new TypeError('Tool rule patterns must be arrays.');
+    const allowCount = allow.length;
+    const askCount = ask.length;
+    const denyCount = deny.length;
+    if (allowCount + askCount + denyCount > maxPatterns)
+      throw new RangeError(`A tool policy accepts at most ${maxPatterns} patterns.`);
+    this.#allow = compilePatterns(allow, allowCount);
+    this.#ask = compilePatterns(ask, askCount);
+    this.#deny = compilePatterns(deny, denyCount);
     this.#otherwise = rules.otherwise ?? 'ask';
     if (!['allow', 'ask', 'deny'].includes(this.#otherwise))
       throw new TypeError('otherwise must be allow, ask or deny.');
@@ -52,4 +63,10 @@ export class ToolRulesPolicy implements ToolPolicy {
       };
     return { ask: { prompt: `Allow ${call.name} to run?`, payload: call.input } };
   }
+}
+
+function compilePatterns(patterns: readonly string[], count: number): Glob[] {
+  const compiled: Glob[] = [];
+  for (let i = 0; i < count; i++) compiled.push(new Glob(patterns[i]!));
+  return compiled;
 }

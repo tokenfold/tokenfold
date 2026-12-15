@@ -158,6 +158,7 @@ describe('trajectory', () => {
     const score = await new TrajectoryScorer(['search', 'read']).score(
       { id: 'c', input: 'q' },
       trial('', ['search']),
+      signal(),
     );
     assert.equal(score.score, 0.5);
     assert.match(score.detail ?? '', /missing: read/);

@@ -170,7 +170,15 @@ export class SkillBundle implements SkillProvider {
         );
       }
     }
-    const digest = await sha256(canonicalJson(raw), signal);
+    let canonical: string;
+    try {
+      canonical = canonicalJson(raw);
+    } catch (cause) {
+      throw new SkillError('invalid_manifest', 'The bundle manifest cannot be digested.', {
+        cause,
+      });
+    }
+    const digest = await sha256(canonical, signal);
     signal?.throwIfAborted();
     if (pinned !== undefined && !digestEquals(digest, pinned)) {
       throw new SkillError(

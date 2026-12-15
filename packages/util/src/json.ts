@@ -19,6 +19,22 @@ export function canonicalJson(
   value: Json,
   options: { maxBytes?: number; maxDepth?: number } = {},
 ): string {
+  return serialize(value, options, true);
+}
+
+/** Makes a detached copy while applying the canonical JSON byte and depth budgets. */
+export function copyJson<T extends Json>(
+  value: T,
+  options: { maxBytes?: number; maxDepth?: number } = {},
+): T {
+  return JSON.parse(serialize(value, options, false)) as T;
+}
+
+function serialize(
+  value: Json,
+  options: { maxBytes?: number; maxDepth?: number },
+  canonical: boolean,
+): string {
   const maxDepth = requireInteger(options.maxDepth ?? 256, 'maxDepth');
   let remaining = requireInteger(options.maxBytes ?? 16 * 1024 * 1024, 'maxBytes');
   const seen = new Set<object>();
@@ -41,7 +57,7 @@ export function canonicalJson(
       if (typeof item === 'number' && !Number.isFinite(item)) throw invalid('a non-finite number');
       const text = JSON.stringify(item);
       spend(text.length);
-      return text;
+      return !canonical && Object.is(item, -0) ? '-0' : text;
     }
     if (typeof item !== 'object') throw invalid(`a ${typeof item}`);
     if (depth >= maxDepth) throw invalid(`nesting deeper than ${maxDepth} levels`);
@@ -83,7 +99,8 @@ export function canonicalJson(
     });
     if (keys === undefined) return tooLarge();
     spend(keys.length + Math.max(0, keys.length - 1));
-    for (const key of keys.sort()) {
+    if (canonical) keys.sort();
+    for (const key of keys) {
       parts.push(
         `${quote(key)}:${write(
           read(() => record[key]),

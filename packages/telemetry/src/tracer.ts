@@ -5,10 +5,12 @@ import {
   requireInteger,
   SystemClock,
   safeCall,
+  TokenfoldError,
 } from '@tokenfold/util';
 import { Meter } from './meter.ts';
 import { Redactor } from './redactor.ts';
 import { AlwaysSampler, NeverSampler } from './samplers.ts';
+import { snapshotSinks } from './snapshot-sinks.ts';
 import { Span, type SpanHost } from './span.ts';
 import {
   formatTraceparent,
@@ -40,6 +42,11 @@ export interface TracerOptions {
   readonly onError?: (error: unknown) => void;
   /** Turn recording off entirely. `NoopTracer` sets this. */
   readonly enabled?: boolean;
+  /**
+   * Longest one sink export may take, timed by `clock`. The sink's signal aborts then and the
+   * tracer stops waiting, reporting an `export_timeout` error to `onError`. Defaults to 30,000 ms.
+   */
+  readonly exportTimeoutMs?: number;
 }
 
 /**
@@ -53,6 +60,9 @@ export interface TracerOptions {
 export class Tracer {
   readonly meter: Meter;
   readonly sampler: Sampler;
+  /** The clock spans and wrappers such as `TracedModel` read time from. */
+  readonly clock: Clock;
+  readonly exportTimeoutMs: number;
   readonly #sinks: readonly Sink[];
   readonly #clock: Clock;
   readonly #queue: BoundedQueue<SpanRecord>;
@@ -71,12 +81,15 @@ export class Tracer {
     if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean.');
     this.#enabled = enabled;
     this.sampler = this.#enabled ? (options.sampler ?? new AlwaysSampler()) : new NeverSampler();
-    this.#sinks = [...(options.sinks ?? [])];
-    for (const sink of this.#sinks) {
-      if (typeof sink?.export !== 'function')
-        throw new TypeError('Every sink needs an export method.');
-    }
-    this.#clock = options.clock ?? new SystemClock();
+    this.#sinks = snapshotSinks(options.sinks ?? [], limits.maxSinks);
+    const clock = options.clock ?? new SystemClock();
+    if (typeof clock?.now !== 'function' || typeof clock.sleep !== 'function')
+      throw new TypeError('clock must be a Clock.');
+    this.#clock = clock;
+    this.clock = clock;
+    this.exportTimeoutMs = requireInteger(options.exportTimeoutMs ?? 30_000, 'exportTimeoutMs', {
+      min: 1,
+    });
     this.#onError = options.onError;
     const maxQueued = requireInteger(limits.maxQueuedSpans ?? 10_000, 'limits.maxQueuedSpans', {
       min: 1,
@@ -162,10 +175,18 @@ export class Tracer {
    * Runs `fn` inside a new span: the span ends when `fn` settles, and a thrown error marks it
    * failed (by type only) before it is rethrown.
    */
-  async startActiveSpan<T>(options: SpanOptions, fn: (span: Span) => T | Promise<T>): Promise<T> {
+  async startActiveSpan<T>(
+    options: SpanOptions,
+    fn: (span: Span, signal: AbortSignal) => T | Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    signal?.throwIfAborted();
     const span = this.startSpan(options);
     try {
-      return await fn(span);
+      const work = Promise.resolve(fn(span, signal ?? new AbortController().signal));
+      const result = await (signal ? raceAbort(work, signal) : work);
+      signal?.throwIfAborted();
+      return result;
     } catch (error) {
       safeCall(
         () => {
@@ -253,14 +274,38 @@ export class Tracer {
     )
       return;
     await Promise.all(
-      this.#sinks.map(async (sink) => {
-        try {
-          await sink.export(this.#sinks.length === 1 ? batch : structuredClone(batch), signal);
-        } catch (error) {
-          safeCall(this.#onError, [error]);
-        }
-      }),
+      this.#sinks.map((sink) =>
+        this.#export(sink, this.#sinks.length === 1 ? batch : structuredClone(batch), signal),
+      ),
     );
+  }
+
+  /** One sink export, bounded by `exportTimeoutMs`. Never rejects: failures go to `onError`. */
+  async #export(sink: Sink, batch: Batch, signal: AbortSignal | undefined): Promise<void> {
+    const deadline = new AbortController();
+    const done = new AbortController();
+    const exportSignal =
+      signal === undefined ? deadline.signal : AbortSignal.any([signal, deadline.signal]);
+    const timeout = new TokenfoldError(
+      'export_timeout',
+      `A telemetry sink did not finish within ${this.exportTimeoutMs} ms.`,
+    );
+    try {
+      // A clock that fails to start the timer leaves the export unbounded, but still running.
+      this.#clock.sleep(this.exportTimeoutMs, done.signal).then(
+        () => deadline.abort(timeout),
+        () => undefined,
+      );
+    } catch (error) {
+      safeCall(this.#onError, [error]);
+    }
+    try {
+      await raceAbort(Promise.resolve(sink.export(batch, exportSignal)), exportSignal);
+    } catch (error) {
+      safeCall(this.#onError, [error]);
+    } finally {
+      done.abort();
+    }
   }
 
   #finish(record: SpanRecord): void {
@@ -273,12 +318,5 @@ export class Tracer {
       this.#autoFlushQueued = false;
       return this.#send(undefined);
     });
-  }
-}
-
-/** A tracer that records nothing. Spans still carry contexts, so propagation keeps working. */
-export class NoopTracer extends Tracer {
-  constructor() {
-    super({ enabled: false });
   }
 }

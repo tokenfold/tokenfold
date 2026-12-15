@@ -1,5 +1,5 @@
 import type { Json, JsonObject } from '@tokenfold/util';
-import { ProviderError } from './errors.ts';
+import { ProviderError } from './errors/provider-error.ts';
 import type { ToolSpec } from './types.ts';
 
 /**

@@ -8,11 +8,15 @@ import {
   requireInteger,
   requireOneOf,
   requireString,
+  Semaphore,
   SystemClock,
   safeCall,
   TokenfoldError,
 } from '@tokenfold/util';
-import { McpError, McpHttpError, McpProtocolError, McpTimeoutError } from './errors.ts';
+import { McpError } from './errors/mcp-error.ts';
+import { McpHttpError } from './errors/mcp-http-error.ts';
+import { McpProtocolError } from './errors/mcp-protocol-error.ts';
+import { McpTimeoutError } from './errors/mcp-timeout-error.ts';
 import {
   parsePrompt,
   parsePromptResult,
@@ -30,6 +34,7 @@ import {
   StreamableHttpTransport,
   toMessage,
 } from './transport.ts';
+import { readIterator, readTransportValue } from './transport-iterator.ts';
 import {
   type CallToolResult,
   type ClientInfo,
@@ -72,6 +77,11 @@ export interface McpClientOptions {
   readonly maxWatchedResources?: number;
   /** Most callbacks registered per notification kind. Defaults to 64. */
   readonly maxListeners?: number;
+  /**
+   * Most replies to server-initiated requests (ping, and refusals of sampling or elicitation) in
+   * flight at once. A request that arrives while all are busy goes unanswered. Defaults to 16.
+   */
+  readonly maxPendingReplies?: number;
   /**
    * `auto` (default) asks `server/discover` and falls back to the `initialize` handshake when the
    * server does not know the modern revision; `modern` or `legacy` forces one.
@@ -165,6 +175,7 @@ export class McpClient {
   readonly maxMessageBytes: number;
   readonly maxWatchedResources: number;
   readonly maxListeners: number;
+  readonly maxPendingReplies: number;
   readonly #transport: McpTransport;
   readonly #clientInfo: ClientInfo;
   readonly #era: 'auto' | 'modern' | 'legacy';
@@ -180,6 +191,7 @@ export class McpClient {
   #listening = false;
   #nextId = 1;
   readonly #lifetime = new AbortController();
+  readonly #replies: Semaphore;
 
   constructor(options: McpClientOptions) {
     if (typeof options?.transport?.send !== 'function')
@@ -195,7 +207,8 @@ export class McpClient {
         | 'maxResourceBytes'
         | 'maxReplyMessages'
         | 'maxMessageBytes'
-        | 'maxPages',
+        | 'maxPages'
+        | 'maxPendingReplies',
       fallback: number,
     ): number => requireInteger(options[name] ?? fallback, name, { min: 1 });
     this.requestTimeoutMs = limit('requestTimeoutMs', 60_000);
@@ -205,6 +218,8 @@ export class McpClient {
     this.maxResourceBytes = limit('maxResourceBytes', 8 * 1024 * 1024);
     this.maxPages = limit('maxPages', 100);
     this.maxReplyMessages = limit('maxReplyMessages', 10_000);
+    this.maxPendingReplies = limit('maxPendingReplies', 16);
+    this.#replies = new Semaphore({ limit: this.maxPendingReplies, maxWaiting: 0 });
     this.maxMessageBytes = limit(
       'maxMessageBytes',
       options.transport instanceof StreamableHttpTransport
@@ -685,7 +700,9 @@ export class McpClient {
     const signal = AbortSignal.any([this.#openSignal(options.signal), timeout]);
     try {
       signal.throwIfAborted();
-      return await work(signal);
+      const result = await work(signal);
+      signal.throwIfAborted();
+      return result;
     } catch (error) {
       if (timeout.aborted && signal.reason === timeout.reason)
         throw new McpTimeoutError(method, ms);
@@ -815,10 +832,17 @@ export class McpClient {
         message.method === 'ping'
           ? { result: {} }
           : { error: { code: -32601, message: 'Method not found' } };
-      void this.#sendWithoutReply({ jsonrpc: '2.0', id: message.id, ...answer }, { signal }).catch(
-        () => undefined,
-      );
+      this.#reply({ jsonrpc: '2.0', id: message.id, ...answer }, signal);
     }
+  }
+
+  /** Answers a server request in the background, bounded in number and time. Drops it when full. */
+  #reply(message: JsonRpcMessage, attempt: AbortSignal): void {
+    if (this.#replies.running >= this.#replies.limit) return;
+    const signal = AbortSignal.any([attempt, AbortSignal.timeout(this.requestTimeoutMs)]);
+    void this.#replies
+      .run(() => this.#sendWithoutReply(message, { signal }), signal)
+      .catch(() => undefined);
   }
 }
 
@@ -862,46 +886,6 @@ async function* receive(
   maxMessages: number,
 ): AsyncGenerator<JsonRpcMessage> {
   yield* readIterator(await openIterator(pending, signal), signal, maxMessages);
-}
-
-async function* readIterator<T>(
-  iterator: SourceIterator<T>,
-  signal: AbortSignal,
-  maxMessages?: number,
-): AsyncGenerator<T> {
-  let count = 0;
-  let finished = false;
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const next = await raceAbort(Promise.resolve(iterator.next()), signal);
-      signal.throwIfAborted();
-      if (next === null || typeof next !== 'object')
-        throw new McpProtocolError('invalid iterator result.');
-      const done = readTransportValue(() => next.done);
-      if (done !== undefined && typeof done !== 'boolean')
-        throw new McpProtocolError('invalid iterator result.');
-      if (done) {
-        finished = true;
-        return;
-      }
-      if (maxMessages !== undefined && ++count > maxMessages)
-        throw new McpProtocolError(
-          `the request exceeded its limit of ${maxMessages} reply messages.`,
-        );
-      yield readTransportValue(() => next.value);
-    }
-  } finally {
-    if (!finished) safeCall(() => iterator.return?.(), []);
-  }
-}
-
-function readTransportValue<T>(read: () => T): T {
-  try {
-    return read();
-  } catch (cause) {
-    throw new McpProtocolError('the transport returned an unreadable stream value.', { cause });
-  }
 }
 
 function isReply(message: JsonRpcMessage, id: RequestId): message is JsonRpcResult | JsonRpcError {

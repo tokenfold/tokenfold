@@ -37,19 +37,33 @@ export interface SessionStore {
   writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void>;
 }
 
+/** The default for `maxSummaryChars`: 64 KiB of summary text. */
 export const MAX_SUMMARY_CHARS: number = 64 * 1024;
 
 /** Keeps a conversation in memory, copying on the way in and out. */
 export class MemorySessionStore implements SessionStore {
   readonly maxMessages: number;
+  readonly maxSummaryChars: number;
   readonly #messages: Message[];
   readonly promptLock: MemoryPromptLock = new MemoryPromptLock();
   readonly #operationIds = new Set<string>();
   #compaction: Compaction | undefined;
   #closed = false;
 
-  constructor(options: { messages?: readonly Message[]; maxMessages?: number } = {}) {
+  constructor(
+    options: {
+      messages?: readonly Message[];
+      maxMessages?: number;
+      /** Longest compaction summary accepted. Defaults to 65,536 characters. */
+      maxSummaryChars?: number;
+    } = {},
+  ) {
     this.maxMessages = requireInteger(options.maxMessages ?? 100_000, 'maxMessages', { min: 1 });
+    this.maxSummaryChars = requireInteger(
+      options.maxSummaryChars ?? MAX_SUMMARY_CHARS,
+      'maxSummaryChars',
+      { min: 1 },
+    );
     const messages = options.messages ?? [];
     const count = messages.length;
     if (count > this.maxMessages) throw new RangeError('messages exceeds maxMessages.');
@@ -100,6 +114,7 @@ export class MemorySessionStore implements SessionStore {
 
   close(): void {
     this.#closed = true;
+    this.promptLock.close();
     this.#messages.length = 0;
     this.#operationIds.clear();
     this.#compaction = undefined;
@@ -127,15 +142,29 @@ export class MemorySessionStore implements SessionStore {
   async writeCompaction(compaction: Compaction, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     this.#checkOpen();
-    const saved = parseCompaction(compaction, this.#messages);
+    const saved = parseCompaction(compaction, this.#messages, {
+      maxSummaryChars: this.maxSummaryChars,
+    });
     signal?.throwIfAborted();
     this.#checkOpen();
     this.#compaction = saved;
   }
 }
 
-/** Validates a stored compaction against the transcript it indexes. */
-export function parseCompaction(value: unknown, transcript: readonly Message[]): Compaction {
+/**
+ * Validates a stored compaction against the transcript it indexes. `maxSummaryChars` defaults to
+ * 65,536.
+ */
+export function parseCompaction(
+  value: unknown,
+  transcript: readonly Message[],
+  options: { readonly maxSummaryChars?: number } = {},
+): Compaction {
+  const maxSummaryChars = requireInteger(
+    options.maxSummaryChars ?? MAX_SUMMARY_CHARS,
+    'maxSummaryChars',
+    { min: 1 },
+  );
   const fail = (reason: string): never => {
     throw new TokenfoldError('invalid_compaction', `Invalid compaction: ${reason}.`);
   };
@@ -148,18 +177,22 @@ export function parseCompaction(value: unknown, transcript: readonly Message[]):
     throw new TokenfoldError('invalid_compaction', 'The compaction could not be read.', { cause });
   }
   const { summary, firstKept, tokensBefore, madeAt } = fields;
-  if (typeof summary !== 'string' || summary.trim() === '' || summary.length > MAX_SUMMARY_CHARS)
+  if (typeof summary !== 'string' || summary.length > maxSummaryChars || summary.trim() === '')
     fail('bad summary');
-  if (
-    typeof firstKept !== 'number' ||
-    !Number.isSafeInteger(firstKept) ||
-    firstKept < 1 ||
-    firstKept > transcript.length
-  ) {
-    fail('firstKept does not match the transcript');
+  if (typeof firstKept !== 'number' || !Number.isSafeInteger(firstKept) || firstKept < 1)
+    return fail('firstKept does not match the transcript');
+  let length: number;
+  let splitsToolResult: boolean;
+  try {
+    length = transcript.length;
+    splitsToolResult = firstKept < length && transcript[firstKept]?.role === 'tool';
+  } catch (cause) {
+    throw new TokenfoldError('invalid_compaction', 'The transcript boundary could not be read.', {
+      cause,
+    });
   }
-  if (transcript[firstKept as number]?.role === 'tool')
-    fail('it splits a tool call from its result');
+  if (firstKept > length) return fail('firstKept does not match the transcript');
+  if (splitsToolResult) fail('it splits a tool call from its result');
   if (
     typeof tokensBefore !== 'number' ||
     !Number.isSafeInteger(Math.ceil(tokensBefore)) ||
@@ -169,14 +202,14 @@ export function parseCompaction(value: unknown, transcript: readonly Message[]):
   if (
     typeof madeAt !== 'number' ||
     !Number.isSafeInteger(madeAt) ||
-    madeAt < (firstKept as number) ||
-    madeAt > transcript.length
+    madeAt < firstKept ||
+    madeAt > length
   ) {
     fail('madeAt does not match the transcript');
   }
   return {
     summary: summary as string,
-    firstKept: firstKept as number,
+    firstKept,
     tokensBefore: Math.ceil(tokensBefore as number),
     madeAt: madeAt as number,
   };

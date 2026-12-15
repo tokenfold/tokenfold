@@ -108,6 +108,8 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
         new StreamableHttpTransport({
           url: 'https://fixture.example/mcp',
           fetch: async (input, init) => {
+            // A 405 to the GET stream means the server offers none.
+            if (init?.method === 'GET') return new Response(null, { status: 405 });
             const request = (await new Request(input, init).json()) as { id: number };
             return Response.json({ jsonrpc: '2.0', id: request.id, result: {} });
           },

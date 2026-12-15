@@ -1,15 +1,32 @@
+import { type ConformanceCase, conformanceCases } from '@tokenfold/util/testing';
 // Test helpers for code built on the agent loop.
 
 import type { Message } from '@tokenfold/ai';
-import { canonicalJson, type Json } from '@tokenfold/util';
+import { BoundedQueue, canonicalJson, type Json, TokenfoldError } from '@tokenfold/util';
 import type { AgentEvent, AgentObserver, Checkpointer } from './types.ts';
 
-/** Collects every event a run emits. */
+/** Records the latest run events. */
 export class RecordingObserver implements AgentObserver {
-  readonly events: AgentEvent[] = [];
+  readonly #events: BoundedQueue<AgentEvent>;
+
+  constructor(options: { maxEvents?: number } = {}) {
+    this.#events = new BoundedQueue({ maxItems: options.maxEvents ?? 10_000 });
+  }
+
+  get events(): AgentEvent[] {
+    return structuredClone(this.#events.toArray());
+  }
+
+  close(): void {
+    this.#events.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
+  }
 
   onEvent(event: AgentEvent): void {
-    this.events.push(event);
+    this.#events.push(structuredClone(event));
   }
 
   /** Events of one type, typed. */
@@ -19,46 +36,45 @@ export class RecordingObserver implements AgentObserver {
 }
 
 /** One conformance check: throws when an implementation breaks its contract. */
-export interface ConformanceCase {
-  readonly name: string;
-  run(): Promise<void>;
-}
+export type { ConformanceCase } from '@tokenfold/util/testing';
 
 /** Checks every `Checkpointer` should pass. `read` returns what the checkpointer holds. */
 export function checkpointerConformance(
-  create: () => { checkpointer: Checkpointer; read(): Promise<readonly Message[]> },
+  create: (signal?: AbortSignal) => {
+    checkpointer: Checkpointer;
+    read(signal?: AbortSignal): Promise<readonly Message[]>;
+  },
 ): ConformanceCase[] {
   const fail = (message: string): never => {
-    throw new Error(`Checkpointer contract: ${message}`);
+    throw new TokenfoldError('conformance_failed', `Checkpointer contract: ${message}`);
   };
   const serialized = (messages: readonly Message[]): string =>
     canonicalJson(messages as unknown as Json);
   const user: Message = { role: 'user', content: [{ type: 'text', text: 'hi' }] };
-  return [
+  return conformanceCases([
     {
       name: 'keeps messages in the order saved',
-      async run() {
-        const { checkpointer, read } = create();
+      async run(signal) {
+        const { checkpointer, read } = create(signal);
         const reply: Message = { role: 'assistant', content: [{ type: 'text', text: 'hello' }] };
-        await checkpointer.save(user, new AbortController().signal);
-        await checkpointer.save(reply, new AbortController().signal);
-        const saved = await read();
+        await checkpointer.save(user, signal);
+        await checkpointer.save(reply, signal);
+        const saved = await read(signal);
         if (serialized(saved) !== serialized([user, reply]))
           fail('messages must be kept in order, unchanged');
       },
     },
     {
       name: 'reads an isolated snapshot of saved messages',
-      async run() {
-        const { checkpointer, read } = create();
-        const signal = new AbortController().signal;
+      async run(signal) {
+        const { checkpointer, read } = create(signal);
         await checkpointer.save(user, signal);
-        const snapshot = await read();
+        const snapshot = await read(signal);
         await checkpointer.save(user, signal);
         if (snapshot.length !== 1) fail('later saves must not change an earlier snapshot');
         Reflect.set(snapshot[0]!.content[0]!, 'text', 'edited');
         Reflect.set(snapshot, 'length', 0);
-        const saved = await read();
+        const saved = await read(signal);
         if (
           saved.length !== 2 ||
           saved[0]?.content[0]?.type !== 'text' ||
@@ -69,15 +85,15 @@ export function checkpointerConformance(
     },
     {
       name: 'refuses to save after the signal aborts',
-      async run() {
-        const { checkpointer, read } = create();
-        await checkpointer.save(user, new AbortController().signal);
+      async run(signal) {
+        const { checkpointer, read } = create(signal);
+        await checkpointer.save(user, signal);
         const controller = new AbortController();
         controller.abort(new Error('stop'));
         try {
           await checkpointer.save(user, controller.signal);
         } catch {
-          if (serialized(await read()) !== serialized([user]))
+          if (serialized(await read(signal)) !== serialized([user]))
             fail('a cancelled save must preserve the transcript');
           return;
         }
@@ -86,15 +102,15 @@ export function checkpointerConformance(
     },
     {
       name: 'is not affected by later changes to a saved message',
-      async run() {
-        const { checkpointer, read } = create();
+      async run(signal) {
+        const { checkpointer, read } = create(signal);
         const message = { role: 'user', content: [{ type: 'text', text: 'before' }] } as {
           role: 'user';
           content: { type: 'text'; text: string }[];
         };
-        await checkpointer.save(message, new AbortController().signal);
+        await checkpointer.save(message, signal);
         message.content[0]!.text = 'after';
-        const saved = await read();
+        const saved = await read(signal);
         if (
           saved.length !== 1 ||
           saved[0]?.content[0]?.type !== 'text' ||
@@ -103,5 +119,5 @@ export function checkpointerConformance(
           fail('a saved message must not change afterwards');
       },
     },
-  ];
+  ]);
 }

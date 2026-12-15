@@ -1,17 +1,22 @@
-import { isJsonObject, type Json, type JsonObject, randomId } from '@tokenfold/util';
+import {
+  isJsonObject,
+  type Json,
+  type JsonObject,
+  randomId,
+  requireInteger,
+} from '@tokenfold/util';
 import {
   BaseModel,
   type BaseModelOptions,
   checkBaseUrl,
+  checkCredential,
   type ProviderRequest,
 } from '../base-model.ts';
 import { wireCallId } from '../call-ids.ts';
-import {
-  ContextOverflowError,
-  InvalidResponseError,
-  ProviderError,
-  RateLimitError,
-} from '../errors.ts';
+import { ContextOverflowError } from '../errors/context-overflow-error.ts';
+import { InvalidResponseError } from '../errors/invalid-response-error.ts';
+import { ProviderError } from '../errors/provider-error.ts';
+import { RateLimitError } from '../errors/rate-limit-error.ts';
 import { forModel, messageText, parseToolArguments, sanitizeText, toolCalls } from '../messages.ts';
 import { StrictToolPlan } from '../strict-tools.ts';
 import type {
@@ -38,7 +43,6 @@ const REPLAY = 'google';
 /** Call ids made here, for models that send none; never sent back to Gemini as ids. */
 const LOCAL_ID = 'gcall_';
 const CUT_OFF = 'The reply was cut off by the output limit before this call was complete.';
-const MAX_CALL_CHARS = 1_000_000;
 const REFUSALS = new Set([
   'SAFETY',
   'RECITATION',
@@ -126,15 +130,16 @@ export class GeminiModel extends BaseModel {
   constructor(options: GeminiOptions) {
     super({ ...options, model: options.model?.replace(/^models\//, '') });
     if (!/^[\w.-]{1,128}$/.test(this.id)) throw new TypeError('model is not a Gemini model id.');
-    if (typeof options.apiKey !== 'string' || options.apiKey === '') {
-      throw new TypeError('apiKey must be a non-empty string.');
-    }
-    this.#apiKey = options.apiKey;
+    this.#apiKey = checkCredential(options.apiKey, 'apiKey');
     const base = checkBaseUrl(
       options.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta',
     );
     this.#url = `${base}/models/${encodeURIComponent(this.id)}:streamGenerateContent?alt=sse`;
-    this.#maxOutputTokens = options.maxOutputTokens ?? this.info.maxOutputTokens ?? 8192;
+    this.#maxOutputTokens = requireInteger(
+      options.maxOutputTokens ?? this.info.maxOutputTokens ?? 8192,
+      'maxOutputTokens',
+      { min: 1 },
+    );
   }
 
   protected request(request: ModelRequest): ProviderRequest {
@@ -217,10 +222,14 @@ export class GeminiModel extends BaseModel {
       for (const part of Array.isArray(content.parts) ? content.parts : []) {
         if (!isJsonObject(part)) continue;
         if (isJsonObject(part.functionCall)) {
+          if (callIds.length >= this.maxToolCalls) {
+            throw new InvalidResponseError(this.provider, 'too many tool calls.');
+          }
+          this.#checkPartCount(raw);
           const call = part.functionCall;
           const name = typeof call.name === 'string' ? call.name : '';
           const args = JSON.stringify(call.args ?? {});
-          if (args.length > MAX_CALL_CHARS)
+          if (args.length > this.maxToolCallChars)
             throw new InvalidResponseError(this.provider, 'tool call arguments are too large.');
           const id =
             typeof call.id === 'string' && call.id !== '' ? call.id : `${LOCAL_ID}${randomId(8)}`;
@@ -239,11 +248,17 @@ export class GeminiModel extends BaseModel {
             last.text += part.text;
             if (typeof part.thoughtSignature === 'string')
               last.thoughtSignature = part.thoughtSignature;
-          } else raw.push({ ...part });
+          } else {
+            this.#checkPartCount(raw);
+            raw.push({ ...part });
+          }
           if (part.text !== '') {
             yield { type: thought ? 'reasoning' : 'text', index: raw.length - 1, text: part.text };
           }
-        } else raw.push({ ...part });
+        } else {
+          this.#checkPartCount(raw);
+          raw.push({ ...part });
+        }
       }
     }
     request.signal.throwIfAborted();
@@ -293,7 +308,7 @@ export class GeminiModel extends BaseModel {
         const name = typeof part.functionCall.name === 'string' ? part.functionCall.name : '';
         const parsed = cut
           ? { arguments: {}, argumentsError: CUT_OFF }
-          : parseToolArguments(JSON.stringify(part.functionCall.args ?? {}));
+          : parseToolArguments(JSON.stringify(part.functionCall.args ?? {}), this.maxToolCallChars);
         const args =
           parsed.argumentsError === undefined && plan !== undefined
             ? plan.restore(name, parsed.arguments, this.strictTools)
@@ -318,6 +333,13 @@ export class GeminiModel extends BaseModel {
       ...(signed && !cut ? { replay: { provider: REPLAY, data: raw } } : {}),
     };
     yield { type: 'done', message, ...(usage === undefined ? {} : { usage }) };
+  }
+
+  /** Refuses a reply with more parts than `maxContentBlocks`. */
+  #checkPartCount(raw: readonly JsonObject[]): void {
+    if (raw.length >= this.maxContentBlocks) {
+      throw new InvalidResponseError(this.provider, 'too many content parts.');
+    }
   }
 
   #streamError(error: JsonObject): ProviderError {

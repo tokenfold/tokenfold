@@ -1,17 +1,20 @@
-import type { TextPart, ToolCallPart, ToolMessage } from '@tokenfold/ai';
-import { clip, isJsonObject, type JsonObject, Semaphore } from '@tokenfold/util';
+import type { ImagePart, TextPart, ToolCallPart, ToolMessage } from '@tokenfold/ai';
+import {
+  canonicalJson,
+  clip,
+  isJsonObject,
+  type Json,
+  type JsonObject,
+  Semaphore,
+} from '@tokenfold/util';
+import type { BudgetTracker } from './budget-tracker.ts';
+import type { EventDispatcher } from './event-dispatcher.ts';
 import { parseGateDecision } from './gate-decision.ts';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
-import {
-  type BudgetTracker,
-  type EventDispatcher,
-  limitText,
-  raceSignal,
-  settleAfterStop,
-  type Transcript,
-} from './support.ts';
+import { limitText, raceSignal, settleAfterStop } from './support.ts';
 import { ToolInputError } from './tool-input-error.ts';
 import type { ToolRegistry } from './tools.ts';
+import type { Transcript } from './transcript.ts';
 import type {
   Tool,
   ToolCall,
@@ -32,7 +35,13 @@ export interface ToolExecutorOptions {
   readonly parallel: boolean;
   readonly maxConcurrency: number;
   readonly maxResultChars: number;
+  readonly maxImageBytes: number;
+  readonly maxResultParts: number;
+  readonly maxStructuredBytes: number;
+  readonly maxProgressChars: number;
   readonly stopGraceMs: number;
+  /** The window for saving results after a stop; tool results get at least `stopGraceMs`. */
+  readonly stopSaveMs: number;
   readonly operationScope: string | undefined;
 }
 
@@ -61,7 +70,6 @@ interface Executed {
   durationMs: number;
 }
 
-const MAX_PROGRESS = 4096;
 const MAX_LISTED_TOOLS = 50;
 
 /**
@@ -107,7 +115,7 @@ export class ToolExecutor {
           const prepared = await this.#prepare(call, active);
           await settle(
             prepared,
-            prepared.kind === 'ready' ? await this.#execute(prepared) : undefined,
+            prepared.kind === 'ready' ? await this.#execute(prepared, this.#o.signal) : undefined,
           );
         }
       } else {
@@ -121,7 +129,8 @@ export class ToolExecutor {
             if (entry.kind === 'done') return { entry };
             return pool.run(async () => {
               if (this.#stopping) return { entry: this.#notRun(entry.call) };
-              return { entry, execution: await this.#execute(entry) };
+              // Each execution sees the queue's abort too, so a failed batch stops running calls.
+              return { entry, execution: await this.#execute(entry, signal) };
             }, signal);
           },
         );
@@ -133,7 +142,8 @@ export class ToolExecutor {
           }
         } catch (error) {
           queue.abort(error);
-          await drained;
+          // Running calls got the abort; one that ignores it is left behind after the grace.
+          await settleAfterStop(drained, queue.signal, this.#o.stopGraceMs).catch(() => undefined);
           throw error;
         }
       }
@@ -151,7 +161,7 @@ export class ToolExecutor {
    */
   async closeStopped(calls: readonly ToolCallPart[]): Promise<void> {
     // The run's signal has aborted; recording what happened gets a short window of its own.
-    const signal = AbortSignal.timeout(Math.max(this.#o.stopGraceMs, 1000));
+    const signal = AbortSignal.timeout(this.#saveWindowMs());
     for (const call of calls) {
       if (this.#answered.has(call.id)) continue;
       const text = this.#begun.has(call.id)
@@ -269,8 +279,15 @@ export class ToolExecutor {
     };
   }
 
-  async #execute(prepared: Extract<Prepared, { kind: 'ready' }>): Promise<Executed> {
-    const { signal, budget, events, filter, stopGraceMs } = this.#o;
+  #saveWindowMs(): number {
+    return Math.max(this.#o.stopGraceMs, this.#o.stopSaveMs);
+  }
+
+  async #execute(
+    prepared: Extract<Prepared, { kind: 'ready' }>,
+    signal: AbortSignal,
+  ): Promise<Executed> {
+    const { budget, events, filter, stopGraceMs, maxProgressChars } = this.#o;
     const { tool, invocation } = prepared;
     signal.throwIfAborted();
     const spent = budget.runLimit();
@@ -293,11 +310,11 @@ export class ToolExecutor {
       signal,
       progress: (text) => {
         if (!open || signal.aborted || typeof text !== 'string') return;
-        events.emitSoon({
+        events.progress(invocation.callId, {
           type: 'tool_progress',
           callId: invocation.callId,
           name: invocation.name,
-          text: clip(text, MAX_PROGRESS),
+          text: clip(text, maxProgressChars),
         });
       },
       endRun: () => {
@@ -337,9 +354,11 @@ export class ToolExecutor {
   async #settle(prepared: Prepared, executed?: Executed): Promise<void> {
     const result = prepared.kind === 'done' ? this.#bounded(prepared.result) : executed!.result;
     const signal = this.#o.signal.aborted
-      ? AbortSignal.timeout(Math.max(this.#o.stopGraceMs, 1000))
+      ? AbortSignal.timeout(this.#saveWindowMs())
       : this.#o.signal;
     await this.#save(prepared.call, result, signal);
+    // Progress for a call is delivered before its end.
+    await this.#o.events.flushProgress(prepared.call.id);
     await this.#o.events.emit({
       type: 'tool_end',
       callId: prepared.call.id,
@@ -366,25 +385,66 @@ export class ToolExecutor {
     this.#answered.add(call.id);
   }
 
-  /** Text beyond the limit is cut with a note, so one result cannot fill the context. */
+  /**
+   * Holds a result to its limits, so one result cannot fill the context or the store: parts past
+   * the count, text past the character limit and images past the byte limit are cut with a note,
+   * and `structured` output that is too large or not JSON is dropped with a note.
+   */
   #bounded(result: ToolResult): ToolResult {
-    const max = this.#o.maxResultChars;
-    let remaining = max;
-    let cut = false;
-    const content = result.content.map((part) => {
-      if (part.type !== 'text') return part;
-      if (part.text.length <= remaining) {
-        remaining -= part.text.length;
-        return part;
+    const { maxResultChars, maxImageBytes, maxResultParts, maxStructuredBytes } = this.#o;
+    const notes: string[] = [];
+    let parts = result.content;
+    if (parts.length > maxResultParts) {
+      notes.push(`[${parts.length - maxResultParts} more parts omitted.]`);
+      parts = parts.slice(0, maxResultParts);
+    }
+    let chars = maxResultChars;
+    let bytes = maxImageBytes;
+    let textCut = false;
+    let imagesDropped = 0;
+    const content: (TextPart | ImagePart)[] = [];
+    for (const part of parts) {
+      if (part.type === 'image') {
+        if (part.data.length <= bytes) {
+          bytes -= part.data.length;
+          content.push(part);
+        } else imagesDropped++;
+        continue;
       }
-      cut = true;
-      const kept = clip(part.text, Math.max(remaining, 0), '');
-      remaining = 0;
-      return { type: 'text', text: kept } as TextPart;
-    });
-    if (!cut) return result;
-    content.push({ type: 'text', text: `\n[Output cut at ${max} characters.]` });
-    return { ...result, content };
+      if (part.text.length <= chars) {
+        chars -= part.text.length;
+        content.push(part);
+        continue;
+      }
+      textCut = true;
+      content.push({ type: 'text', text: clip(part.text, Math.max(chars, 0), '') });
+      chars = 0;
+    }
+    if (textCut) notes.push(`[Output cut at ${maxResultChars} characters.]`);
+    if (imagesDropped > 0) {
+      notes.push(
+        `[${imagesDropped} image(s) omitted: over the ${maxImageBytes} image byte limit.]`,
+      );
+    }
+    let structured = result.structured;
+    if (structured !== undefined && !fitsJson(structured, maxStructuredBytes)) {
+      structured = undefined;
+      notes.push('[Structured output omitted: not JSON, or over its byte limit.]');
+    }
+    if (notes.length === 0) return result;
+    for (const note of notes) content.push({ type: 'text', text: `\n${note}` });
+    const { structured: _dropped, ...rest } = result;
+    return { ...rest, content, ...(structured === undefined ? {} : { structured }) };
+  }
+}
+
+/** Whether a value is JSON whose canonical form fits in `maxBytes`. */
+function fitsJson(value: Json, maxBytes: number): boolean {
+  try {
+    canonicalJson(value, { maxBytes });
+    return true;
+  } catch {
+    return false;
   }
 }
 

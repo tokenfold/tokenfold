@@ -14,6 +14,7 @@ interface CompiledRule {
   readonly agents: readonly Glob[] | undefined;
   readonly onBehalfOf: readonly Glob[] | undefined;
   readonly denyGlobs: ReadonlyMap<string, readonly Glob[]>;
+  readonly prefixes: ReadonlyMap<string, readonly RegExp[]>;
 }
 
 interface Compiled {
@@ -33,6 +34,7 @@ const matchesAny = (globs: readonly Glob[], value: string): boolean =>
  */
 export class RuleEngine implements PolicyEngine {
   readonly #patterns = new Map<string, Glob>();
+  readonly #prefixes = new Map<string, RegExp>();
   readonly #maxPatterns: number;
 
   constructor(options: { maxPatterns?: number } = {}) {
@@ -78,30 +80,25 @@ export class RuleEngine implements PolicyEngine {
   #constraintsHold(entry: CompiledRule, request: DecisionRequest): boolean | string {
     for (const c of entry.rule.constraints ?? []) {
       const value = request.inputs[c.input];
-      const held = this.#holds(c, value, entry.denyGlobs.get(c.id));
+      const held = this.#holds(c, value, entry);
       if (typeof held === 'string') return `${entry.rule.id}/${c.id}: ${held}`;
       if (!held) return false;
     }
     return true;
   }
 
-  #holds(
-    c: Constraint,
-    value: string | number | undefined,
-    denyGlobs: readonly Glob[] | undefined,
-  ): boolean | string {
+  #holds(c: Constraint, value: string | number | undefined, entry: CompiledRule): boolean | string {
     if (value === undefined) return `input ${c.input} is missing or not declared`;
     switch (c.kind) {
       case 'prefix':
         if (typeof value !== 'string') return `input ${c.input} must be a string`;
-        // Canonical paths drop a trailing slash, so `secrets/` also matches the directory itself.
-        return c.values.some(
-          (p) =>
-            value.startsWith(p) || (p.length > 1 && p.endsWith('/') && value === p.slice(0, -1)),
-        );
+        {
+          const normal = value.normalize('NFC');
+          return (entry.prefixes.get(c.id) ?? []).some((p) => p.test(normal));
+        }
       case 'deny_glob':
         if (typeof value !== 'string') return `input ${c.input} must be a string`;
-        return !matchesAny(denyGlobs ?? [], value);
+        return !matchesAny(entry.denyGlobs.get(c.id) ?? [], value);
       case 'one_of':
         return c.values.includes(String(value));
       case 'min':
@@ -127,10 +124,28 @@ export class RuleEngine implements PolicyEngine {
               c.values.map((g) => this.#glob(g, c.kind === 'deny_glob' && c.ignoreCase === true)),
             ]),
         ),
+        prefixes: new Map(
+          (rule.constraints ?? []).flatMap((c) =>
+            c.kind === 'prefix'
+              ? [[c.id, c.values.map((p) => this.#prefix(p, c.ignoreCase === true))] as const]
+              : [],
+          ),
+        ),
       })),
       revokedAgents: (doc.revoked?.agents ?? []).map((g) => this.#glob(g)),
       revokedTools: (doc.revoked?.tools ?? []).map((g) => this.#glob(g)),
     };
+  }
+
+  #prefix(prefix: string, ignoreCase: boolean): RegExp {
+    const key = (ignoreCase ? 'i' : 's') + prefix;
+    const cached = this.#prefixes.get(key);
+    if (cached !== undefined) return cached;
+    const pattern = prefixPattern(prefix, ignoreCase);
+    if (this.#prefixes.size >= this.#maxPatterns)
+      this.#prefixes.delete(this.#prefixes.keys().next().value!);
+    this.#prefixes.set(key, pattern);
+    return pattern;
   }
 
   #glob(pattern: string, ignoreCase = false): Glob {
@@ -143,6 +158,20 @@ export class RuleEngine implements PolicyEngine {
     this.#patterns.set(key, glob);
     return glob;
   }
+}
+
+/**
+ * A prefix as an anchored pattern, in NFC. Canonical paths drop a trailing slash, so `secrets/`
+ * also matches the directory `secrets` itself.
+ */
+function prefixPattern(prefix: string, ignoreCase: boolean): RegExp {
+  const normal = prefix.normalize('NFC');
+  const literal = (text: string): string => text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+  const source =
+    normal.length > 1 && normal.endsWith('/')
+      ? `^${literal(normal.slice(0, -1))}(?:/|$)`
+      : `^${literal(normal)}`;
+  return new RegExp(source, ignoreCase ? 'iu' : 'u');
 }
 
 function verdict(

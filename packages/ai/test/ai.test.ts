@@ -1482,6 +1482,36 @@ describe('complete and cost', () => {
 describe('Model conformance', () => {
   const suites = {
     ScriptedModel: () => new ScriptedModel(() => textReply('hello')),
+    ChatCompletionsModel: () =>
+      new ChatCompletionsModel({
+        model: 'm',
+        baseUrl: 'https://example.test',
+        fetch: fakeFetch(() => streamResponse(helloStream)).fetch,
+      }),
+    OpenAIChatModel: () =>
+      new OpenAIChatModel({
+        apiKey: 'k',
+        model: 'gpt-x',
+        fetch: fakeFetch(() => streamResponse(helloStream)).fetch,
+      }),
+    RetryingModel: () =>
+      new RetryingModel(
+        new ScriptedModel([
+          { error: new ProviderError('scripted', 'unavailable', 'down', { retryable: true }) },
+          textReply('hello'),
+        ]),
+        { baseDelayMs: 0 },
+      ),
+    TimeoutModel: () =>
+      new TimeoutModel(new ScriptedModel(() => textReply('hello')), {
+        firstEventMs: 60_000,
+        idleMs: 60_000,
+      }),
+    FallbackModel: () =>
+      new FallbackModel([
+        new ScriptedModel([{ error: new ProviderError('scripted', 'down', 'down') }]),
+        new ScriptedModel(() => textReply('hello')),
+      ]),
     CloudflareAiModel: () =>
       new CloudflareAiModel({
         accountId: ACCOUNT,

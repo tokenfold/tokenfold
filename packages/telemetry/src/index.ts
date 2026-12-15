@@ -6,6 +6,7 @@ export {
   type InstrumentOptions,
   Meter,
 } from './meter.ts';
+export { NoopTracer } from './noop-tracer.ts';
 export { REDACTED, Redactor, type RedactorOptions } from './redactor.ts';
 export { AlwaysSampler, NeverSampler, RatioSampler } from './samplers.ts';
 export { ConsoleSink, MemorySink, TeeSink } from './sinks.ts';
@@ -18,7 +19,7 @@ export {
   newTraceId,
   parseTraceparent,
 } from './trace-context.ts';
-export { NoopTracer, Tracer, type TracerOptions } from './tracer.ts';
+export { Tracer, type TracerOptions } from './tracer.ts';
 export type {
   Attributes,
   AttributeValue,

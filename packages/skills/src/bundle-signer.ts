@@ -55,8 +55,15 @@ export class BundleSigner {
   ): Promise<CryptoKey> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (jwk?.kty !== 'OKP' || jwk.crv !== 'Ed25519')
-      throw new TypeError('The JWK must be an Ed25519 OKP key.');
-    const pending = crypto.subtle.importKey('jwk', jwk, { name: 'Ed25519' }, false, [use]);
+      return Promise.reject(new TypeError('The JWK must be an Ed25519 OKP key.'));
+    if (use !== 'sign' && use !== 'verify')
+      return Promise.reject(new TypeError("use must be 'sign' or 'verify'."));
+    let pending: Promise<CryptoKey>;
+    try {
+      pending = crypto.subtle.importKey('jwk', jwk, { name: 'Ed25519' }, false, [use]);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     return waitForCrypto(pending, signal);
   }
 

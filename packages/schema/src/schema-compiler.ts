@@ -39,6 +39,24 @@ export interface SchemaCompilerOptions {
   maxDepth?: number;
   /** Most distinct `pattern` regular expressions kept compiled. Defaults to 1,000. */
   maxPatterns?: number;
+  /**
+   * Longest `pattern` or `patternProperties` source `compile` accepts, in UTF-16 code units.
+   * Defaults to 1,000.
+   */
+  maxPatternLength?: number;
+  /**
+   * Longest string or property name a pattern is run on, in UTF-16 code units. A longer one does
+   * not match, so it fails `pattern` and matches no `patternProperties` entry. Defaults to 10,000.
+   */
+  maxPatternInputLength?: number;
+  /**
+   * Whether patterns come from parties you do not trust. When true (the default), `compile`
+   * refuses a pattern with a backreference, or with a repeated group containing a quantifier that
+   * is not anchored by a literal character the inner quantifier cannot match (`^(a+)+$` is
+   * refused, `^[a-z]+(-[a-z]+)*$` is accepted): the shapes behind catastrophic backtracking. Set
+   * false only for schemas you wrote; `maxPatternInputLength` still applies.
+   */
+  untrustedPatterns?: boolean;
   /** Maximum compact JSON bytes per root or external document registry. Defaults to 1 MiB. */
   maxSchemaBytes?: number;
 }
@@ -48,9 +66,9 @@ export interface SchemaCompilerOptions {
  * shared by every schema it compiles, so create one per set of options and reuse it.
  *
  * Compiling never uses `eval` or `new Function`, so it works under a strict Content Security Policy
- * and on every runtime. Patterns from untrusted schemas run as ECMAScript regular expressions; a
- * pathological pattern can be slow on a long string, so bound string lengths where schemas come from
- * parties you do not trust.
+ * and on every runtime. Patterns run as ECMAScript regular expressions. By default `compile` refuses
+ * patterns prone to catastrophic backtracking (`untrustedPatterns`), and every pattern runs only on
+ * strings up to `maxPatternInputLength` long.
  */
 export class SchemaCompiler {
   readonly draft: Draft;
@@ -58,6 +76,9 @@ export class SchemaCompiler {
   readonly unresolvedRefs: 'throw' | 'reject';
   readonly maxIssues: number;
   readonly maxDepth: number;
+  readonly maxPatternLength: number;
+  readonly maxPatternInputLength: number;
+  readonly untrustedPatterns: boolean;
   readonly #formats: Readonly<Record<string, FormatCheck>> | undefined;
   readonly #documents: Readonly<Record<string, JsonSchema>>;
   readonly #maxSchemaBytes: number;
@@ -76,6 +97,17 @@ export class SchemaCompiler {
     this.maxIssues = requireInteger(options.maxIssues ?? 20, 'maxIssues', { min: 1 });
     this.maxDepth = requireInteger(options.maxDepth ?? 64, 'maxDepth', { min: 1, max: 1024 });
     const maxPatterns = requireInteger(options.maxPatterns ?? 1000, 'maxPatterns', { min: 1 });
+    this.maxPatternLength = requireInteger(options.maxPatternLength ?? 1000, 'maxPatternLength', {
+      min: 1,
+    });
+    this.maxPatternInputLength = requireInteger(
+      options.maxPatternInputLength ?? 10_000,
+      'maxPatternInputLength',
+      { min: 0 },
+    );
+    const untrusted = options.untrustedPatterns ?? true;
+    if (typeof untrusted !== 'boolean') throw new TypeError('untrustedPatterns must be a boolean.');
+    this.untrustedPatterns = untrusted;
     const { formats, documents } = options;
     this.#formats = formats === undefined ? undefined : { ...formats };
     if (this.#formats !== undefined) {
@@ -87,7 +119,12 @@ export class SchemaCompiler {
       min: 1,
     });
     this.#documents = documents === undefined ? {} : snapshot(documents, this.#maxSchemaBytes);
-    this.#regexes = new RegexCache(maxPatterns);
+    this.#regexes = new RegexCache({
+      maxEntries: maxPatterns,
+      maxPatternLength: this.maxPatternLength,
+      maxInputLength: this.maxPatternInputLength,
+      untrusted,
+    });
     for (const document of Object.values(this.#documents)) {
       try {
         inspectSchema(document, this);

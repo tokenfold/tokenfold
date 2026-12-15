@@ -1409,6 +1409,13 @@ describe('Model conformance', () => {
         apiKey: 'k',
         fetch: fakeFetch(() => eventStreamResponse(bedrockReply)).fetch,
       }),
+    'BedrockModel (SigV4)': () =>
+      new BedrockModel({
+        model: 'us.anthropic.claude-sonnet-4-5-v1:0',
+        region: 'us-east-1',
+        credentials: () => ({ accessKeyId: 'AKID', secretAccessKey: 'SECRET' }),
+        fetch: fakeFetch(() => eventStreamResponse(bedrockReply)).fetch,
+      }),
   };
   for (const [name, create] of Object.entries(suites)) {
     for (const check of modelConformance(create)) it(`${name}: ${check.name}`, () => check.run());

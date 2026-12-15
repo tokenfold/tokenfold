@@ -1,5 +1,5 @@
-import { WorkspaceError } from './errors.ts';
 import { requireMethods } from './options.ts';
+import { WorkspaceError } from './workspace-error.ts';
 
 export interface ReadOptions {
   /** Largest file read; a larger one fails with `too_large`. */
@@ -17,7 +17,11 @@ export interface WriteOptions {
 }
 
 export interface ListOptions {
-  /** Most entries returned. */
+  /**
+   * Most entries returned. A listing returns exactly `min(limit, total)` entries: it may not come
+   * back short while more entries exist, so a caller can tell a complete listing from a cut one.
+   * Without a limit, the implementation chooses one.
+   */
   readonly limit?: number;
   /** Include everything below `path`, not only its direct children. */
   readonly recursive?: boolean;

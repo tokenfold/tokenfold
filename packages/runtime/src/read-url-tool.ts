@@ -1,6 +1,6 @@
 import { BaseTool, type ToolContext, type ToolResult } from '@tokenfold/agent';
 import { s } from '@tokenfold/schema';
-import { raceAbort, readChunks, requireFunction } from '@tokenfold/util';
+import { type Clock, raceAbort, readChunks, requireFunction, SystemClock } from '@tokenfold/util';
 import { integerOptions } from './options.ts';
 
 export interface ReadUrlToolOptions {
@@ -11,6 +11,8 @@ export interface ReadUrlToolOptions {
   readonly maxRedirects?: number;
   readonly timeoutMs?: number;
   readonly maxUrlChars?: number;
+  /** Measures `timeoutMs`. Defaults to the system clock. */
+  readonly clock?: Clock;
 }
 
 type Input = { url: string };
@@ -39,6 +41,7 @@ export class ReadUrlTool extends BaseTool<Input> {
   readonly #maxRedirects: number;
   readonly #timeoutMs: number;
   readonly #maxUrlChars: number;
+  readonly #clock: Clock;
 
   constructor(options: ReadUrlToolOptions) {
     const limit = integerOptions(options);
@@ -67,13 +70,19 @@ export class ReadUrlTool extends BaseTool<Input> {
     this.#maxBytes = limit('maxBytes', 65_536);
     this.#maxRedirects = limit('maxRedirects', 3, 0);
     this.#timeoutMs = limit('timeoutMs', 10_000, 1, 2_147_483_647);
+    this.#clock = options.clock ?? new SystemClock();
+    requireFunction(this.#clock.sleep, 'clock.sleep');
   }
 
   protected async run(input: Input, ctx: ToolContext): Promise<ToolResult> {
     ctx.signal.throwIfAborted();
     const lifetime = new AbortController();
     const signal = AbortSignal.any([ctx.signal, lifetime.signal]);
-    const timer = setTimeout(() => lifetime.abort(), this.#timeoutMs);
+    const timer = new AbortController();
+    this.#clock.sleep(this.#timeoutMs, AbortSignal.any([signal, timer.signal])).then(
+      () => lifetime.abort(),
+      () => undefined,
+    );
     try {
       return await this.#read(input.url, signal);
     } catch {
@@ -82,7 +91,7 @@ export class ReadUrlTool extends BaseTool<Input> {
         lifetime.signal.aborted ? 'The URL read timed out.' : 'The URL could not be read.',
       );
     } finally {
-      clearTimeout(timer);
+      timer.abort();
       lifetime.abort();
     }
   }

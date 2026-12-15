@@ -1,9 +1,9 @@
-import { type Digest, requireInteger, sha256 } from '@tokenfold/util';
+import { clip, type Digest, requireInteger, sha256 } from '@tokenfold/util';
 import { decodeUtf8, skillDigest } from './digests.ts';
 import { SkillError } from './errors.ts';
 import { FrontmatterParser } from './frontmatter.ts';
 import { GitignoreMatcher } from './gitignore.ts';
-import { baseName, joinPath, normalizeDir, skillPathProblem } from './paths.ts';
+import { baseName, joinPath, skillPathProblem, tryNormalizeDir } from './paths.ts';
 import {
   ACTIVATION_REQUIREMENT,
   DESCRIPTION_REQUIREMENT,
@@ -60,8 +60,11 @@ export interface LoadResult {
 
 /**
  * Loads one skill from a source, a directory with a SKILL.md or a single `<name>.md` file: its
- * frontmatter and instructions, and a digest of every file. Problems are reported as diagnostics, never thrown; a skill with an error does not
- * load. Every read is bounded, and paths that could leave the directory are refused.
+ * frontmatter and instructions, and a digest of every file. Problems are reported as diagnostics,
+ * never thrown: an invalid path is `invalid_path`, a source that misbehaves is `invalid_source`, and
+ * a source that fails to list or read is `read_failed`. Only cancellation rejects, with the abort
+ * reason. A skill with an error does not load. Every read is bounded, and paths that could leave
+ * the directory are refused.
  */
 export class SkillLoader {
   readonly limits: SkillLimits;
@@ -86,8 +89,18 @@ export class SkillLoader {
    * SKILL.md is never ignored.
    */
   async load(dir: string, signal?: AbortSignal): Promise<LoadResult> {
-    const root = normalizeDir(dir);
+    signal?.throwIfAborted();
+    const root = tryNormalizeDir(dir);
+    if (typeof root !== 'string') return failure('invalid_path', root.problem, shown(dir));
     const diagnostics: Diagnostic[] = [];
+    try {
+      return await this.#load(root, diagnostics, signal);
+    } catch (error) {
+      return sourceFailure(error, root, diagnostics, signal);
+    }
+  }
+
+  async #load(root: string, diagnostics: Diagnostic[], signal?: AbortSignal): Promise<LoadResult> {
     const at = (path: string): string => joinPath(root, path);
     const fail = (code: string, message: string, path = at('SKILL.md')): LoadResult =>
       failure(code, message, path, diagnostics);
@@ -151,7 +164,9 @@ export class SkillLoader {
    * files.
    */
   async loadFile(path: string, signal?: AbortSignal): Promise<LoadResult> {
-    const full = normalizeDir(path);
+    signal?.throwIfAborted();
+    const full = tryNormalizeDir(path);
+    if (typeof full !== 'string') return failure('invalid_path', full.problem, shown(path));
     const slash = full.lastIndexOf('/');
     const dir = slash < 0 ? '' : full.slice(0, slash);
     const entry = full.slice(slash + 1);
@@ -161,7 +176,12 @@ export class SkillLoader {
         'A single-file skill is a <name>.md file other than SKILL.md.',
         full,
       );
-    return this.#loadFiles(dir, entry, [entry], [], signal);
+    const diagnostics: Diagnostic[] = [];
+    try {
+      return await this.#loadFiles(dir, entry, [entry], diagnostics, signal);
+    } catch (error) {
+      return sourceFailure(error, full, diagnostics, signal);
+    }
   }
 
   async #read(path: string, limit: number, signal?: AbortSignal): Promise<Uint8Array | undefined> {
@@ -247,7 +267,8 @@ function skillMeta(
     diagnostics.push({ level: 'error', code, message, path });
     return undefined;
   };
-  const name = fields.name;
+  const own = (key: string): unknown => (Object.hasOwn(fields, key) ? fields[key] : undefined);
+  const name = own('name');
   if (typeof name !== 'string') return error('missing_name', 'The skill needs a name.');
   if (!validSkillName(name)) return error('invalid_name', NAME_REQUIREMENT);
   if (expectedName !== '' && expectedName !== name) {
@@ -258,18 +279,42 @@ function skillMeta(
       path,
     });
   }
-  const description = typeof fields.description === 'string' ? fields.description : '';
+  const given = own('description');
+  const description = typeof given === 'string' ? given : '';
   const problem = descriptionProblem(description);
   if (problem) return error(problem, DESCRIPTION_REQUIREMENT);
   let activation: Activation = 'model';
-  const given = fields.activation;
-  if (given !== undefined) {
-    if (!validActivation(given)) return error('invalid_activation', ACTIVATION_REQUIREMENT);
-    activation = given;
-  } else if (fields['disable-model-invocation'] === true) {
+  const chosen = own('activation');
+  if (chosen !== undefined) {
+    if (!validActivation(chosen)) return error('invalid_activation', ACTIVATION_REQUIREMENT);
+    activation = chosen;
+  } else if (own('disable-model-invocation') === true) {
     activation = 'manual';
   }
   return { name, description: description.trim(), activation, fields };
+}
+
+/** A diagnostic for a source that threw; cancellation still rejects. */
+function sourceFailure(
+  error: unknown,
+  path: string,
+  diagnostics: Diagnostic[],
+  signal: AbortSignal | undefined,
+): LoadResult {
+  signal?.throwIfAborted();
+  if (error instanceof SkillError && error.code === 'invalid_source')
+    return failure('invalid_source', error.message, path, diagnostics);
+  return failure(
+    'read_failed',
+    'The skill source failed to list or read the skill.',
+    path,
+    diagnostics,
+  );
+}
+
+/** A caller-supplied path, bounded for a diagnostic. */
+function shown(path: unknown): string {
+  return typeof path === 'string' ? clip(path, 200) : '';
 }
 
 function failure(

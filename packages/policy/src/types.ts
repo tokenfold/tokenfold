@@ -6,7 +6,8 @@ export type InputType = 'string' | 'path' | 'int';
 /**
  * A condition on one input. A rule applies only when all its constraints hold (Cedar's `when`).
  * - `prefix`: the value starts with one of `values`. A value ending in `/` also matches the path it
- *   names, so `secrets/` matches `secrets` (canonical paths drop the trailing slash).
+ *   names, so `secrets/` matches `secrets` (canonical paths drop the trailing slash). Both sides
+ *   are compared in Unicode NFC; `ignoreCase` also ignores letter case.
  * - `deny_glob`: the value matches none of the globs in `values`.
  * - `one_of`: the value is one of `values`.
  * - `min` / `max`: the numeric value is at least / at most `value`.
@@ -17,6 +18,7 @@ export type Constraint =
       readonly input: string;
       readonly kind: 'prefix';
       readonly values: readonly string[];
+      readonly ignoreCase?: boolean;
     }
   | {
       readonly id: string;
@@ -107,11 +109,21 @@ export interface ApprovalOutcome {
   readonly reason: string;
   /** Milliseconds since the epoch. */
   readonly at: number;
-  /** Edited arguments to run instead. */
+  /**
+   * Edited arguments to run instead. They are evaluated against the policy again: the call runs
+   * only if the edited request is allowed, or escalates under exactly the rules just approved.
+   * Combining edits with grant.ttlMs is refused.
+   */
   readonly args?: JsonObject;
   /** `once` approves this call; `ttlMs` approves the same agent, tool and principal for a while. */
   readonly grant?: { readonly once?: boolean; readonly ttlMs?: number };
 }
+
+/** An approval as the decision log keeps it: edited arguments are replaced by their digest. */
+export type RecordedApproval = Omit<ApprovalOutcome, 'args'> & {
+  /** sha256 of the edited arguments as canonical JSON, when the approver edited them. */
+  readonly argsDigest?: Digest;
+};
 
 /** Asks a person (or a service) to approve an escalated call. Fails closed: a throw is a denial. */
 export interface PolicyApprover {
@@ -136,7 +148,10 @@ export interface DecisionRecord {
   readonly finalCode: string;
   /** A candidate policy's decision, when one runs in shadow beside the enforced one. */
   readonly shadow?: Decision;
-  readonly approval?: Omit<ApprovalOutcome, 'args'>;
+  /** The approval, without edited arguments: only their digest is kept. */
+  readonly approval?: RecordedApproval;
+  /** The policy's decision on the approver's edited arguments, when there were any. */
+  readonly edit?: Decision;
   readonly prevHash: Digest;
   readonly hash: Digest;
 }

@@ -1,7 +1,7 @@
-import { requireInteger } from '@tokenfold/util';
+import { clip, requireInteger } from '@tokenfold/util';
 import { SkillError } from './errors.ts';
 import type { SkillLoader } from './loader.ts';
-import { joinPath, normalizeDir, skillPathProblem } from './paths.ts';
+import { joinPath, skillPathProblem, tryNormalizeDir } from './paths.ts';
 import { SKILL_FILE, type Skill, sortedSkills } from './skill.ts';
 import { scanPaths } from './source.ts';
 import type { Diagnostic, SkillMeta, SkillProvider } from './types.ts';
@@ -33,9 +33,14 @@ export interface IndexOptions {
 export class SkillRegistry implements SkillProvider {
   readonly #skills: ReadonlyMap<string, Skill>;
 
-  constructor(skills: readonly Skill[] = []) {
+  constructor(skills: readonly Skill[] = [], options: { readonly maxSkills?: number } = {}) {
+    const maxSkills = requireInteger(options.maxSkills ?? 1000, 'maxSkills', { min: 1 });
+    if (!Array.isArray(skills)) throw new TypeError('skills must be an array.');
+    const count = skills.length;
+    if (count > maxSkills) throw new RangeError('Too many skills for the registry.');
     const map = new Map<string, Skill>();
-    for (const skill of skills) {
+    for (let index = 0; index < count; index++) {
+      const skill: Skill = skills[index]!;
       const name = skill.name;
       if (map.has(name)) throw new TypeError(`Duplicate skill name: ${name}.`);
       map.set(name, skill);
@@ -43,6 +48,11 @@ export class SkillRegistry implements SkillProvider {
     this.#skills = map;
   }
 
+  /**
+   * Finds and loads the skills under `roots`. Problems with a root or a skill (an invalid path, a
+   * source that fails to list or read) are diagnostics, so one bad root never stops the others.
+   * Rejects only for invalid options, with `RangeError`, and on cancellation, with the abort reason.
+   */
   static async discover(
     loader: SkillLoader,
     roots: readonly string[],
@@ -78,27 +88,49 @@ export class SkillRegistry implements SkillProvider {
       });
     rootsLoop: for (const given of roots.slice(0, maxRoots)) {
       signal?.throwIfAborted();
-      const root = normalizeDir(given);
+      const root = tryNormalizeDir(given);
+      if (typeof root !== 'string') {
+        report({
+          level: 'error',
+          code: 'invalid_path',
+          message: root.problem,
+          path: typeof given === 'string' ? clip(given, 200) : '',
+        });
+        continue;
+      }
       const dirs = new Set<string>();
       const singles: string[] = [];
       let invalidCandidate = false;
-      const complete = await scanPaths(
-        loader.source,
-        root,
-        maxPaths,
-        (path, rest) => {
-          if (rest === 'SKILL.md') dirs.add(root);
-          else if (path.endsWith('/SKILL.md')) {
-            const dir = path.slice(0, -'/SKILL.md'.length);
-            if (skillPathProblem(dir)) invalidCandidate = true;
-            else dirs.add(dir);
-          } else if (!rest.includes('/') && SKILL_FILE.test(rest)) {
-            if (skillPathProblem(path)) invalidCandidate = true;
-            else singles.push(path);
-          }
-        },
-        signal,
-      );
+      let complete: boolean;
+      try {
+        complete = await scanPaths(
+          loader.source,
+          root,
+          maxPaths,
+          (path, rest) => {
+            if (rest === 'SKILL.md') dirs.add(root);
+            else if (path.endsWith('/SKILL.md')) {
+              const dir = path.slice(0, -'/SKILL.md'.length);
+              if (skillPathProblem(dir)) invalidCandidate = true;
+              else dirs.add(dir);
+            } else if (!rest.includes('/') && SKILL_FILE.test(rest)) {
+              if (skillPathProblem(path)) invalidCandidate = true;
+              else singles.push(path);
+            }
+          },
+          signal,
+        );
+      } catch (error) {
+        signal?.throwIfAborted();
+        const invalid = error instanceof SkillError && error.code === 'invalid_source';
+        report({
+          level: 'error',
+          code: invalid ? 'invalid_source' : 'read_failed',
+          message: invalid ? error.message : 'The skill source failed to list the root.',
+          path: root,
+        });
+        continue;
+      }
       if (!complete) {
         report({
           level: 'error',
@@ -161,7 +193,7 @@ export class SkillRegistry implements SkillProvider {
         }
       }
     }
-    return { registry: new SkillRegistry([...chosen.values()]), diagnostics };
+    return { registry: new SkillRegistry([...chosen.values()], { maxSkills }), diagnostics };
   }
 
   get(name: string): Skill | undefined {

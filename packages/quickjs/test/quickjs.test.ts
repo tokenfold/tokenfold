@@ -43,6 +43,7 @@ describe('QuickJsEngine', () => {
   for (const probe of scriptEngineConformance(() => engine, {
     replay: 'return [Date.now(), Math.random()]',
     wait: 'return await tools.wait({})',
+    busy: 'print(1); while (true) {}',
   }))
     it(probe.name, probe.run);
 
@@ -103,7 +104,9 @@ describe('QuickJsEngine', () => {
       run('const a = 1;\nnull.x;'),
       (e: unknown) => e instanceof ScriptError && /TypeError.*\(line 2:\d+\)/.test(e.message),
     );
-    await assert.rejects(run('throw new RangeError("bad value");'), /RangeError: bad value/);
+    await assert.rejects(run('throw new RangeError("bad value");'), {
+      message: /^RangeError(?: \(line 1:\d+\))?$/,
+    });
   });
 
   it('skips loading when the deadline has already passed', async () => {
@@ -350,7 +353,7 @@ describe('QuickJsEngine', () => {
         deadline: Date.now() + 5000,
         signal: new AbortController().signal,
       }),
-      /memory/i,
+      ScriptError,
     );
     const quiet = new QuickJsEngine({ wasm: () => readFile(wasmPath), maxPrints: 2 });
     const h = host();
@@ -359,8 +362,105 @@ describe('QuickJsEngine', () => {
         deadline: Date.now() + 2000,
         signal: new AbortController().signal,
       }),
-      /printed more than 2/,
+      ScriptError,
     );
+  });
+
+  for (const [what, script] of [
+    ['a returned sparse array', 'const a = []; a.length = 3e7; return a;'],
+    ['a returned maximal sparse array', 'const a = []; a.length = 2 ** 32 - 1; return a;'],
+    ['a returned typed array', 'return new Uint8Array(4e7);'],
+    ['a sparse tool input', 'const a = []; a.length = 3e7; return await tools.echo(a);'],
+    ['a typed-array tool input', 'return await tools.echo({ big: new Uint8Array(4e7) });'],
+    ['a printed sparse array', 'const a = []; a.length = 3e7; print(a); return 1;'],
+    ['a printed typed array', 'print("x", new Uint8Array(4e7)); return 1;'],
+    ['a sparse array as a tool name', 'const a = []; a.length = 3e7; return await call(a, {});'],
+  ] as const) {
+    it(`rejects ${what} inside the VM, within its limits`, async () => {
+      let called = false;
+      const h = host({
+        echo: async (input) => {
+          called = true;
+          return input;
+        },
+      });
+      const started = performance.now();
+      await assert.rejects(run(script, h, { ms: 1000 }), ScriptError);
+      assert.ok(performance.now() - started < 3000, `${what} took too long`);
+      assert.equal(called, false);
+      assert.deepEqual(h.printed, []);
+    });
+  }
+
+  it('caps the size of values crossing the VM boundary', async () => {
+    const small = new QuickJsEngine({ wasm: () => readFile(wasmPath), maxTransferBytes: 1024 });
+    const options = () => ({ deadline: Date.now() + 2000, signal: new AbortController().signal });
+    await assert.rejects(small.run('return "x".repeat(2000);', host(), options()), /1024 bytes/);
+    assert.equal(await small.run('return "x".repeat(1000);', host(), options()), 'x'.repeat(1000));
+    const h = host({ big: async () => 'y'.repeat(2000), echo: async (input) => input });
+    assert.equal(
+      await small.run('try { await tools.big(); } catch (e) { return e.message; }', h, options()),
+      'The tool result is larger than 1024 bytes.',
+    );
+    assert.equal(
+      await small.run(
+        'try { await tools.echo({ s: "z".repeat(2000) }); } catch (e) { return e.message; }',
+        h,
+        options(),
+      ),
+      'The tool call failed.',
+    );
+    await assert.rejects(small.run('print("p".repeat(2000));', host(), options()), ScriptError);
+    assert.throws(
+      () => new QuickJsEngine({ wasm: new Uint8Array(), maxTransferBytes: 0 }),
+      /maxTransferBytes/,
+    );
+  });
+
+  it('omits guest-controlled text and invalid locations from public errors', async () => {
+    for (const script of [
+      'throw "private tool output";',
+      'throw { name: "private token", message: "private message", stack: "script.js:0:2" };',
+      'throw { name: "private token", stack: "script.js:1:9999999999999999999999" };',
+      'throw new Error("private".repeat(100000));',
+    ]) {
+      await assert.rejects(run(script), (e: unknown) => {
+        assert.ok(e instanceof ScriptError);
+        assert.match(e.message, /^Error(?: \(line [1-9]\d*:[1-9]\d*\))?$/);
+        assert.equal(e.cause, undefined);
+        return true;
+      });
+    }
+    await assert.rejects(
+      run('const a = []; a.length = 3e7; throw { name: "Odd", message: a };', host(), { ms: 1000 }),
+      ScriptError,
+    );
+    await assert.rejects(
+      run('throw { get message() { throw new Error("no"); } };'),
+      (e: unknown) => e instanceof ScriptError,
+    );
+  });
+
+  it('refuses a non-integer seed and a non-finite start time before loading', async () => {
+    let loads = 0;
+    const cold = new QuickJsEngine({
+      wasm: async () => {
+        loads++;
+        return readFile(wasmPath);
+      },
+    });
+    const base = { deadline: Date.now() + 2000, signal: new AbortController().signal };
+    for (const extra of [
+      { seed: 1.5 },
+      { seed: NaN },
+      { seed: Infinity },
+      { seed: 1, startedAt: NaN },
+      { seed: 1, startedAt: Infinity },
+      { seed: 1, startedAt: -1 },
+    ]) {
+      await assert.rejects(cold.run('return 1;', host(), { ...base, ...extra }), RangeError);
+    }
+    assert.equal(loads, 0);
   });
 
   it('validates its options', () => {
@@ -417,4 +517,45 @@ describe('with CodemodeTool', () => {
     const first = result.content[0];
     assert.match(first?.type === 'text' ? first.text : '', /total 42/);
   });
+});
+
+it('checks script source length before loading the VM', async () => {
+  let loads = 0;
+  const small = new QuickJsEngine({
+    maxScriptChars: 9,
+    wasm: () => {
+      loads++;
+      return readFile(wasmPath);
+    },
+  });
+  const options = { deadline: Date.now() + 5000, signal: new AbortController().signal };
+  await assert.rejects(small.run('return 42;', host(), options), RangeError);
+  assert.equal(loads, 0);
+  assert.equal(await small.run('return 1;', host(), options), 1);
+});
+
+it('disposes an engine during a pending module load and refuses subsequent runs', async () => {
+  const started = Promise.withResolvers<void>();
+  const source = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  let loaderSignal: AbortSignal | undefined;
+  const cold = new QuickJsEngine({
+    wasm: (signal?: AbortSignal) => {
+      loaderSignal = signal;
+      started.resolve();
+      return source.promise;
+    },
+  });
+  const options = { deadline: Date.now() + 5000, signal: new AbortController().signal };
+  const running = cold.run('return 1', host(), options);
+  try {
+    await started.promise;
+    await cold[Symbol.asyncDispose]();
+    await assert.rejects(running, { code: 'closed' });
+    await assert.rejects(cold.run('return 1', host(), options), { code: 'closed' });
+    assert.equal(loaderSignal?.aborted, true);
+    cold.close();
+  } finally {
+    source.resolve(new Uint8Array());
+    await running.catch(() => {});
+  }
 });

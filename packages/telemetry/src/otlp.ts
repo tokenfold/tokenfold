@@ -1,191 +1,13 @@
-// OTLP/HTTP JSON export without the OpenTelemetry SDK.
-
 import {
   type Clock,
   type JsonObject,
   raceAbort,
   requireInteger,
   SystemClock,
-  TokenfoldError,
 } from '@tokenfold/util';
-import type {
-  AttributeValue,
-  Batch,
-  MetricRecord,
-  Sink,
-  SpanRecord,
-  StoredAttributes,
-} from './types.ts';
-
-type OtlpValue =
-  | { stringValue: string }
-  | { boolValue: boolean }
-  | { intValue: string }
-  | { doubleValue: number }
-  | { arrayValue: { values: OtlpValue[] } };
-
-function anyValue(value: AttributeValue): OtlpValue {
-  if (Array.isArray(value))
-    return { arrayValue: { values: (value as (string | number | boolean)[]).map(primitive) } };
-  return primitive(value as string | number | boolean);
-}
-
-function primitive(value: string | number | boolean): OtlpValue {
-  if (typeof value === 'string') return { stringValue: value };
-  if (typeof value === 'boolean') return { boolValue: value };
-  // OTLP JSON writes 64-bit integers as strings.
-  return Number.isSafeInteger(value) ? { intValue: String(value) } : { doubleValue: value };
-}
-
-function attributes(values: StoredAttributes): { key: string; value: OtlpValue }[] {
-  return Object.entries(values).map(([key, value]) => ({ key, value: anyValue(value) }));
-}
-
-/** Epoch milliseconds as OTLP's string nanoseconds. */
-function nanos(ms: number): string {
-  return (BigInt(Math.round(ms * 1000)) * 1000n).toString();
-}
-
-const SPAN_KIND = { internal: 1, server: 2, client: 3, producer: 4, consumer: 5 } as const;
-const STATUS = { unset: 0, ok: 1, error: 2 } as const;
-/** AggregationTemporality DELTA: each point covers only its own interval. */
-const DELTA = 1;
-
-/** Builds OTLP/HTTP JSON request bodies. Pure: nothing is sent. */
-export class OtlpEncoder {
-  readonly #resource: StoredAttributes;
-  readonly #scope: { name: string; version?: string };
-
-  constructor(
-    resource: StoredAttributes,
-    scope: { name: string; version?: string } = { name: '@tokenfold/telemetry' },
-  ) {
-    this.#resource = { ...resource };
-    this.#scope = { ...scope };
-  }
-
-  /** A trace export request (`POST …/v1/traces`). */
-  traces(spans: readonly SpanRecord[]): JsonObject {
-    return {
-      resourceSpans: [
-        {
-          resource: { attributes: attributes(this.#resource) },
-          scopeSpans: [
-            {
-              scope: this.#scope,
-              spans: spans.map((span) => ({
-                traceId: span.traceId,
-                spanId: span.spanId,
-                ...(span.parentSpanId === undefined ? {} : { parentSpanId: span.parentSpanId }),
-                name: span.name,
-                kind: SPAN_KIND[span.kind],
-                startTimeUnixNano: nanos(span.startMs),
-                endTimeUnixNano: nanos(span.endMs),
-                attributes: attributes(span.attributes),
-                ...(span.dropped.attributes > 0
-                  ? { droppedAttributesCount: span.dropped.attributes }
-                  : {}),
-                events: span.events.map((event) => ({
-                  timeUnixNano: nanos(event.timeMs),
-                  name: event.name,
-                  attributes: attributes(event.attributes),
-                })),
-                ...(span.dropped.events > 0 ? { droppedEventsCount: span.dropped.events } : {}),
-                links: span.links.map((link) => ({
-                  traceId: link.traceId,
-                  spanId: link.spanId,
-                  attributes: attributes(link.attributes),
-                })),
-                ...(span.dropped.links > 0 ? { droppedLinksCount: span.dropped.links } : {}),
-                status: {
-                  code: STATUS[span.status.code],
-                  ...(span.status.code === 'error' && span.status.message !== undefined
-                    ? { message: span.status.message }
-                    : {}),
-                },
-              })),
-            },
-          ],
-        },
-      ],
-    } as unknown as JsonObject;
-  }
-
-  /** A metrics export request (`POST …/v1/metrics`), with delta temporality. */
-  metrics(records: readonly MetricRecord[]): JsonObject {
-    const byName = new Map<string, MetricRecord[]>();
-    for (const record of records) {
-      const list = byName.get(record.name) ?? [];
-      list.push(record);
-      byName.set(record.name, list);
-    }
-    const metrics = [...byName].map(([name, list]) => {
-      const first = list[0]!;
-      const head = {
-        name,
-        ...(first.unit === undefined ? {} : { unit: first.unit }),
-        ...(first.description === undefined ? {} : { description: first.description }),
-      };
-      const point = (record: MetricRecord) => ({
-        attributes: attributes(record.attributes),
-        startTimeUnixNano: nanos(record.startMs),
-        timeUnixNano: nanos(record.endMs),
-      });
-      if (first.kind === 'histogram') {
-        return {
-          ...head,
-          histogram: {
-            aggregationTemporality: DELTA,
-            dataPoints: list.map((record) => ({
-              ...point(record),
-              count: String(record.count),
-              sum: record.sum,
-              min: record.min,
-              max: record.max,
-              bucketCounts: (record.buckets?.counts ?? [record.count]).map(String),
-              explicitBounds: record.buckets?.bounds ?? [],
-            })),
-          },
-        };
-      }
-      return {
-        ...head,
-        sum: {
-          aggregationTemporality: DELTA,
-          isMonotonic: first.kind === 'counter',
-          dataPoints: list.map((record) => ({
-            ...point(record),
-            ...(Number.isSafeInteger(record.sum)
-              ? { asInt: String(record.sum) }
-              : { asDouble: record.sum }),
-          })),
-        },
-      };
-    });
-    return {
-      resourceMetrics: [
-        {
-          resource: { attributes: attributes(this.#resource) },
-          scopeMetrics: [{ scope: this.#scope, metrics }],
-        },
-      ],
-    } as unknown as JsonObject;
-  }
-}
-
-/** An OTLP export that failed after its retry. Carries the status, never the response body. */
-export class OtlpExportError extends TokenfoldError {
-  readonly status: number | undefined;
-
-  constructor(signal: 'traces' | 'metrics', status: number | undefined, options?: ErrorOptions) {
-    super(
-      'otlp_export_failed',
-      `OTLP ${signal} export failed${status === undefined ? '' : ` (HTTP ${status})`}.`,
-      options,
-    );
-    this.status = status;
-  }
-}
+import { OtlpEncoder } from './otlp-encoder.ts';
+import { OtlpExportError } from './otlp-export-error.ts';
+import type { Batch, Sink, StoredAttributes } from './types.ts';
 
 export interface OtlpSinkOptions {
   /** The collector's base URL; `/v1/traces` and `/v1/metrics` are appended. */
@@ -210,6 +32,11 @@ export interface OtlpSinkOptions {
   readonly timeoutMs?: number;
   /** Spans per request; larger batches are split. Defaults to 512. */
   readonly maxSpansPerRequest?: number;
+  /**
+   * Largest request body in bytes; larger batches are split, and a single record larger than
+   * this is dropped and reported as `OtlpExportError` (`too_large`). Defaults to 4 MiB.
+   */
+  readonly maxRequestBytes?: number;
   /** Retry a request once after a network error, 429 or 5xx. Defaults to true. */
   readonly retry?: boolean;
   /** Wait before the retry. Defaults to 1,000 ms. */
@@ -258,9 +85,10 @@ function requestHeaders(
 }
 
 /**
- * Sends batches to an OpenTelemetry collector or backend as OTLP/HTTP JSON. Large span batches are
- * split; each request has a timeout and one retry after a network error, 429 or 5xx. A failure is
- * thrown as `OtlpExportError` (the tracer reports it to `onError` and carries on).
+ * Sends batches to an OpenTelemetry collector or backend as OTLP/HTTP JSON. Batches are split by
+ * span count and by encoded size; each request has a timeout and one retry after a network error,
+ * 429 or 5xx. Redirects are never followed. A failure is thrown as `OtlpExportError` (the tracer
+ * reports it to `onError` and carries on) after the rest of the batch is sent.
  */
 export class OtlpSink implements Sink {
   readonly tracesUrl: string | undefined;
@@ -270,6 +98,7 @@ export class OtlpSink implements Sink {
   readonly #fetch: typeof fetch;
   readonly #timeoutMs: number;
   readonly #perRequest: number;
+  readonly #maxBytes: number;
   readonly #retry: boolean;
   readonly #retryDelayMs: number;
   readonly #clock: Clock;
@@ -304,6 +133,9 @@ export class OtlpSink implements Sink {
     this.#perRequest = requireInteger(options.maxSpansPerRequest ?? 512, 'maxSpansPerRequest', {
       min: 1,
     });
+    this.#maxBytes = requireInteger(options.maxRequestBytes ?? 4 * 1024 * 1024, 'maxRequestBytes', {
+      min: 1024,
+    });
     this.#retry = options.retry ?? true;
     this.#retryDelayMs = requireInteger(options.retryDelayMs ?? 1000, 'retryDelayMs');
     this.#clock = options.clock ?? new SystemClock();
@@ -317,32 +149,91 @@ export class OtlpSink implements Sink {
       firstFailure ??= { error };
     };
     if (this.tracesUrl !== undefined) {
-      for (let i = 0; i < batch.spans.length; i += this.#perRequest) {
+      const bodies = this.#bodies(
+        'traces',
+        batch.spans,
+        (spans) => this.#encoder.traces(spans),
+        this.#perRequest,
+        report,
+      );
+      for (const body of bodies) {
         signal?.throwIfAborted();
-        const body = this.#encoder.traces(batch.spans.slice(i, i + this.#perRequest));
         await this.#post('traces', this.tracesUrl, body, signal).catch(report);
       }
     }
     signal?.throwIfAborted();
     if (this.metricsUrl !== undefined && batch.metrics.length > 0) {
-      await this.#post(
+      const bodies = this.#bodies(
         'metrics',
-        this.metricsUrl,
-        this.#encoder.metrics(batch.metrics),
-        signal,
-      ).catch(report);
+        batch.metrics,
+        (metrics) => this.#encoder.metrics(metrics),
+        Number.POSITIVE_INFINITY,
+        report,
+      );
+      for (const body of bodies) {
+        signal?.throwIfAborted();
+        await this.#post('metrics', this.metricsUrl, body, signal).catch(report);
+      }
     }
     signal?.throwIfAborted();
     if (firstFailure !== undefined) throw firstFailure.error;
   }
 
+  /**
+   * Request bodies for `items`, each at most `maxItems` records and `maxRequestBytes` bytes. A
+   * record too large to send alone is left out and reported.
+   */
+  #bodies<T>(
+    kind: 'traces' | 'metrics',
+    items: readonly T[],
+    encode: (items: readonly T[]) => JsonObject,
+    maxItems: number,
+    report: (error: unknown) => void,
+  ): string[] {
+    const max = this.#maxBytes;
+    const envelope = byteLength(JSON.stringify(encode([])));
+    const bodies: string[] = [];
+    let dropped = 0;
+    const emit = (chunk: readonly T[]): void => {
+      if (chunk.length === 0) return;
+      const body = JSON.stringify(encode(chunk));
+      if (byteLength(body) <= max) {
+        bodies.push(body);
+      } else if (chunk.length > 1) {
+        // The estimate was short: split and measure again.
+        const half = Math.ceil(chunk.length / 2);
+        emit(chunk.slice(0, half));
+        emit(chunk.slice(half));
+      } else dropped++;
+    };
+    let chunk: T[] = [];
+    let bytes = envelope;
+    for (const item of items) {
+      // One record's share of a request, plus a separating comma.
+      const cost = byteLength(JSON.stringify(encode([item]))) - envelope + 1;
+      if (envelope + cost - 1 > max) {
+        dropped++;
+        continue;
+      }
+      if (chunk.length >= maxItems || (chunk.length > 0 && bytes + cost > max)) {
+        emit(chunk);
+        chunk = [];
+        bytes = envelope;
+      }
+      chunk.push(item);
+      bytes += cost;
+    }
+    emit(chunk);
+    if (dropped > 0) report(new OtlpExportError(kind, undefined, { reason: 'too_large', dropped }));
+    return bodies;
+  }
+
   async #post(
     kind: 'traces' | 'metrics',
     url: string,
-    body: JsonObject,
+    body: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const text = JSON.stringify(body);
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       const timeout = AbortSignal.timeout(this.#timeoutMs);
@@ -353,8 +244,10 @@ export class OtlpSink implements Sink {
         const request = this.#fetch(url, {
           method: 'POST',
           headers: new Headers(this.#headers[kind]),
-          body: text,
+          body,
           signal: requestSignal,
+          // A redirect would resend the credential headers to wherever it points.
+          redirect: 'manual',
         }).then((response) => {
           void response.body?.cancel().catch(() => undefined);
           return response;
@@ -362,8 +255,11 @@ export class OtlpSink implements Sink {
         const response = await raceAbort(request, requestSignal);
         if (response.ok) return;
         status = response.status;
+        if (response.type === 'opaqueredirect' || (status >= 300 && status < 400))
+          throw new OtlpExportError(kind, status, { reason: 'redirect' });
       } catch (error) {
         signal?.throwIfAborted();
+        if (error instanceof OtlpExportError) throw error;
         cause = error;
       }
       const retryable = status === undefined || status === 429 || status >= 500;
@@ -373,6 +269,24 @@ export class OtlpSink implements Sink {
       await this.#clock.sleep(this.#retryDelayMs, signal);
     }
   }
+}
+
+/** UTF-8 length of `text`, without allocating its bytes. */
+function byteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -446,3 +360,5 @@ export function otlpSinkFromEnv(
     resource: otlpResource(env, service),
   });
 }
+export { OtlpEncoder } from './otlp-encoder.ts';
+export { OtlpExportError, type OtlpFailure } from './otlp-export-error.ts';

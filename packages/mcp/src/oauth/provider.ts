@@ -9,16 +9,20 @@ import {
   Semaphore,
 } from '@tokenfold/util';
 import type { AuthProvider } from '../auth.ts';
-import { checkEndpoint, isRedirect } from '../transport.ts';
+import { checkEndpoint } from '../transport.ts';
+import { type AuthorizationInfo, discoverAuthorization, parseChallenge } from './discovery.ts';
 import {
-  type AuthorizationInfo,
-  discoverAuthorization,
-  OAuthError,
-  parseChallenge,
-} from './discovery.ts';
-import { DEFAULT_RESPONSE_BYTES, fetchOAuth, parseJson, readJson } from './http.ts';
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_RESPONSE_BYTES,
+  type OAuthReply,
+  parseJson,
+  requestOAuth,
+} from './http.ts';
+import { OAuthError } from './oauth-error.ts';
 
 import type { TokenStore } from './token-store.ts';
+
+type RecordKind = 'tokens' | 'client' | 'pending';
 
 export interface OAuthProviderOptions {
   /** The MCP server the tokens are for. */
@@ -43,6 +47,11 @@ export interface OAuthProviderOptions {
   readonly maxResponseBytes?: number;
   /** Maximum UTF-8 bytes per JSON record read from or written to the store. Defaults to 256 KiB. */
   readonly maxRecordBytes?: number;
+  /**
+   * Longest wait for each discovery, registration or token request, including reading its body.
+   * Defaults to 30 seconds.
+   */
+  readonly requestTimeoutMs?: number;
 }
 
 interface Tokens {
@@ -93,6 +102,8 @@ export class OAuthProvider implements AuthProvider {
   readonly #maxResponseBytes: number;
   readonly #maxRecordBytes: number;
   readonly #namespace: string;
+  /** Longest wait for each request to the authorization server. */
+  readonly requestTimeoutMs: number;
 
   get serverUrl(): URL {
     return new URL(this.#server);
@@ -102,6 +113,12 @@ export class OAuthProvider implements AuthProvider {
   readonly #fetch: typeof fetch;
   readonly #clock: Pick<Clock, 'now'>;
   readonly #operations = new Semaphore({ limit: 1 });
+  // A cancelled caller may leave an adapter write in progress on one of these three records.
+  readonly #records = {
+    tokens: new Semaphore({ limit: 1 }),
+    client: new Semaphore({ limit: 1 }),
+    pending: new Semaphore({ limit: 1 }),
+  };
   #info: AuthorizationInfo | undefined;
   #resourceMetadata: string | undefined;
 
@@ -110,6 +127,11 @@ export class OAuthProvider implements AuthProvider {
     this.#maxResponseBytes = requireInteger(
       options.maxResponseBytes ?? DEFAULT_RESPONSE_BYTES,
       'maxResponseBytes',
+      { min: 1 },
+    );
+    this.requestTimeoutMs = requireInteger(
+      options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      'requestTimeoutMs',
       { min: 1 },
     );
     this.#maxRecordBytes = requireInteger(options.maxRecordBytes ?? 256 * 1024, 'maxRecordBytes', {
@@ -172,7 +194,7 @@ export class OAuthProvider implements AuthProvider {
         signal?.throwIfAborted();
         if (tokens === undefined) return false;
         if (tokens.refresh_token === undefined) {
-          await this.#o.store.delete(this.#key('tokens'), signal);
+          await this.#forget('tokens', signal);
           return false;
         }
         await this.#refresh(tokens, signal);
@@ -188,8 +210,9 @@ export class OAuthProvider implements AuthProvider {
   async beginAuthorization(scope?: string, signal?: AbortSignal): Promise<URL> {
     return this.#operations.run(async () => {
       const info = await this.#discover(signal);
+      // RFC 8414: a server that omits code_challenge_methods_supported may not support PKCE at all.
       const methods = info.metadata.code_challenge_methods_supported;
-      if (methods !== undefined && !methods.includes('S256')) {
+      if (methods === undefined || !methods.includes('S256')) {
         throw new OAuthError(
           'pkce_unsupported',
           'The authorization server does not support PKCE S256.',
@@ -265,7 +288,7 @@ export class OAuthProvider implements AuthProvider {
         redirect_uri: pending.redirectUri,
       });
       await this.#tokenRequest(info, client, params, undefined, signal);
-      await this.#o.store.delete(this.#key('pending'), signal);
+      await this.#forget('pending', signal);
     }, signal);
   }
 
@@ -273,9 +296,9 @@ export class OAuthProvider implements AuthProvider {
   async signOut(signal?: AbortSignal): Promise<void> {
     return this.#operations.run(async () => {
       try {
-        await this.#o.store.delete(this.#key('tokens'), signal);
+        await this.#forget('tokens', signal);
       } finally {
-        await this.#o.store.delete(this.#key('pending'), signal);
+        await this.#forget('pending', signal);
       }
     }, signal);
   }
@@ -288,6 +311,7 @@ export class OAuthProvider implements AuthProvider {
       signal,
       resourceMetadataUrl: this.#resourceMetadata,
       maxResponseBytes: this.#maxResponseBytes,
+      requestTimeoutMs: this.requestTimeoutMs,
     });
     return this.#info;
   }
@@ -299,14 +323,14 @@ export class OAuthProvider implements AuthProvider {
     const info = await this.#discover(signal, value);
     signal?.throwIfAborted();
     if (value.issuer === info.authorizationServer) return value;
-    await this.#o.store.delete(this.#key('tokens'), signal);
+    await this.#forget('tokens', signal);
     return undefined;
   }
 
   async #checkAge(createdAt: number, signal?: AbortSignal): Promise<void> {
     const age = this.#clock.now() - createdAt;
     if (!(age >= 0 && age < PENDING_TTL_MS)) {
-      await this.#o.store.delete(this.#key('pending'), signal);
+      await this.#forget('pending', signal);
       throw new OAuthError(
         'authorization_expired',
         'The authorization took too long; start again.',
@@ -319,7 +343,7 @@ export class OAuthProvider implements AuthProvider {
   }
 
   #save(
-    key: string,
+    key: RecordKind,
     value: Client | Tokens | Pending,
     info: AuthorizationInfo,
     signal?: AbortSignal,
@@ -330,7 +354,40 @@ export class OAuthProvider implements AuthProvider {
       resourceMetadata: this.#resourceMetadata,
     });
     this.#checkRecord(raw);
-    return this.#o.store.set(this.#key(key), raw, signal);
+    return this.#store(key, true, (store) => store.set(this.#key(key), raw, signal), signal);
+  }
+
+  #forget(key: RecordKind, signal?: AbortSignal): Promise<void> {
+    return this.#store(key, true, (store) => store.delete(this.#key(key), signal), signal);
+  }
+
+  async #store<T>(
+    key: RecordKind,
+    mutates: boolean,
+    operation: (store: TokenStore) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    const lock = this.#records[key];
+    const timeout = lock.running ? AbortSignal.timeout(this.requestTimeoutMs) : undefined;
+    const waiting = timeout && signal ? AbortSignal.any([signal, timeout]) : (timeout ?? signal);
+    const pending = lock.run(() => {
+      const work = operation(this.#o.store);
+      // A late read cannot change storage. Writes retain the slot until the adapter settles.
+      return !mutates && signal ? raceAbort(work, signal) : work;
+    }, waiting);
+    try {
+      const result = await (signal ? raceAbort(pending, signal) : pending);
+      signal?.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (timeout?.aborted && error === timeout.reason)
+        throw new OAuthError('timeout', 'An earlier OAuth store operation has not settled.', {
+          cause: error,
+        });
+      throw error;
+    }
   }
 
   #checkRecord(raw: string): void {
@@ -339,11 +396,8 @@ export class OAuthProvider implements AuthProvider {
       throw new OAuthError('record_too_large', 'The stored OAuth record exceeds maxRecordBytes.');
   }
 
-  async #stored(key: string, signal?: AbortSignal): Promise<JsonObject | undefined> {
-    signal?.throwIfAborted();
-    const pending = this.#o.store.get(this.#key(key), signal);
-    const raw = await (signal ? raceAbort(pending, signal) : pending);
-    signal?.throwIfAborted();
+  async #stored(key: RecordKind, signal?: AbortSignal): Promise<JsonObject | undefined> {
+    const raw = await this.#store(key, false, (store) => store.get(this.#key(key), signal), signal);
     if (typeof raw !== 'string') return undefined;
     this.#checkRecord(raw);
     const value = parseJson(raw);
@@ -375,7 +429,7 @@ export class OAuthProvider implements AuthProvider {
     const native =
       (redirect.protocol !== 'https:' && redirect.protocol !== 'http:') ||
       ['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname);
-    const response = await this.#post(
+    const reply = await this.#post(
       endpoint,
       'application/json',
       JSON.stringify({
@@ -388,9 +442,9 @@ export class OAuthProvider implements AuthProvider {
       }),
       signal,
     );
-    const value = await readJson(response, this.#maxResponseBytes, signal);
+    const { value } = reply;
     if (
-      !response.ok ||
+      !reply.ok ||
       !isJsonObject(value) ||
       typeof value.client_id !== 'string' ||
       (value.token_endpoint_auth_method !== undefined &&
@@ -398,7 +452,7 @@ export class OAuthProvider implements AuthProvider {
     ) {
       throw new OAuthError(
         'registration_failed',
-        `Client registration failed (HTTP ${response.status}).`,
+        `Client registration failed (HTTP ${reply.status}).`,
       );
     }
     const client: Client = {
@@ -451,15 +505,14 @@ export class OAuthProvider implements AuthProvider {
         'No compatible token endpoint authentication method.',
       );
     }
-    const response = await this.#post(
+    const reply = await this.#post(
       info.metadata.token_endpoint,
       'application/x-www-form-urlencoded',
       params.toString(),
       signal,
       authorization,
     );
-    const value = await readJson(response, this.#maxResponseBytes, signal);
-    signal?.throwIfAborted();
+    const { value } = reply;
     if (
       isJsonObject(value) &&
       typeof value.error === 'string' &&
@@ -473,17 +526,13 @@ export class OAuthProvider implements AuthProvider {
         'invalid_target',
       ].includes(value.error)
     ) {
-      if (
-        previousRefresh !== undefined &&
-        response.status === 400 &&
-        value.error === 'invalid_grant'
-      )
-        await this.#o.store.delete(this.#key('tokens'), signal);
+      if (previousRefresh !== undefined && reply.status === 400 && value.error === 'invalid_grant')
+        await this.#forget('tokens', signal);
       // The error code is the server's standard vocabulary; its description could echo input, so it is left out.
       throw new OAuthError('token_error', `The token request failed: ${value.error}.`);
     }
-    if (!response.ok || !hasTokens(value)) {
-      throw new OAuthError('token_error', `The token request failed (HTTP ${response.status}).`);
+    if (!reply.ok || !hasTokens(value)) {
+      throw new OAuthError('token_error', `The token request failed (HTTP ${reply.status}).`);
     }
     let expiresAt: number | undefined;
     if (value.expires_in !== undefined) {
@@ -504,30 +553,29 @@ export class OAuthProvider implements AuthProvider {
     return tokens;
   }
 
-  async #post(
+  #post(
     url: string,
     contentType: string,
     body: string,
     signal?: AbortSignal,
     authorization?: string,
-  ): Promise<Response> {
+  ): Promise<OAuthReply> {
     const headers: Record<string, string> = {
       'content-type': contentType,
       accept: 'application/json',
     };
     if (authorization !== undefined) headers.authorization = authorization;
-    const response = await fetchOAuth(this.#fetch, url, {
-      method: 'POST',
-      headers,
-      body,
-      signal: signal ?? null,
-      redirect: 'manual',
-    });
-    if (isRedirect(response)) {
-      void response.body?.cancel().catch(() => undefined);
-      throw new OAuthError('redirect', 'The authorization server answered with a redirect.');
-    }
-    return response;
+    return requestOAuth(
+      this.#fetch,
+      url,
+      { method: 'POST', headers, body },
+      {
+        signal,
+        timeoutMs: this.requestTimeoutMs,
+        maxBytes: this.#maxResponseBytes,
+        readFailures: true,
+      },
+    );
   }
 }
 

@@ -1,17 +1,22 @@
-import { isJsonObject, type JsonObject, requireInteger, requireOneOf } from '@tokenfold/util';
+import {
+  isJsonObject,
+  type JsonObject,
+  randomId,
+  requireInteger,
+  requireOneOf,
+} from '@tokenfold/util';
 import {
   BaseModel,
   type BaseModelOptions,
   checkBaseUrl,
+  checkCredential,
   type ProviderRequest,
 } from '../base-model.ts';
 import { wireCallId } from '../call-ids.ts';
-import {
-  ContextOverflowError,
-  InvalidResponseError,
-  ProviderError,
-  RateLimitError,
-} from '../errors.ts';
+import { ContextOverflowError } from '../errors/context-overflow-error.ts';
+import { InvalidResponseError } from '../errors/invalid-response-error.ts';
+import { ProviderError } from '../errors/provider-error.ts';
+import { RateLimitError } from '../errors/rate-limit-error.ts';
 import { forModel, messageText, parseToolArguments, sanitizeText } from '../messages.ts';
 import { StrictToolPlan } from '../strict-tools.ts';
 import type {
@@ -42,8 +47,6 @@ export interface AnthropicOptions extends BaseModelOptions {
 const VERSION = '2023-06-01';
 const EMPTY = '<empty>';
 const CUT_OFF = 'The reply was cut off by the output limit before this call was complete.';
-const MAX_BLOCKS = 512;
-const MAX_CALL_CHARS = 1_000_000;
 
 type Block =
   | { kind: 'text'; text: string; closed: boolean }
@@ -67,10 +70,7 @@ export class AnthropicModel extends BaseModel {
 
   constructor(options: AnthropicOptions) {
     super(options);
-    if (typeof options.apiKey !== 'string' || options.apiKey === '') {
-      throw new TypeError('apiKey must be a non-empty string.');
-    }
-    this.#apiKey = options.apiKey;
+    this.#apiKey = checkCredential(options.apiKey, 'apiKey');
     this.#url = `${checkBaseUrl(options.baseUrl ?? 'https://api.anthropic.com')}/v1/messages`;
     this.#maxOutputTokens = requireInteger(
       options.maxOutputTokens ?? this.info.maxOutputTokens ?? 8192,
@@ -136,6 +136,7 @@ export class AnthropicModel extends BaseModel {
     const blocks = new Map<number, Block>();
     const counts: UsageCounts = {};
     let started = false;
+    let calls = 0;
     let stop: string | undefined;
     for await (const raw of this.sse.decode(body, request.signal)) {
       let event: JsonObject;
@@ -162,7 +163,7 @@ export class AnthropicModel extends BaseModel {
       if (!started) throw new InvalidResponseError(this.provider, 'an event before message_start.');
       if (type === 'content_block_start') {
         const index = blockIndex(event.index, this.provider);
-        if (blocks.has(index) || blocks.size >= MAX_BLOCKS) {
+        if (blocks.has(index) || blocks.size >= this.maxContentBlocks) {
           throw new InvalidResponseError(this.provider, 'a duplicate or excess content block.');
         }
         const block = isJsonObject(event.content_block) ? event.content_block : {};
@@ -178,7 +179,12 @@ export class AnthropicModel extends BaseModel {
           blocks.set(index, { kind: 'text', text, closed: false });
           if (text !== '') yield { type: 'text', index, text };
         } else if (block.type === 'tool_use') {
-          const id = String(block.id ?? '');
+          if (++calls > this.maxToolCalls) {
+            throw new InvalidResponseError(this.provider, 'too many tool calls.');
+          }
+          // A call without an id gets one, so its result can be matched and the transcript reloads.
+          const id =
+            typeof block.id === 'string' && block.id !== '' ? block.id : `call_${randomId()}`;
           const name = String(block.name ?? '');
           const initial = isJsonObject(block.input) ? block.input : {};
           blocks.set(index, { kind: 'tool', id, name, json: '', initial, closed: false });
@@ -207,7 +213,7 @@ export class AnthropicModel extends BaseModel {
         } else if (delta.type === 'input_json_delta' && block.kind === 'tool') {
           const text = String(delta.partial_json ?? '');
           block.json += text;
-          if (block.json.length > MAX_CALL_CHARS) {
+          if (block.json.length > this.maxToolCallChars) {
             throw new InvalidResponseError(this.provider, 'tool call arguments are too large.');
           }
           if (text !== '')
@@ -275,7 +281,7 @@ export class AnthropicModel extends BaseModel {
           ? { arguments: {}, argumentsError: CUT_OFF }
           : block.json === ''
             ? { arguments: block.initial }
-            : parseToolArguments(block.json);
+            : parseToolArguments(block.json, this.maxToolCallChars);
         const args =
           parsed.argumentsError === undefined && plan !== undefined
             ? plan.restore(block.name, parsed.arguments, this.strictTools)

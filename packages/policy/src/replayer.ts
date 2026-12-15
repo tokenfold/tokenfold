@@ -34,7 +34,7 @@ export class PolicyReplayer {
   }
 
   replay(records: Iterable<DecisionRecord>, options: { maxRecords?: number } = {}): ReplayReport {
-    const limit = requireInteger(options.maxRecords ?? 100_000, 'maxRecords');
+    const limit = requireInteger(options.maxRecords ?? 100_000, 'maxRecords', { min: 1 });
     let total = 0;
     const changed: ReplayChange[] = [];
     const unreplayable: number[] = [];

@@ -4,9 +4,68 @@ import { LlmJudge } from './judge.ts';
 import { describe, gradeTrajectory } from './trajectory.ts';
 import type { Check, EvalCase, Judge, Score, Scorer, Trial } from './types.ts';
 
-/** Longest answer a `matches` pattern runs against, so a slow pattern stays bounded. */
-const MAX_MATCH_INPUT = 100_000;
+/**
+ * Longest answer a `matches` pattern runs against. Patterns run synchronously, so the input is kept
+ * short enough that even a polynomial pattern finishes quickly.
+ */
+const MAX_MATCH_INPUT = 20_000;
 const MAX_PATTERN = 1000;
+
+/**
+ * Why a pattern could backtrack exponentially, or undefined. Refuses backreferences and a
+ * quantified group that itself contains an unbounded quantifier, such as `(a+)+`.
+ */
+export function slowPattern(pattern: string): string | undefined {
+  // One entry per open group: whether it holds an unbounded quantifier.
+  const groups: boolean[] = [];
+  let inClass = false;
+  const quantifierAt = (i: number): 'unbounded' | 'bounded' | undefined => {
+    const char = pattern[i];
+    if (char === '*' || char === '+') return 'unbounded';
+    if (char === '?') return 'bounded';
+    if (char === '{') {
+      const brace = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(i));
+      if (brace === null) return undefined;
+      return brace[2] !== undefined && (brace[3] === '' || Number(brace[3]) > 1)
+        ? 'unbounded'
+        : 'bounded';
+    }
+    return undefined;
+  };
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i]!;
+    if (char === '\\') {
+      const next = pattern[i + 1] ?? '';
+      if (!inClass && (/[1-9]/.test(next) || next === 'k')) return 'it uses a backreference';
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (char === ']') inClass = false;
+      continue;
+    }
+    if (char === '[') {
+      inClass = true;
+      continue;
+    }
+    if (char === '(') {
+      groups.push(false);
+      continue;
+    }
+    if (char === ')') {
+      const repeats = groups.pop() ?? false;
+      const after = quantifierAt(i + 1);
+      if (repeats && after !== undefined && after !== 'bounded')
+        return 'it nests unbounded quantifiers';
+      if (after === 'unbounded' || repeats) {
+        if (groups.length > 0) groups[groups.length - 1] = true;
+      }
+      continue;
+    }
+    if (quantifierAt(i) === 'unbounded' && groups.length > 0) groups[groups.length - 1] = true;
+  }
+  return undefined;
+}
 
 /** Validates a check and returns it, or throws `EvalsError` (`invalid_check`). */
 export function validateCheck(check: Check): Check {
@@ -29,6 +88,10 @@ export function validateCheck(check: Check): Check {
         new RegExp(check.pattern, check.flags);
       } catch {
         fail('matches has an invalid pattern');
+      }
+      {
+        const slow = slowPattern(check.pattern);
+        if (slow !== undefined) fail(`matches pattern could run too long: ${slow}`);
       }
       break;
     case 'tool_called':
@@ -98,6 +161,7 @@ export class CheckScorer implements Scorer<Json> {
   }
 
   async score(evalCase: EvalCase<Json>, trial: Trial, signal: AbortSignal): Promise<Score> {
+    signal.throwIfAborted();
     const c = this.#check;
     const output = trial.output;
     const names = trial.toolCalls.map((call) => call.name);

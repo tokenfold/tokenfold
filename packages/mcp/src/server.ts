@@ -3,7 +3,14 @@
 
 import { createMcpHandler, fromJsonSchema, McpServer } from '@modelcontextprotocol/server';
 import type { Tool, ToolContext } from '@tokenfold/agent';
-import { isJsonObject, raceAbort, randomId, requireInteger, requireString } from '@tokenfold/util';
+import {
+  isJsonObject,
+  raceAbort,
+  randomId,
+  requireInteger,
+  requireOneOf,
+  requireString,
+} from '@tokenfold/util';
 
 import { stringifyBounded } from './bounded-json.ts';
 
@@ -22,6 +29,8 @@ export interface McpServerHandlerOptions {
   readonly name: string;
   readonly version: string;
   readonly tools: readonly Tool[];
+  /** Maximum registered tools. Defaults to 1,000. */
+  readonly maxTools?: number;
   readonly instructions?: string;
   /**
    * Checks each request before it is served. Required: pass one, or `null` to serve every request on
@@ -72,7 +81,13 @@ export class McpServerHandler {
     this.#authorizer = authorizer;
     this.#name = requireString(options.name, 'name');
     this.#version = requireString(options.version, 'version');
-    this.#instructions = options.instructions;
+    this.#instructions =
+      options.instructions === undefined
+        ? undefined
+        : requireString(options.instructions, 'instructions');
+    const legacy = requireOneOf(options.legacy ?? 'stateless', 'legacy', ['stateless', 'reject']);
+    const tools = options.tools;
+    if (!Array.isArray(tools)) throw new TypeError('tools must be an array of tools.');
     this.#maxResultBytes = requireInteger(
       options.maxResultBytes ?? 16 * 1024 * 1024,
       'maxResultBytes',
@@ -82,13 +97,22 @@ export class McpServerHandler {
       min: 1,
     });
     const names = new Set<string>();
-    for (const tool of options.tools) {
+    const registered: ServerTool[] = [];
+    const count = tools.length;
+    const maxTools = requireInteger(options.maxTools ?? 1000, 'maxTools');
+    if (count > maxTools) throw new RangeError(`The server accepts at most ${maxTools} tools.`);
+    for (let i = 0; i < count; i++) {
+      const tool: Tool | undefined = tools[i];
+      if (typeof tool !== 'object' || tool === null)
+        throw new TypeError('tools must be an array of tools.');
+      requireString(tool.name, 'tool name');
       if (names.has(tool.name)) throw new TypeError(`Duplicate tool name: ${tool.name}.`);
       names.add(tool.name);
+      registered.push({ tool, schema: fromJsonSchema(tool.parameters) });
     }
-    this.#tools = options.tools.map((tool) => ({ tool, schema: fromJsonSchema(tool.parameters) }));
+    this.#tools = registered;
     this.#handler = createMcpHandler(() => this.#server(), {
-      legacy: options.legacy ?? 'stateless',
+      legacy,
       ...(options.maxRequestBodySize === undefined
         ? {}
         : {
@@ -135,8 +159,11 @@ export class McpServerHandler {
     return this.#handler.fetch(request, authInfo === undefined ? {} : { authInfo });
   };
 
-  async close(): Promise<void> {
-    await this.#handler.close();
+  async close(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const closing = this.#handler.close();
+    await (signal ? raceAbort(closing, signal) : closing);
+    signal?.throwIfAborted();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

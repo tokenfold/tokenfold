@@ -39,7 +39,14 @@ For a runnable two-prompt example, see [Carry a conversation across prompts](../
 | `steer(input, signal?)` | Delivers a message to the running prompt at its next turn. Resolves once delivered. Aborting its signal withdraws a queued message and frees its slot. |
 | `resume()` | Runs again on the saved conversation without a new message, for a turn that failed partway |
 | `stop()` | Stops the running prompt and cancels queued follow-ups |
-| `close()` | Stops everything and refuses further prompts (also `await using`) |
+| `close()` | Stops everything and refuses further prompts |
+| `[Symbol.asyncDispose]()` | Closes, then waits for the running prompt and any transcript write it left pending to settle, for at most the agent's `stopGraceMs` (default 5,000 ms). Used by `await using` |
+
+Invalid input never throws from these methods: an empty, oversized or malformed prompt rejects
+the returned promise. A string prompt or a message's text parts may hold at most `maxPromptChars`
+characters (default 1,000,000), and a message's image parts at most `maxPromptImageBytes` decoded
+bytes (default 20 MiB). Steering messages follow the same limits. `SteerQueue` takes the same two
+options for direct use.
 
 When a previous run was lost with tool calls unanswered, the next prompt first records each one
 as "outcome unknown", so the model knows to check before repeating it. With
@@ -50,13 +57,15 @@ started, the harness keeps the session busy until it settles. A transcript write
 outlasts cancellation rejects the active prompt with `PendingCheckpointError`. This includes
 saving the initial user message and recording interrupted tool results. A later
 `resume()` reads the stored transcript after settlement. Queued follow-ups and steering messages retain the
-content they had when submitted. Direct users of `SteerQueue.push(message, signal?)` can withdraw a queued message by aborting its signal. Disposing the queue rejects outstanding receipts.
+content they had when submitted. Direct users of `SteerQueue.push(message, signal?)` can withdraw a queued message by aborting its signal. Disposing the queue rejects outstanding receipts and closes it for good: later `open` and `push` calls fail with `closed`.
 
 ## Sessions
 
-`MemorySessionStore.close()` and async disposal release the transcript, operation IDs, and saved compaction. Subsequent session operations reject with code `closed`. The application owns the store and can close it independently of the harness.
+`MemorySessionStore.close()` and async disposal close the prompt lock and release the transcript, operation IDs, and saved compaction. Subsequent session operations reject with code `closed`. The application owns the store and can close it independently of the harness.
 
-Set `maxRestoredMessages` on the harness to bound the number of historical messages accepted before starting a run. The default is the memory store’s configured capacity, or 100,000 for a custom store.
+Set `maxRestoredMessages` on the harness to bound the number of historical messages accepted before starting a run. The default is the memory store’s configured capacity, or 100,000 for a custom store. A store whose `read` returns something other than an array fails the run with `invalid_session`; too many messages fail it with `session_full`.
+
+`MemorySessionStore` accepts `maxSummaryChars` (default 65,536) for the longest compaction summary it stores. `parseCompaction(value, transcript, { maxSummaryChars? })` applies the same check to a compaction your own store reads.
 
 The store validates each restored or appended message after copying it. A malformed message rejects with `invalid_message` before it can consume an operation ID.
 
@@ -81,10 +90,20 @@ storage settles, so a retry uses the last committed summary.
 The stored transcript is never rewritten. Kept replies made against the full history lose their
 provider signatures, since those no longer match the context. Retention considers the newest `maxRetainedKeys` keys (default 1,024) and selects up to `maxRetainedChars` characters of text (default 65,536). A `retain` function can keep
 chosen results, such as loaded skill instructions, verbatim after the summary.
-`compactNow(signal, focus)` compacts on request (`/compact`).
+`compactNow(signal, focus)` compacts on request (`/compact`). It reads the transcript from the
+store and validates it the way the harness does, bounded by the compactor's `maxRestoredMessages`
+(default: the memory store's capacity, or 100,000). `maxSummaryChars` (default 65,536) bounds a
+stored summary on load, and is passed to the `Summarizer` built when `summarizer` is a model.
 
 The summarizer treats the transcript as untrusted data inside a fence it can't close. A transcript
-too long for one request is summarized in parts, so nothing is dropped.
+too long for one request is summarized in parts, so nothing is dropped. `Summarizer` options:
+
+| Option | Default | Does |
+|---|---|---|
+| `maxTranscriptChars` | 120,000 | Transcript characters per request (at least 1,000) |
+| `maxMessageChars` | 4,000 | Each message, and each call's arguments, is clipped in the middle to this (at least 100) |
+| `maxFocusChars` | 2,000 | Longest focus `compactNow` accepts |
+| `maxSummaryChars` | 65,536 | Maximum length of a supplied previous summary and each model-written summary |
 
 ## System prompts
 
@@ -96,19 +115,47 @@ Async sections receive the run’s abort signal as the second argument to `rende
 a prompt stops the harness from waiting for a renderer.
 
 Use the `untrusted` tag for any value that comes from users or the outside world. Each value is fenced, made single-line, stripped of control characters, and
-clipped, so it can't pose as an instruction.
+clipped to 2,000 characters, so it can't pose as an instruction. `untrustedWith({ maxValueChars })`
+returns the same tag with a different clip length.
 
 ## Policy and approvals
 
 A `ToolPolicy` decides each call: `allow`, `deny` (optionally stopping the run), `ask`, or `rewrite`.
 `ToolRulesPolicy` covers the common case with tool-name globs: deny wins over ask, which wins over
-allow. For rules with a hash-chained decision log, see [`@tokenfold/policy`](../policy/README.md).
+allow. Globs follow `@tokenfold/util` `Glob`: a `**/` segment also matches zero
+directories. For rules with a hash-chained decision log, see [`@tokenfold/policy`](../policy/README.md).
+`toolPolicyConformance` from `@tokenfold/harness/testing` checks your own policy. The suite snapshots up to 1,024 sample calls and passes an independent copy to each invocation. Use the third argument, `{ maxCalls }`, to configure the limit.
 
 An `ask` goes to the `Approver`. The approver can edit the input, decline (optionally stopping the
-run), or grant the tool for a while (`grant: { ttlMs }`). Gates sharing a `GrantCache` reuse an
-approval only for the same tool, subject, tenant and delegated principal. With no approver, an
-`ask` without a cached grant is a denial.
+run), or grant the tool for a while (`grant: { ttlMs }`). An answer that both edits the input and
+grants the tool is refused, since the grant would let later calls run unedited input unasked. Gates
+sharing a `GrantCache` reuse an approval only for the same tool, subject, tenant and delegated
+principal. A grant lasts at most the cache's `maxTtlMs` (default 1 hour); a longer `ttlMs` is
+shortened to it. `maxGrants` (default 256) bounds how many are held. With no approver, an `ask`
+without a cached grant is a denial.
+
+An approver that has not answered within `approvalTimeoutMs` (default 600,000 ms, the same as
+`@tokenfold/policy`'s `Enforcer`) is a denial with reason code `approval_timeout`. Set it on the
+`Harness` or on `PolicyGate`. The approver's signal aborts when the wait ends, whether by timeout,
+answer or cancellation. `ScriptedApprover` from `@tokenfold/harness/testing` answers from a fixed
+list, for tests. Its second constructor argument accepts `maxRequests` (default 1,000). Its history contains snapshots of the latest requests, including those received after exhaustion.
+
+
+Both `GrantCache.grant(tool, ttlMs, principal?, signal?)` and `has(tool, principal?, signal?)` honor cancellation during clock callbacks.
+
+A clock reading earlier than a grant’s issue time revokes it. Closing or disposing a `GrantCache` revokes its grants and rejects future grants with code `closed`.
+Closing or disposing a `ScriptedApprover` releases both pending answers and request history.
+
+`GateChain` accepts 1 to 1,024 gates by default. For a larger chain, pass its capacity explicitly,
+for example `new GateChain(gates, { maxGates: 2048 })`. Exceeding the capacity throws `RangeError`. The harness puts its `PolicyGate` ahead of the agent's own
+`gate` when both are set.
 Policy fails closed: a policy or approver that throws stops the run, and the call doesn't run. When
 the agent also has its own `gate`, the policy runs first, and an edited input is what the gate sees.
 
+Set `maxPatterns` in the rules object to change the default of 10,000 globs across the allow, ask and deny lists.
+For longer test scripts, pass `{ maxAnswers }` as the second argument to `ScriptedApprover`. The default is 10,000 answers.
+Both constructors throw `RangeError` when the supplied list or combined lists exceed the configured capacity.
+
 Direct calls to `AllowAllPolicy.decide` and `ToolRulesPolicy.decide` accept an optional cancellation signal as their third argument.
+
+Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.

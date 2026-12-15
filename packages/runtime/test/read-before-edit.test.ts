@@ -26,6 +26,7 @@ function guarded(ws: MemoryWorkspace, options: WorkspaceToolkitOptions = {}) {
   };
   return {
     read: (path: string, offset = 1, limit = 1) => call('read_file', { path, offset, limit }),
+    write: (path: string, content: string) => call('write_file', { path, content }),
     edit: (path: string, old: string, all = false) =>
       call('edit_file', { path, old_text: old, new_text: 'edited', replace_all: all }),
   };
@@ -90,4 +91,40 @@ it('refuses a read snapshot raced by a write even if the targeted text survives'
   ws.readBytes = original;
   assertDenied(read);
   assertDenied(await session.edit('file', 'same'));
+});
+
+it('lets write_file create files but overwrite only a fully read current version', async () => {
+  const ws = new MemoryWorkspace({
+    maxFiles: 10,
+    maxBytes: 4096,
+    files: { file: 'one\ntwo\nthree', bom: '\uFEFFa\nb' },
+  });
+  const session = guarded(ws);
+  assert.match(JSON.stringify(await session.write('new.txt', 'fresh')), /Wrote 5 bytes/);
+  assert.equal(await ws.read('new.txt'), 'fresh');
+  assertDenied(await session.write('new.txt', 'again'));
+  assertDenied(await session.write('file', 'replaced'));
+  await session.read('file', 1, 2);
+  assertDenied(await session.write('file', 'replaced'));
+  await session.read('file', 2, 2);
+  await session.write('file', 'replaced');
+  assert.equal(await ws.read('file'), 'replaced');
+  assertDenied(await session.write('file', 'again'));
+  await session.read('bom', 1, 2);
+  await session.write('bom', 'plain');
+  assert.equal(await ws.read('bom'), 'plain');
+  await session.read('file', 1, 1);
+  await ws.write('file', 'changed');
+  assertDenied(await session.write('file', 'stale'));
+  assert.equal(await ws.read('file'), 'changed');
+  const open = new ToolRegistry(new WorkspaceToolkit(ws).tools()).get('write_file')!;
+  await open.execute(open.parse?.({ path: 'file', content: 'free' }) ?? {}, {
+    callId: 'call',
+    operationId: 'operation',
+    signal: new AbortController().signal,
+    progress() {},
+    endRun() {},
+    stopRun() {},
+  });
+  assert.equal(await ws.read('file'), 'free');
 });

@@ -331,7 +331,9 @@ describe('SkillLoader', () => {
     assert.deepEqual(codes((await loader.load('heavy')).diagnostics), ['file_too_large']);
     const total = new SkillLoader({ source, limits: { totalBytes: 1200 } });
     assert.deepEqual(codes((await total.load('heavy')).diagnostics), ['skill_too_large']);
-    await assert.rejects(loader.load('../etc'), /Invalid skill directory/);
+    const outside = await loader.load('../etc');
+    assert.deepEqual(codes(outside.diagnostics), ['invalid_path']);
+    assert.match(outside.diagnostics[0]!.message, /Invalid skill directory/);
     assert.equal(skillPathProblem('references/../x'), 'leaves its directory');
     assert.equal(skillPathProblem('a\\b'), 'uses a backslash');
     assert.equal(skillPathProblem('/abs'), 'is absolute');
@@ -802,7 +804,7 @@ it('refuses malformed source values at the loader boundary', async () => {
         read: async () => [1, 2] as unknown as Uint8Array,
       },
     });
-    await assert.rejects(loader.load('a'), { code: 'invalid_source' });
+    assert.deepEqual(codes((await loader.load('a')).diagnostics), ['invalid_source']);
   }
 });
 
@@ -862,4 +864,56 @@ it('requests only enough bytes to detect an oversized skill file', async () => {
   assert.equal(result.diagnostics[0]?.code, 'file_too_large');
   assert.deepEqual(requests, [5]);
   assert.deepEqual(await files.read('example.md', undefined, 5), new TextEncoder().encode('abcde'));
+});
+
+it('loads only explicit model skills through SkillTool', async () => {
+  let activations = 0;
+  for (const activation of ['always', 'unknown'] as const) {
+    const tool = new SkillTool({
+      list: () => [
+        { name: 'example', description: '', fields: {}, activation: activation as never },
+      ],
+      activate: async () => {
+        activations++;
+        return 'instructions';
+      },
+    });
+    await assert.rejects(tool.execute({ name: 'example' }), SkillError);
+  }
+  assert.equal(activations, 0);
+});
+
+it('checks cancellation before listing skills and while waiting for activation', async () => {
+  let lists = 0;
+  const work = Promise.withResolvers<string>();
+  const tool = new SkillTool({
+    list: () => {
+      lists++;
+      return [{ name: 'example', description: '', fields: {}, activation: 'model' }];
+    },
+    activate: () => work.promise,
+  });
+  const already = AbortSignal.abort();
+  work.resolve('instructions');
+  await assert.rejects(
+    tool.execute({ name: 'example' }, { signal: already }),
+    (e) => e === already.reason,
+  );
+  assert.equal(lists, 0);
+  const controller = new AbortController();
+  const result = tool.execute({ name: 'example' }, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(result, (e) => e === controller.signal.reason);
+});
+
+it('enforces the declared SkillTool argument schema before listing skills', () => {
+  const tool = new SkillTool({ list: () => [], activate: async () => '' });
+  const cases: Parameters<SkillTool['parse']>[0][] = [
+    { name: 'x'.repeat(65) },
+    { name: 'x', args: 'a'.repeat(32769) },
+    { name: 'x', extra: true },
+  ];
+  for (const input of cases) {
+    assert.throws(() => tool.parse(input), TypeError);
+  }
 });

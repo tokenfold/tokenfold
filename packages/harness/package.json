@@ -41,6 +41,7 @@
     "@tokenfold/util": "workspace:*"
   },
   "devDependencies": {
+    "@tokenfold/runtime": "workspace:*",
     "@tokenfold/schema": "workspace:*"
   }
 }

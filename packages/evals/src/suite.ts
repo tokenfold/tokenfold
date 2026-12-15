@@ -1,6 +1,7 @@
 import {
   type Clock,
   canonicalJson,
+  copyJson,
   type Digest,
   type Json,
   raceAbort,
@@ -32,6 +33,8 @@ export interface EvalSuiteOptions<I extends Json> {
   readonly cases: readonly EvalCase<I>[];
   /** Maximum indexed cases captured by the suite. Defaults to 10,000. */
   readonly maxCases?: number;
+  readonly maxScorers?: number;
+  readonly maxTrialBytes?: number;
   /** Scorers applied to every trial, beside each case's own checks. */
   readonly scorers?: readonly Scorer<I>[];
   /** Answers `rubric` checks. Without one, rubric checks fail. */
@@ -42,6 +45,8 @@ export interface EvalSuiteOptions<I extends Json> {
   readonly concurrency?: number;
   /** Longest one trial (run and scoring) may take. Defaults to 5 minutes. */
   readonly timeoutMs?: number;
+  /** Longest wait for `onResult` per result; a slower observer is left behind. Defaults to 5 s. */
+  readonly observerTimeoutMs?: number;
   readonly clock?: Clock;
 }
 
@@ -49,7 +54,10 @@ export interface RunOptions {
   /** Names the arm in the report. Defaults to `default`. */
   readonly arm?: string;
   readonly signal?: AbortSignal;
-  /** Sees each result as it lands. Guarded: a throw cannot change the run. */
+  /**
+   * Sees each result as it lands. Guarded: a throw cannot change the run, and the suite waits for
+   * it at most `observerTimeoutMs`.
+   */
   readonly onResult?: (result: TrialResult) => void | Promise<void>;
 }
 
@@ -96,6 +104,8 @@ export class EvalSuite<I extends Json = string> {
   readonly repeat: number;
   readonly concurrency: number;
   readonly timeoutMs: number;
+  readonly observerTimeoutMs: number;
+  readonly #maxTrialBytes: number;
   readonly #cases: readonly EvalCase<I>[];
   readonly #scorers: readonly Scorer<I>[];
   readonly #checkScorers: ReadonlyMap<string, readonly CheckScorer[]>;
@@ -110,13 +120,31 @@ export class EvalSuite<I extends Json = string> {
       throw new EvalsError('invalid_suite', 'A suite needs at least one case.');
     if (count > maxCases)
       throw new EvalsError('invalid_suite', `A suite holds at most ${maxCases} cases.`);
+    this.#maxTrialBytes = requireInteger(
+      options.maxTrialBytes ?? 16 * 1024 * 1024,
+      'maxTrialBytes',
+      { min: 1 },
+    );
+    const maxScorers = requireInteger(options.maxScorers ?? 1000, 'maxScorers');
+    const scorers = options.scorers ?? [];
+    if (!Array.isArray(scorers)) throw new TypeError('scorers must be an array.');
+    const scorerCount = scorers.length;
+    if (scorerCount > maxScorers) throw new RangeError('Too many suite scorers.');
     const ids = new Set<string>();
     const checks = new Map<string, CheckScorer[]>();
-    this.#cases = structuredClone(Array.from({ length: count }, (_, index) => cases[index]!));
+    this.#cases = Array.from({ length: count }, (_, index): EvalCase<I> => {
+      try {
+        return copyJson(cases[index] as unknown as Json) as unknown as EvalCase<I>;
+      } catch (cause) {
+        throw new EvalsError('invalid_suite', 'A suite case is not valid JSON.', { cause });
+      }
+    });
     for (const c of this.#cases) {
       requireString(c?.id, 'case.id', { maxLength: 200 });
       if (ids.has(c.id)) throw new EvalsError('invalid_suite', `Duplicate case id: ${c.id}.`);
       ids.add(c.id);
+      if (scorerCount + (c.checks?.length ?? 0) > maxScorers)
+        throw new RangeError('Too many scorers for the case.');
       checks.set(
         c.id,
         (c.checks ?? []).map(
@@ -126,7 +154,7 @@ export class EvalSuite<I extends Json = string> {
       );
     }
     this.#checkScorers = checks;
-    this.#scorers = [...(options.scorers ?? [])];
+    this.#scorers = Array.from({ length: scorerCount }, (_, index) => scorers[index]!);
     for (const scorer of this.#scorers) {
       requireString(scorer?.name, 'scorer.name');
       if (typeof scorer.score !== 'function') throw new TypeError('A scorer needs a score method.');
@@ -137,7 +165,15 @@ export class EvalSuite<I extends Json = string> {
       max: 256,
     });
     this.timeoutMs = requireInteger(options.timeoutMs ?? 300_000, 'timeoutMs', { min: 1 });
-    this.#clock = options.clock ?? new SystemClock();
+    this.observerTimeoutMs = requireInteger(
+      options.observerTimeoutMs ?? 5000,
+      'observerTimeoutMs',
+      { min: 1 },
+    );
+    const clock = options.clock ?? new SystemClock();
+    if (typeof clock?.now !== 'function' || typeof clock.sleep !== 'function')
+      throw new TypeError('clock must be a Clock.');
+    this.#clock = clock;
   }
 
   get cases(): readonly EvalCase<I>[] {
@@ -206,23 +242,34 @@ export class EvalSuite<I extends Json = string> {
         const evalCase = this.#cases[index % this.#cases.length]!;
         const round = rounds[Math.floor(index / this.#cases.length)]!;
         const result = await this.#trial(subject, arm, evalCase, round, signal);
-        try {
-          const observer = options.onResult;
-          if (observer !== undefined) {
-            await raceAbort(
-              Promise.resolve(observer.call(options, structuredClone(result))),
-              signal,
-            );
-          }
-        } catch {
-          signal.throwIfAborted();
-        }
+        await this.#observe(options, result, signal);
         results.push(result);
       }
     };
     await Promise.all(Array.from({ length: Math.min(count, this.concurrency) }, work));
     signal.throwIfAborted();
     return results;
+  }
+
+  /** Calls `onResult`, waiting at most `observerTimeoutMs`. Never throws unless the run aborts. */
+  async #observe(options: RunOptions, result: TrialResult, signal: AbortSignal): Promise<void> {
+    const stop = new AbortController();
+    const waiting = AbortSignal.any([signal, stop.signal]);
+    try {
+      const observer = options.onResult;
+      if (observer === undefined) return;
+      const called = Promise.resolve(observer.call(options, structuredClone(result)));
+      called.catch(() => undefined);
+      const expired = this.#clock.sleep(this.observerTimeoutMs, waiting).then(
+        () => undefined,
+        () => undefined,
+      );
+      await raceAbort(Promise.race([called, expired]), signal);
+    } catch {
+      signal.throwIfAborted();
+    } finally {
+      stop.abort();
+    }
   }
 
   async #trial(
@@ -241,7 +288,16 @@ export class EvalSuite<I extends Json = string> {
       const output = await raceAbort(subject.run(structuredClone(evalCase), signal), signal);
       deadline.check();
       failure = 'The subject returned an invalid trial.';
-      const trial = structuredClone(output);
+      const { output: text, toolCalls, artifacts, ...metadata } = output;
+      const content = {
+        output: text,
+        toolCalls,
+        ...(artifacts === undefined ? {} : { artifacts }),
+      };
+      const copied = copyJson(content as unknown as Json, {
+        maxBytes: this.#maxTrialBytes,
+      }) as unknown as typeof content;
+      const trial: Trial = { ...structuredClone(metadata), ...copied };
       try {
         validateTrial(trial);
       } catch (error) {

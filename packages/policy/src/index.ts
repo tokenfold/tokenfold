@@ -2,7 +2,9 @@ export { DenyAllApprover } from './approvers.ts';
 export { DecisionLog, type DecisionSink, GENESIS } from './decision-log.ts';
 export { LIMITS, parsePolicyDocument } from './document.ts';
 export {
+  type EditedRequestMapper,
   type Enforcement,
+  type EnforceOptions,
   Enforcer,
   type EnforcerOptions,
   type RevocationSource,
@@ -35,5 +37,6 @@ export type {
   PolicyApprover,
   PolicyDocument,
   PolicyEngine,
+  RecordedApproval,
   Rule,
 } from './types.ts';

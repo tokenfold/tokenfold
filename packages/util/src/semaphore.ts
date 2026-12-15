@@ -1,16 +1,20 @@
 import { TokenfoldError } from './error.ts';
+import { requireInteger } from './options.ts';
 
 export interface SemaphoreOptions {
   /** How many tasks may run at once. */
   limit: number;
   /** How many tasks may wait for a slot before `run` rejects with `queue_full`. Defaults to 10,000. */
   maxWaiting?: number;
+  /** Most results collected by one map. Defaults to 100,000. */
+  maxMapItems?: number;
 }
 
 /** Limits how many async tasks run at once. Waiting tasks start in the order they arrived. */
 export class Semaphore {
   readonly limit: number;
   readonly maxWaiting: number;
+  readonly maxMapItems: number;
   #running = 0;
   readonly #waiting = new Map<() => void, (reason: unknown) => void>();
   #closed = false;
@@ -21,6 +25,7 @@ export class Semaphore {
       throw new RangeError('limit must be a positive safe integer.');
     if (!Number.isSafeInteger(maxWaiting) || maxWaiting < 0)
       throw new RangeError('maxWaiting must be a non-negative safe integer.');
+    this.maxMapItems = requireInteger(options.maxMapItems ?? 100_000, 'maxMapItems');
     this.limit = limit;
     this.maxWaiting = maxWaiting;
   }
@@ -54,31 +59,82 @@ export class Semaphore {
     }
   }
 
-  /** Runs `fn` over every item with at most `limit` running at once. Results keep input order. */
+  /**
+   * Runs `fn` over every item with at most `limit` running at once. Results keep input order.
+   * Items are pulled from the iterable only as workers free up, so `map` never waits on more than
+   * `limit` slots and cannot fill the waiting queue. The first failure, or an abort, rejects the
+   * promise at once and stops pulling items; tasks already started keep running, since aborting
+   * them is up to the task.
+   */
   map<T, R>(
     items: Iterable<T>,
     fn: (item: T, index: number) => Promise<R>,
     signal?: AbortSignal,
   ): Promise<R[]> {
-    return Promise.all(this.#mapTasks(items, fn, signal));
-  }
-
-  *#mapTasks<T, R>(
-    items: Iterable<T>,
-    fn: (item: T, index: number) => Promise<R>,
-    signal?: AbortSignal,
-  ): Generator<Promise<R>> {
-    signal?.throwIfAborted();
-    this.#checkOpen();
-    let index = 0;
-    for (const item of items) {
-      const position = index++;
-      signal?.throwIfAborted();
-      this.#checkCapacity();
-      yield this.run(() => fn(item, position), signal);
+    try {
       signal?.throwIfAborted();
       this.#checkOpen();
+    } catch (error) {
+      return Promise.reject(error);
     }
+    const { promise, resolve, reject } = Promise.withResolvers<R[]>();
+    const results: R[] = [];
+    let iterator: Iterator<T> | undefined;
+    let index = 0;
+    let workers = 0;
+    let exhausted = false;
+    let settled = false;
+    const onAbort = (): void => fail(signal?.reason);
+    const finish = (): void => {
+      settled = true;
+      exhausted = true;
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      finish();
+      try {
+        iterator?.return?.();
+      } catch {
+        // The first failure is the one reported.
+      }
+      reject(error);
+    };
+    const work = async (): Promise<void> => {
+      while (!exhausted) {
+        signal?.throwIfAborted();
+        this.#checkOpen();
+        iterator ??= items[Symbol.iterator]();
+        const next = iterator.next();
+        if (next.done) {
+          exhausted = true;
+          return;
+        }
+        if (index >= this.maxMapItems) {
+          fail(new TokenfoldError('map_limit', 'The input exceeds maxMapItems.'));
+          return;
+        }
+        const position = index++;
+        // Grow the pool one worker per pulled item, up to the limit.
+        if (workers < this.limit) spawn();
+        results[position] = await this.run(() => fn(next.value, position), signal);
+      }
+    };
+    const spawn = (): void => {
+      workers++;
+      Promise.resolve()
+        .then(work)
+        .then(() => {
+          workers--;
+          if (workers === 0 && !settled) {
+            finish();
+            resolve(results);
+          }
+        }, fail);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    spawn();
+    return promise;
   }
 
   #checkOpen(): void {

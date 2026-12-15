@@ -9,13 +9,11 @@ import {
   type ToolSpec,
   type Usage,
 } from '@tokenfold/ai';
+import type { BudgetTracker } from './budget-tracker.ts';
+import type { EventDispatcher } from './event-dispatcher.ts';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
-import {
-  type BudgetTracker,
-  type EventDispatcher,
-  raceSignal,
-  type Transcript,
-} from './support.ts';
+import { raceSignal } from './support.ts';
+import type { Transcript } from './transcript.ts';
 import type { ContextPreparer, LimitKind, OverflowRecovery } from './types.ts';
 
 export interface TurnRunnerOptions {
@@ -27,6 +25,8 @@ export interface TurnRunnerOptions {
   readonly context: ContextPreparer | undefined;
   readonly overflow: OverflowRecovery | undefined;
   readonly request: Omit<ModelRequest, 'messages' | 'signal' | 'tools' | 'system'>;
+  /** The window for saving a partial reply after a stop. */
+  readonly stopSaveMs: number;
 }
 
 /**
@@ -117,7 +117,10 @@ export class TurnRunner {
             interrupted: true,
           };
           try {
-            await transcript.save(interrupted, signal.aborted ? AbortSignal.timeout(1000) : signal);
+            await transcript.save(
+              interrupted,
+              signal.aborted ? AbortSignal.timeout(this.#o.stopSaveMs) : signal,
+            );
           } catch (saveError) {
             if (saveError instanceof PendingCheckpointError) throw saveError;
             // Keeping the partial reply is best effort; the original failure is what matters.
@@ -140,6 +143,7 @@ export class TurnRunner {
           signal,
         );
         signal.throwIfAborted();
+        if (smaller !== undefined) checkMessages(smaller, 'OverflowRecovery.recover');
         await events.emit({ type: 'context_overflow', turn, recovered: smaller !== undefined });
         if (smaller === undefined) throw error;
         visible = smaller;
@@ -185,6 +189,23 @@ export class TurnRunner {
       signal,
     );
     signal.throwIfAborted();
+    checkMessages(prepared, 'ContextPreparer.prepare');
     return prepared;
   }
+}
+
+const ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
+
+/** A port's returned context must be a list of messages; anything else is a bug in the port. */
+function checkMessages(value: unknown, port: string): asserts value is readonly Message[] {
+  const valid =
+    Array.isArray(value) &&
+    value.every(
+      (message: unknown) =>
+        typeof message === 'object' &&
+        message !== null &&
+        ROLES.has((message as { role?: unknown }).role) &&
+        Array.isArray((message as { content?: unknown }).content),
+    );
+  if (!valid) throw new TypeError(`${port} must return an array of messages.`);
 }

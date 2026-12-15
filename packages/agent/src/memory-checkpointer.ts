@@ -7,26 +7,38 @@ export class MemoryCheckpointer implements Checkpointer {
   readonly maxMessages: number;
   readonly #messages: Message[] = [];
 
+  #closed = false;
+
   constructor(options: { maxMessages?: number } = {}) {
     this.maxMessages = requireInteger(options.maxMessages ?? 10_000, 'maxMessages', { min: 1 });
   }
 
   async save(message: Message, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    this.#checkCapacity();
+    this.#checkWritable();
     const saved = structuredClone(message);
     signal.throwIfAborted();
-    this.#checkCapacity();
+    this.#checkWritable();
     this.#messages.push(saved);
   }
 
-  #checkCapacity(): void {
+  #checkWritable(): void {
+    if (this.#closed) throw new TokenfoldError('closed', 'The checkpointer is closed.');
     if (this.#messages.length >= this.maxMessages) {
       throw new TokenfoldError(
         'checkpoint_full',
         `MemoryCheckpointer holds at most ${this.maxMessages} messages.`,
       );
     }
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#messages.length = 0;
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close();
   }
 
   get messages(): readonly Message[] {

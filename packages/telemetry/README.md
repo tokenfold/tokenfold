@@ -57,11 +57,12 @@ A counter refuses negative values.
 
 | Concern | What happens |
 |---|---|
-| Secrets | Values under `authorization`, `cookie`, and keys ending in `token`, `secret`, `password` or `api_key` become `[redacted]`. Usage counts such as `gen_ai.usage.input_tokens` are kept. Add keys with `new Redactor({ denyKeys })` |
+| Secrets | Values under `authorization`, `cookie`, `dsn`, and keys ending in `token`, `secret`, `password`, `api_key`, `secret_key`, `access_key`, `signing_key`, `connection_string` or `auth` become `[redacted]`. Usage counts such as `gen_ai.usage.input_tokens` are kept. Add keys with `new Redactor({ denyKeys })` |
+| URLs and credentials | `url.full`, `http.url` and `http.target` lose their query string and fragment, and `url.query` is redacted. Every string, event name and status message loses `user:password@` in URLs and `Bearer` or `Basic` credentials |
 | Content | Message and tool-argument attributes (`gen_ai.input.messages` and the like) are dropped unless `new Redactor({ content: true })` |
 | Size | Strings are clipped (4,096 characters), arrays shortened (128), attributes per span (128), events (128) and links (32) capped, and the drop counts recorded |
 | Memory | At most 10,000 finished spans wait for a flush; the oldest are dropped and counted. At most 1,000 metric series. A background flush starts at 512 waiting spans |
-| Failures | Sink and sampler failures go to `onError`. If sampling throws, the span is unsampled and the application callback still runs |
+| Failures | Sink and sampler failures go to `onError`. If sampling throws, the span is unsampled and the application callback still runs. Each sink export is bounded by `exportTimeoutMs` (30 s, timed by the tracer's clock) |
 
 ## Sampling
 
@@ -85,9 +86,12 @@ still queued after a cancelled close.
 | `ConsoleSink` | A readable span tree, one line per span |
 | `TeeSink` | Several sinks at once, such as two backends |
 
-`OtlpSink` splits large batches, times out each request (10 s), and retries once after a network
-error, 429 or 5xx. Failures are thrown as `OtlpExportError` with the status, never the response
-body. `otlpSinkFromEnv(env, service)` reads the standard `OTEL_EXPORTER_OTLP_*`,
+`OtlpSink` splits large batches by span count (`maxSpansPerRequest`, 512) and by size
+(`maxRequestBytes`, 4 MiB), times out each request (10 s), and retries once after a network error,
+429 or 5xx. It never follows a redirect, so credential headers stay with the configured host. A
+span or metric too large for one request is dropped. Failures are thrown as `OtlpExportError`
+with the status and a `reason` (`http`, `network`, `redirect` or `too_large`), never the response
+body, after the rest of the batch is sent. Records whose times are not finite are left out. `otlpSinkFromEnv(env, service)` reads the standard `OTEL_EXPORTER_OTLP_*`,
 `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_*_EXPORTER=none` variables from the object
 you pass, because this package never reads the environment itself.
 
@@ -101,7 +105,8 @@ const model = new TracedModel(claude, tracer, { parent: () => agentTracer.span }
 const agent = new Agent({ model, tools, limits, observers: [agentTracer] });
 ```
 
-`TracedModel` wraps any model shaped like a `@tokenfold/ai` `Model`. Every call becomes a
+`TracedModel` wraps any model shaped like a `@tokenfold/ai` `Model`, and times calls with the
+tracer's clock. Every call becomes a
 `chat {model}` client span with GenAI attributes (provider, request model, finish reasons, input,
 output, cached and reasoning tokens), plus the `gen_ai.client.token.usage` and
 `gen_ai.client.operation.duration` metrics.
@@ -114,5 +119,14 @@ Neither imports `@tokenfold/ai` or `@tokenfold/agent`. They work on any object w
 
 ## Testing
 
-`@tokenfold/telemetry/testing` provides `sinkConformance(create)`, the checks every `Sink`
+`@tokenfold/telemetry/testing` provides `sinkConformance(create)` (failures throw `TokenfoldError`
+with code `conformance_failed`), the checks every `Sink`
 should pass, plus `sampleBatch()` and `TraceRenderer`.
+
+A tracer or tee accepts up to 64 sinks by default. Set `limits.maxSinks` on the tracer or pass `{ maxSinks }` as the second argument to `TeeSink` to change the limit.
+
+Closing or disposing a `MemorySink` clears its saved batches. Later exports reject with code `closed`. `ConsoleSink` and `TeeSink` stop waiting for an export when its signal aborts.
+
+`startActiveSpan(options, fn, signal?)` passes the signal to `fn(span, signal)`. Cancellation ends the span and rejects with the abort reason.
+
+Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000 ms default deadline per case.

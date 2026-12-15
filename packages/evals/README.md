@@ -52,7 +52,7 @@ See [Catch a skipped tool call with an eval](../../docs/evaluate-an-agent.md) fo
 | Check | Passes when |
 |---|---|
 | `equals`, `contains`, `not_contains` | The output matches the text (`ignoreCase` optional) |
-| `matches` | The output matches a regular expression (flags `i`, `m`, `s`, `u` only; input bounded) |
+| `matches` | The output matches a regular expression (flags `i`, `m`, `s`, `u` only; no backreferences or nested unbounded quantifiers such as `(a+)+`; reads the first 20,000 characters) |
 | `tool_called`, `tool_not_called`, `tool_denied` | The model requested the tool, omitted it, or requested it and a gate refused it |
 | `max_tool_calls` | At most `count` calls were made |
 | `trajectory` | The expected tools were called `in_order` (other calls allowed between) or `exact`ly, after `ignore` |
@@ -67,19 +67,25 @@ score and the remaining scorers still run. `TrajectoryScorer` and `LlmJudge` can
 
 `LlmJudge` fences the rubric, the input and the output as data. It removes every fence tag from
 them, repeatedly, so an answer can't close its fence or pose as the rubric. It parses the reply
-strictly. A judge that errors, times out, or answers in any other form gives a failed score, never
-a pass. A `rubric` check with no judge configured also fails. `ModelJudge` adapts any
-`@tokenfold/ai` model.
+strictly: a verdict must open with PASS or FAIL standing alone (`PASS/FAIL` or `Pass?` is not one),
+and a reply that names both fails. A judge that errors, times out, or answers in any other form
+gives a failed score, never a pass. `LlmJudge` times each judgment with its `clock` option
+(default `SystemClock`). A `rubric` check with no judge configured also fails. `ModelJudge` adapts any
+`@tokenfold/ai` model. Its optional second constructor argument accepts `clock`, `timeoutMs` (60,000), `maxEvents` (100,000), `maxParts` (512) and `maxReplyChars` (1,000,000). Direct judgments reject malformed final replies with `incomplete_judgment`, oversized replies with `judgment_limit`, and missed deadlines with `eval_timeout`.
 
 ## Runs
 
-- `maxCases` limits the number of cases captured at construction and defaults to 10,000.
+- `maxScorers` limits the combined case checks and suite scorers per trial (default 1,000).
+- `maxTrialBytes` limits the combined output, tool calls and optional artifacts to 16 MiB of canonical UTF-8 JSON by default. An oversized trial fails before scoring.
+- `maxCases` limits the number of cases captured at construction and defaults to 10,000. Every
+  case must be JSON; anything else throws `EvalsError` (`invalid_suite`) before a trial runs.
 - Each case runs `repeat` times, at most `concurrency` at once, and each trial is bounded by
   `timeoutMs`. The suite uses its injected clock for both timing and deadlines.
 - Reports describe unexpected subject, scorer and clock failures by stage. Timeout messages include the configured duration.
 - A trial whose subject throws or times out is recorded as failed, with a safe failure description, and the suite
   carries on. Aborting the run's `signal` stops everything.
-- `onResult` sees each result as it lands. It's guarded, so it can't break the run.
+- `onResult` sees each result as it lands. It's guarded, so it can't break the run, and the suite
+  waits for it at most `observerTimeoutMs` (default 5,000) per result.
 - A report gives the pass rate with its Wilson 95% interval, plus `casesDigest`, a sha256 of the
   cases.
 
@@ -108,3 +114,14 @@ comparison.
 renders JSON for storage.
 
 `suite.digest(signal?)` accepts a cancellation signal when hashing the cases.
+
+## Testing
+
+`@tokenfold/evals/testing` provides `scorerConformance(create, sample?)` and
+`judgeConformance(create)`, the checks every `Scorer` and `Judge` should pass (an aborted signal
+rejects with its reason; a score is from 0 to 1 in the documented shape; a judge answers with
+text), plus `StaticJudge`, a judge that answers from a script and records what it was asked.
+
+`StaticJudge.requests` returns detached request snapshots. Closing or disposing the judge releases retained requests and scripted replies. Later judgments reject with code `closed`.
+
+Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000 ms default deadline per case.
