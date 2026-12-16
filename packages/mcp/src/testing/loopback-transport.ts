@@ -1,4 +1,4 @@
-import { raceAbort, requireFunction, requireInteger, safeCall } from '@tokenfold/util';
+import { requireFunction, requireInteger } from '@tokenfold/util';
 import { stringifyBounded } from '../bounded-json.ts';
 import { McpProtocolError } from '../errors/mcp-protocol-error.ts';
 import {
@@ -9,6 +9,13 @@ import {
   type StreamOptions,
   toMessage,
 } from '../transport.ts';
+import {
+  awaitOpening,
+  readIterator,
+  readTransportValue,
+  releaseSource,
+  transportIterator,
+} from '../transport-iterator.ts';
 import type { JsonRpcMessage } from '../types.ts';
 
 export interface LoopbackTransportOptions {
@@ -65,9 +72,12 @@ export class LoopbackTransport implements McpTransport {
   async send(message: JsonRpcMessage, options: SendOptions): Promise<Replies> {
     const signal = this.#active(options.signal);
     const copy = this.#copy(message);
-    const replies = await raceAbort(
-      Promise.resolve(this.#handle(copy, { ...options, signal })),
+    const peerOptions = { ...options, signal };
+    signal.throwIfAborted();
+    const replies = await awaitOpening(
+      Promise.resolve(this.#handle(copy, peerOptions)),
       signal,
+      releaseSource<JsonRpcMessage>,
     );
     return this.#read(replies, signal, (value) => this.#copy(value));
   }
@@ -75,13 +85,20 @@ export class LoopbackTransport implements McpTransport {
   async openStream(options: StreamOptions): Promise<AsyncIterable<StreamEvent> | undefined> {
     const signal = this.#active(options.signal);
     if (this.#stream === undefined) return undefined;
-    const stream = await raceAbort(Promise.resolve(this.#stream({ ...options, signal })), signal);
+    const peerOptions = { ...options, signal };
+    signal.throwIfAborted();
+    const stream = await awaitOpening(
+      Promise.resolve(this.#stream(peerOptions)),
+      signal,
+      releaseSource<StreamEvent>,
+    );
     if (stream === undefined) return undefined;
     return this.#read(stream, signal, (event) => {
-      if (event.id !== undefined && typeof event.id !== 'string')
+      const id = readTransportValue(() => event.id);
+      if (id !== undefined && typeof id !== 'string')
         throw new McpProtocolError('invalid stream event id.');
-      const message = this.#copy(event.message);
-      return event.id === undefined ? { message } : { id: event.id, message };
+      const message = this.#copy(readTransportValue(() => event.message));
+      return id === undefined ? { message } : { id, message };
     });
   }
 
@@ -114,25 +131,12 @@ export class LoopbackTransport implements McpTransport {
     signal: AbortSignal,
     project: (value: T) => R,
   ): AsyncGenerator<R, void> {
-    const iterator =
-      Symbol.asyncIterator in source ? source[Symbol.asyncIterator]() : source[Symbol.iterator]();
-    let finished = false;
-    let count = 0;
-    try {
-      while (true) {
-        signal.throwIfAborted();
-        const next = await raceAbort(Promise.resolve(iterator.next()), signal);
-        signal.throwIfAborted();
-        if (next.done) {
-          finished = true;
-          return;
-        }
-        if (++count > this.maxMessages)
-          throw new McpProtocolError(`more than ${this.maxMessages} messages in one reply.`);
-        yield project(next.value);
-      }
-    } finally {
-      if (!finished) safeCall(() => iterator.return?.(), []);
+    const iterator = transportIterator(source);
+    for await (const value of readIterator(iterator, signal, this.maxMessages)) {
+      signal.throwIfAborted();
+      const result = project(value);
+      signal.throwIfAborted();
+      yield result;
     }
   }
 }
