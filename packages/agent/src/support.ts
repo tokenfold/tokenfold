@@ -7,6 +7,7 @@ export function awaitCheckpoint(write: Promise<void>, signal: AbortSignal): Prom
 }
 
 const LIMIT_TEXT: Readonly<Record<LimitKind, string>> = {
+  task: 'task budget',
   turns: 'turn limit',
   toolCalls: 'tool-call budget',
   inputTokens: 'input-token budget',

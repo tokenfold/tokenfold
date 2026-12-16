@@ -159,3 +159,41 @@ Both constructors throw `RangeError` when the supplied list or combined lists ex
 Direct calls to `AllowAllPolicy.decide` and `ToolRulesPolicy.decide` accept an optional cancellation signal as their third argument.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.
+
+## Reading a saved result
+
+```ts
+const access = { scope: sessionId, store: new MemoryToolResultStore() };
+const harness = new Harness({
+  store: session,
+  agent: {
+    model,
+    limits: { maxTurns: 10 },
+    tools: [...tools, new ReadToolResultTool(access)],
+    resultFilter: new OffloadingResultFilter(access),
+  },
+});
+```
+
+The application chooses the authenticated scope. Allow the reader in your tool policy and
+selector where appropriate. With `LexicalToolSelector`, use
+`alwaysInclude: ['read_tool_result']` so a query can reach the reader even without
+matching its description. The filter saves results over 4,096 characters before ordinary
+agent truncation. It gives the model a reference. The reader accepts `reference`, `part`,
+`offset` and `limit`. Each page contains up to 4,096 characters or one image with up to
+1 MiB of base64 data. Structured application output stays outside the model response.
+Redact sensitive content before storage. Expired and out-of-scope pages return the same error.
+
+Configure `thresholdChars` on the filter, `maxChars` and `maxImageBytes` on the reader,
+and `maxItems`, `maxBytes` and `ttlMs` on the store. The store defaults to 256 entries,
+16 MiB of JSON and one hour. A failed save stops the run. Use a persistent store for
+cross-process recall and verify it with `toolResultStoreConformance` from the testing entry.
+The in-memory store reuses a reference for identical results in one scope until the original
+expiry time. Repeated observations stay comparable for progress detection.
+Compaction keeps the newest eight distinct references alongside the summary so a model
+can still request the original results. Set `maxResultReferences` to adjust this count.
+Zero disables automatic retention. Expiry and scope checks still apply to every read.
+
+The harness accepts `context` for additional preparation after compaction and `taskBudget`
+for shared inference accounting across prompts. Reserve room for injected text with
+`overheadTokens`. Pass a meter as the third argument to `compactNow` for manual summaries.

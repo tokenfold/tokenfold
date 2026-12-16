@@ -146,3 +146,58 @@ The agent snapshots up to 64 observers at construction. Set `maxObservers` to ch
 `AgentOptions.maxTools` and `new ToolRegistry(tools, { maxTools })` set registry capacity (default 10,000). Registering another tool at capacity fails with `registry_full`.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.
+
+## Checking progress and completion
+
+The agent preserves provider stops `length` and `refusal` as distinct end reasons. It refuses
+pending tool calls from these incomplete replies. Update exhaustive switches and wire consumers
+before enabling new controls.
+
+```ts
+const agent = new Agent({
+  model,
+  tools,
+  limits: { maxTurns: 12 },
+  progress: new WindowProgressDetector({ threshold: 3, ignore: ['poll_job'] }),
+  completion: {
+    async check(messages, signal) {
+      if (await verified(messages, signal)) return { action: 'accept' };
+      return { action: 'continue', feedback: 'Check the saved result before answering.' };
+    },
+  },
+});
+```
+
+The completion check sees a detached transcript after a terminal answer. It can also return
+`{ action: 'needs_input' }` to pause for a new prompt. Feedback becomes a saved user message
+and consumes another turn if available. `maxFeedbackChars` defaults to 4,096. Keep checks
+idempotent because durable recovery can recheck a saved answer.
+
+The optional detector ends a run with `stalled` after three unchanged batches or three cycles
+of two alternating batches. It ignores call IDs, compares normalized JSON and treats repeated
+failures of the same call as equivalent. User input resets the window. Defaults are 128 messages
+and 256 KiB of comparisons. Configure `maxMessages`, `maxBytes`, `threshold` and `ignore`.
+Oversized comparisons fall back to ordinary run limits.
+
+`ToolSelector.active(messages, tools, signal)` may return a promise. `LexicalToolSelector`
+ranks tools matching the latest user text, giving names more weight than descriptions.
+It selects up to eight matches by default. Set `alwaysInclude` to reserve slots within
+the limit for tools that should be available across queries. The tool gate still decides access.
+Use `finalTurnNotePlacement: 'append'` to keep the system prompt stable and send the final
+note as a temporary user message. The default placement remains `system`.
+
+## Sharing a budget
+
+Pass `taskBudget: new TaskBudget({ maxRequests: 20, maxInputTokens: 100_000 })` to
+`run` and reuse that instance for subsequent attempts on the same task. Each request reserves
+a slot before inference. The next request stops with `limit: 'task'` when the store refuses it.
+`usage` covers the current attempt and includes automatic summary calls. `taskUsage` reports
+cumulative requests and input and output tokens when a task budget is present and readable.
+
+Before a fresh or resumed tool batch, the agent checks `taskBudget.tokensSpent(signal)`.
+Exhausted token budgets prevent execution. Request limits apply only to model calls.
+Token limits use provider-reported counts and can overshoot by an in-flight request. A lost
+or cancelled response can leave its reservation without a token count. Internal transport retries
+inside one model stream count as one request. Separate model calls on overflow and recovery
+reserve new slots. A persistent `TaskBudgetStore` must reserve atomically and add usage
+atomically. Verify it with `taskBudgetStoreConformance` from `@tokenfold/agent/testing`.

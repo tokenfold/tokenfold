@@ -1,4 +1,12 @@
-import { Agent, awaitCheckpoint, PendingCheckpointError, type RunResult } from '@tokenfold/agent';
+import {
+  type Agent,
+  awaitCheckpoint,
+  inspectTurn,
+  PendingCheckpointError,
+  type RunResult,
+  type TaskBudget,
+  type TaskUsage,
+} from '@tokenfold/agent';
 import type { Message, ToolMessage, UserMessage } from '@tokenfold/ai';
 import { type Json, raceAbort, requireString } from '@tokenfold/util';
 import { checkedStepOptions, type DurableStep, type StepOptions } from './durable-step.ts';
@@ -30,10 +38,12 @@ export interface DurableRunInput {
   readonly system?: string;
   readonly signal: AbortSignal;
   readonly operationScope?: string;
+  readonly taskBudget?: TaskBudget;
 }
 
 /** What a completed prompt step records. */
 export interface DurableRunSummary {
+  readonly taskUsage?: TaskUsage;
   readonly end: RunResult['end'];
   readonly added: number;
   readonly usage: { readonly inputTokens: number; readonly outputTokens: number };
@@ -65,8 +75,8 @@ export class DurableAgent {
     stepOptions?: StepOptions;
   }) {
     const { agent, step, transcript } = options;
-    if (!(agent instanceof Agent)) throw new TypeError('agent must be an Agent.');
-    this.#agent = agent;
+    this.#agent = requireMethods(agent, 'run');
+    requireMethods(agent.tools, 'get');
     this.#step = requireMethods(step, 'do');
     this.#transcript = requireMethods(transcript, 'read', 'append', 'appendOnce');
     requireMethods(transcript.promptLock, 'run', 'complete');
@@ -77,8 +87,14 @@ export class DurableAgent {
     const { name, signal, message } = input;
     requireString(name, 'name', { maxLength: 200 });
     signal.throwIfAborted();
-    const runOptions: { signal: AbortSignal; system?: string; operationScope?: string } = {
+    const runOptions: {
+      signal: AbortSignal;
+      system?: string;
+      operationScope?: string;
+      taskBudget?: TaskBudget;
+    } = {
       signal,
+      ...(input.taskBudget ? { taskBudget: input.taskBudget } : {}),
     };
     for (const key of ['system', 'operationScope'] as const) {
       const value = input[key];
@@ -135,7 +151,7 @@ export class DurableAgent {
   async #attempt(
     name: string,
     message: UserMessage | undefined,
-    runOptions: Pick<DurableRunInput, 'signal' | 'system' | 'operationScope'>,
+    runOptions: Pick<DurableRunInput, 'signal' | 'system' | 'operationScope' | 'taskBudget'>,
   ): Promise<Json> {
     const { signal } = runOptions;
     if (message !== undefined)
@@ -146,30 +162,25 @@ export class DurableAgent {
     signal.throwIfAborted();
     const messages = [...(await raceAbort(this.#transcript.read(signal), signal))];
     signal.throwIfAborted();
-    const open = Agent.unresolvedCalls(messages);
-    for (const call of open) {
+    const { open, incomplete } = inspectTurn(messages);
+    // Incomplete answers never authorized an action. The loop records those refusals.
+    for (const call of incomplete ? [] : open) {
       if (this.#agent.tools.get(call.name)?.traits?.replaySafe === true) continue;
       const result = unknownOutcome(call.id);
       signal.throwIfAborted();
       await awaitCheckpoint(this.#transcript.append(result, signal), signal);
       messages.push(result);
     }
-    const last = messages.at(-1);
-    const complete = last?.role === 'assistant' && open.length === 0 && last.interrupted !== true;
-    if (complete)
-      return {
-        end: { type: 'end', reason: 'complete' },
-        added: 0,
-        usage: { inputTokens: 0, outputTokens: 0 },
-      };
     const result = await this.#agent.run({
       ...runOptions,
       messages,
       checkpointer: { save: (message, s) => this.#transcript.append(message, s) },
       resume: open.length > 0,
+      recoverAnswer: true,
     });
     return {
       end: result.end,
+      ...(result.taskUsage ? { taskUsage: result.taskUsage } : {}),
       added: result.added.length,
       usage: {
         inputTokens: result.usage.inputTokens,

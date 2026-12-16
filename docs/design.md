@@ -105,6 +105,7 @@ Adapter conformance cases in the package `/testing` entry points accept `run(sig
 | `@tokenfold/agent` | `Agent` (one run of the tool loop), the `Tool` port and `BaseTool`, the ports the agent uses. `/wire` is the run-event stream | ai, schema, util | 1,600 + 300 wire |
 | `@tokenfold/harness` | `Harness`, `SessionStore`, `Compactor`, `SystemPromptBuilder`, `ToolPolicy`, approvals | agent, ai, util | 1,500 |
 | `@tokenfold/runtime` | `Workspace`, `Shell`, `ScriptEngine` and `DurableStep` ports; memory implementations; workspace, shell and codemode tools; `DurableAgent` | agent, ai, schema, util | 1,200 |
+| `@tokenfold/memory` | `MemoryRecordStore`, `MemoryContext` | util | 400 |
 | `@tokenfold/skills` | `FrontmatterParser`, `SkillLoader`, `SkillRegistry`, `buildBundle`, `BundleSigner`, `SkillBundle`, `SkillTool` | util | 1,000 |
 | `@tokenfold/evals` | `EvalSuite`, scorers, `LlmJudge`, `Comparator`, reporters | util | 1,000 |
 | `@tokenfold/policy` | `Policy`, `RuleEngine`, `Enforcer`, `DecisionLog`, `PolicyReplayer`, `EnforcerToolPolicy` | util | 1,200 |
@@ -159,6 +160,7 @@ graph TD
   mcp --> util
   quickjs --> runtime
   quickjs --> util
+  memory --> util
   skills --> util
   evals --> util
   policy --> util
@@ -319,6 +321,46 @@ export class ProviderError, AuthenticationError, RateLimitError, ContextOverflow
 ```
 
 Not yet built: `OpenAIResponsesModel`, Vertex AI, and Anthropic's message-threads beta.
+
+### Agent loop extensions
+
+- `AgentOptions.progress` accepts a `ProgressDetector`. `WindowProgressDetector` examines
+  recent batches for unchanged calls and results, alternating batches and repeated failures.
+  Polling tools can be exempt. A stall ends the run with `stalled`.
+- `AgentOptions.completion` accepts a `CompletionCheck` for terminal answers. It can accept,
+  request another budgeted turn with feedback, or return `needs_input`. Provider stops
+  `length` and `refusal` remain distinct on the wire and on durable recovery.
+- `ToolSelector.active(messages, tools, signal)` can return a promise. `LexicalToolSelector`
+  ranks a bounded set from the latest user message. Its optional `alwaysInclude` names
+  reserve slots within the limit for registered tools. Selection never grants permission.
+- Optional `TaskBudget` and a task-scoped `TaskBudgetStore` accumulate model requests and
+  provider-reported tokens across attempts. `MemoryTaskBudgetStore` supports snapshot restore.
+  Context preparation and recovery receive a usage meter so summary chunks consume the same
+  budget. Durable summaries include the cumulative usage when configured.
+- The harness exports `ToolResultStore`, `MemoryToolResultStore`, `OffloadingResultFilter`
+  and `ReadToolResultTool`. References are scoped, expiring and paged. The memory
+  store reuses an unexpired handle for identical results within a scope without extending
+  its lifetime. This lets progress detection compare repeated offloaded observations. Clearing old results
+  never recommends repeating an action. Compaction carries forward the newest distinct
+  result references as data, limited by `maxResultReferences` (default 8, zero disables).
+  Tool execution also respects task input and output token limits on recovery. Request
+  limits govern model calls only. `TaskBudget.tokensSpent(signal)` checks the task's
+  cumulative token counts without reserving a model request.
+- `inspectTurn(messages)` returns unanswered calls and any refusal or length stop in the
+  final assistant turn, including when tool results follow it. `Agent.unresolvedCalls`
+  delegates to this helper. Durable recovery validates the supplied agent's run and registry
+  methods so it can inspect saved turns without bundling the entire loop.
+- Telemetry tracks the share of reported input tokens served from cache. Evals can check
+  prefix stability independently of provider cache availability.
+
+### `@tokenfold/memory`
+
+Depends only on util. `MemoryStore` combines `MemoryWriter`, `MemoryRetriever` and
+`MemoryFeedback` with lookup and deletion. `MemoryPolicy` restricts access by scope and
+operation. `MemoryRecordStore` is the bounded in-memory implementation with expiry,
+lexical retrieval and feedback. `MemoryContext` injects bounded reference material through
+the structural context port. Applications decide when to write knowledge, entity and
+workflow records. The testing entry point exports `memoryStoreConformance`.
 
 ### `@tokenfold/agent`
 

@@ -1037,6 +1037,7 @@ describe('Compactor', () => {
       messageText(prepared[2]!),
       /Tool result cleared to save context: 30000 characters from read/,
     );
+    assert.doesNotMatch(messageText(prepared[2]!), /Call the tool again/);
     assert.equal(prepared.length, messages.length);
     assert.equal(events[0]?.type, 'tool_results_cleared');
     assert.equal(

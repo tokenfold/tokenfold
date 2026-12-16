@@ -121,3 +121,30 @@ export function checkpointerConformance(
     },
   ]);
 }
+
+export function taskBudgetStoreConformance(
+  create: () => import('./task-budget.ts').TaskBudgetStore,
+): ConformanceCase[] {
+  return conformanceCases([
+    {
+      name: 'reserves requests atomically and accounts for usage',
+      async run(signal) {
+        const store = create();
+        const allowed = await Promise.all([
+          store.reserve({ maxRequests: 1 }, signal),
+          store.reserve({ maxRequests: 1 }, signal),
+        ]);
+        await store.add({ inputTokens: 3, outputTokens: 2 }, signal);
+        const u = await store.read(signal);
+        if (
+          allowed.filter(Boolean).length !== 1 ||
+          u.requests !== 1 ||
+          u.inputTokens !== 3 ||
+          u.outputTokens !== 2 ||
+          (await store.reserve({ maxOutputTokens: 2 }, signal))
+        )
+          throw new TokenfoldError('conformance_failed', 'Task budget accounting failed.');
+      },
+    },
+  ]);
+}

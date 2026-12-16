@@ -194,3 +194,11 @@ asked again.
 `CodemodeTool` accepts `maxTools` to bound tool registration. It defaults to 10,000 for an array and inherits the limit of a supplied `ToolRegistry`.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.
+
+### Budgeting recovery
+
+Pass the same task-scoped `TaskBudget` to each attempt of `DurableAgent.run`. For persistent
+recovery, bind its store to the task ID across workers. The recorded summary includes
+`taskUsage` alongside the attempt's `usage`. Replaying a recorded step returns the saved
+totals without reserving another request. Recovery checks a saved terminal answer before
+calling the model again and preserves refusal and length stops.

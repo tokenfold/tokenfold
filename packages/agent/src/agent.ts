@@ -1,7 +1,8 @@
-import { type AssistantMessage, type Message, type ToolCallPart, toolCalls } from '@tokenfold/ai';
+import { type AssistantMessage, type Message, type ToolCallPart, userMessage } from '@tokenfold/ai';
 import { requireInteger, requireOneOf, SystemClock, TokenfoldError } from '@tokenfold/util';
 import { BudgetTracker } from './budget-tracker.ts';
 import { EventDispatcher } from './event-dispatcher.ts';
+import { checkedCalls, inspectTurn } from './inspect-turn.ts';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import { limitText, raceSignal } from './support.ts';
 import { ToolExecutor } from './tool-executor.ts';
@@ -43,6 +44,13 @@ export class Agent {
     if (typeof options?.model?.stream !== 'function') throw new TypeError('model must be a Model.');
     if (typeof options.limits !== 'object' || options.limits === null)
       throw new TypeError('limits is required.');
+    requireInteger(options.maxFeedbackChars ?? 4096, 'maxFeedbackChars', { min: 1 });
+    if (options.progress !== undefined && typeof options.progress?.stalled !== 'function')
+      throw new TypeError('Invalid progress detector.');
+    if (options.completion !== undefined && typeof options.completion?.check !== 'function')
+      throw new TypeError('Invalid completion check.');
+    if (options.selector !== undefined && typeof options.selector?.active !== 'function')
+      throw new TypeError('Invalid tool selector.');
     const limits = { ...options.limits };
     requireInteger(limits.maxTurns, 'limits.maxTurns', { min: 1, max: 10_000 });
     for (const key of [
@@ -66,6 +74,8 @@ export class Agent {
     ] as const) {
       if (limits[key] !== undefined) requireInteger(limits[key], `limits.${key}`, { min: 1 });
     }
+    if (options.finalTurnNotePlacement !== undefined)
+      requireOneOf(options.finalTurnNotePlacement, 'finalTurnNotePlacement', ['append', 'system']);
     if (options.toolExecution !== undefined)
       requireOneOf(options.toolExecution, 'toolExecution', ['sequential', 'parallel']);
     if (options.stopGraceMs !== undefined) requireInteger(options.stopGraceMs, 'stopGraceMs');
@@ -127,7 +137,7 @@ export class Agent {
       o.observerTimeoutMs ?? DEFAULT_OBSERVER_TIMEOUT_MS,
     );
     const stopSaveMs = o.stopSaveMs ?? DEFAULT_STOP_SAVE_MS;
-    const budget = new BudgetTracker(o.limits, clock);
+    const budget = new BudgetTracker(o.limits, clock, input.taskBudget);
     const transcript = new Transcript(input.messages, checkpointer, events, signal);
     const executor = new ToolExecutor({
       registry: this.#registry,
@@ -167,8 +177,36 @@ export class Agent {
         reason,
         ...(limit === undefined ? {} : { limit }),
       };
+      const taskUsage =
+        input.taskBudget && !signal.aborted ? await input.taskBudget.read(signal) : undefined;
       await events.emit(end);
-      return { messages: transcript.messages, added: transcript.added, usage: budget.usage, end };
+      return {
+        messages: transcript.messages,
+        added: transcript.added,
+        usage: budget.usage,
+        ...(taskUsage ? { taskUsage } : {}),
+        end,
+      };
+    };
+    const assess = async (answer: AssistantMessage): Promise<EndReason | undefined> => {
+      if (answer.stopReason === 'length' || answer.stopReason === 'refusal')
+        return answer.stopReason;
+      if (!o.completion) return 'complete';
+      const verdict = await raceSignal(
+        o.completion.check(structuredClone(transcript.messages), signal),
+        signal,
+      );
+      if (verdict?.action === 'accept') return 'complete';
+      if (verdict?.action === 'needs_input') return 'needs_input';
+      if (
+        verdict?.action !== 'continue' ||
+        typeof verdict.feedback !== 'string' ||
+        !verdict.feedback.trim() ||
+        verdict.feedback.length > (o.maxFeedbackChars ?? 4096)
+      )
+        throw new TypeError('Invalid completion decision.');
+      await transcript.save(userMessage(verdict.feedback));
+      return undefined;
     };
     const steer = async (): Promise<boolean> => {
       if (o.steering === undefined) return false;
@@ -195,7 +233,21 @@ export class Agent {
           },
         );
       }
-      const open = Agent.unresolvedCalls(transcript.messages);
+      const { open, incomplete } = inspectTurn(transcript.messages);
+      if (incomplete && (input.resume || input.recoverAnswer)) {
+        await executor.refuseAll(open, 'Not run because the model reply was incomplete.');
+        return await finish(incomplete);
+      }
+      const last = transcript.messages.at(-1);
+      if (
+        input.recoverAnswer &&
+        last?.role === 'assistant' &&
+        !last.interrupted &&
+        open.length === 0
+      ) {
+        const reason = await assess(last);
+        if (reason) return await finish(reason);
+      }
       if (open.length > 0) {
         if (input.resume !== true) {
           throw new TypeError(
@@ -214,6 +266,11 @@ export class Agent {
         if (outcome.stopped) return await finish('stopped');
         if (outcome.endRun && !(await steer())) return await finish('ended_by_tool');
       }
+      if (
+        transcript.messages.at(-1)?.role === 'tool' &&
+        o.progress?.stalled(structuredClone(transcript.messages))
+      )
+        return await finish('stalled');
       let steered = false;
       const { maxTurns } = o.limits;
       for (let turn = 1; turn <= maxTurns; turn++) {
@@ -224,27 +281,49 @@ export class Agent {
         if (!steered) await steer();
         steered = false;
         const final = o.finalTurnNote !== undefined && turn === maxTurns;
-        const system = final
-          ? [systemPrompt, o.finalTurnNote].filter(Boolean).join('\n\n')
-          : systemPrompt;
-        const active = o.selector?.active(
-          structuredClone(transcript.messages),
-          this.#registry.list(),
-        );
-        if (active !== undefined && !isNameSet(active)) {
+        const system =
+          final && o.finalTurnNotePlacement !== 'append'
+            ? [systemPrompt, o.finalTurnNote].filter(Boolean).join('\n\n')
+            : systemPrompt;
+        const active =
+          o.selector &&
+          (await raceSignal(
+            Promise.resolve(
+              o.selector.active(
+                structuredClone(transcript.messages),
+                this.#registry.list(),
+                signal,
+              ),
+            ),
+            signal,
+          ));
+        if (o.selector && !isNameSet(active)) {
           throw new TypeError('ToolSelector.active must return a set of tool names.');
         }
-        const completion = await runner.run(turn, system, this.#registry.specs(active));
+        const completion = await runner.run(
+          turn,
+          system,
+          this.#registry.specs(active),
+          final && o.finalTurnNotePlacement === 'append' ? o.finalTurnNote : undefined,
+        );
         if ('limit' in completion) return await finish('limit', completion.limit);
-        if (completion.usage !== undefined) budget.add(completion.usage);
+        if (completion.usage !== undefined) await budget.record(completion.usage, signal);
         const calls = checkedCalls(completion.message);
         await transcript.save(completion.message);
         if (completion.usage !== undefined) {
           await events.emit({ type: 'usage', turn, usage: completion.usage });
         }
+        const stop = completion.message.stopReason;
+        if (calls.length && (stop === 'refusal' || stop === 'length')) {
+          await executor.refuseAll(calls, 'Not run because the model reply was incomplete.');
+          await events.emit({ type: 'turn_end', turn });
+          return await finish(stop);
+        }
         if (calls.length === 0) {
           await events.emit({ type: 'turn_end', turn });
-          return await finish('complete');
+          const reason = await assess(completion.message);
+          if (reason) return await finish(reason);
+          continue;
         }
         if (final) {
           // No turn remains to read results; each call is recorded as not run.
@@ -257,6 +336,8 @@ export class Agent {
         if (outcome.stopped) return await finish('stopped');
         if (turn < maxTurns && budget.runLimit() === undefined) steered = await steer();
         if (outcome.endRun && !steered) return await finish('ended_by_tool');
+        if (!steered && o.progress?.stalled(structuredClone(transcript.messages)))
+          return await finish('stalled');
       }
       return await finish('limit', 'turns');
     } catch (error) {
@@ -286,15 +367,7 @@ export class Agent {
 
   /** The calls of the last assistant message that have no result yet. */
   static unresolvedCalls(messages: readonly Message[]): ToolCallPart[] {
-    const answered = new Set<string>();
-    for (let index = messages.length - 1; index >= 0; index--) {
-      const message = messages[index]!;
-      if (message.role === 'assistant')
-        return checkedCalls(message).filter((call) => !answered.has(call.id));
-      if (message.role !== 'tool') break;
-      answered.add(message.callId);
-    }
-    return [];
+    return inspectTurn(messages).open;
   }
 }
 
@@ -304,11 +377,4 @@ function isNameSet(value: unknown): value is ReadonlySet<string> {
     value !== null &&
     typeof (value as { has?: unknown }).has === 'function'
   );
-}
-
-function checkedCalls(message: AssistantMessage): ToolCallPart[] {
-  const calls = toolCalls(message);
-  if (calls.length > 1 && new Set(calls.map((call) => call.id)).size !== calls.length)
-    throw new TokenfoldError('invalid_message', 'Duplicate tool call ID in batch.');
-  return calls;
 }

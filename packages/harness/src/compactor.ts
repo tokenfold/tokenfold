@@ -1,4 +1,4 @@
-import type { ContextPreparer, OverflowRecovery } from '@tokenfold/agent';
+import type { ContextPreparer, OverflowRecovery, UsageMeter } from '@tokenfold/agent';
 import {
   type AssistantMessage,
   type Message,
@@ -59,6 +59,8 @@ export interface CompactorOptions {
   readonly retain?: Retainer;
   /** Most distinct retained results considered, newest first. Defaults to 1,024. */
   readonly maxRetainedKeys?: number;
+  /** Newest distinct offloaded results to keep after summarization. Defaults to eight. */
+  readonly maxResultReferences?: number;
   /** Total characters of retained result text. Defaults to 65,536. */
   readonly maxRetainedChars?: number;
   readonly estimator?: TokenEstimator;
@@ -92,6 +94,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   readonly #clearing: false | { readonly minChars: number };
   readonly #maxRetainedChars: number;
   readonly #maxRetainedKeys: number;
+  readonly #references: number;
   readonly #retain: Retainer | undefined;
   readonly #overhead: number;
   readonly #onEvent: ((event: CompactionEvent) => void) | undefined;
@@ -146,6 +149,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
         ? false
         : { minChars: requireInteger(options.clearToolResults?.minChars ?? 2000, 'minChars') };
     this.#maxRetainedChars = requireInteger(options.maxRetainedChars ?? 65_536, 'maxRetainedChars');
+    this.#references = requireInteger(options.maxResultReferences ?? 8, 'maxResultReferences');
     this.#maxRetainedKeys = requireInteger(options.maxRetainedKeys ?? 1024, 'maxRetainedKeys', {
       min: 1,
     });
@@ -158,7 +162,11 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     return this.#compaction && { ...this.#compaction };
   }
 
-  async prepare(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[]> {
+  async prepare(
+    messages: readonly Message[],
+    signal: AbortSignal,
+    meter?: UsageMeter,
+  ): Promise<readonly Message[]> {
     await this.#load(messages, signal);
     signal.throwIfAborted();
     const limit = this.contextWindow - this.reserveTokens;
@@ -181,29 +189,42 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
       }
     }
     const previous = this.#compaction;
-    await this.#compact(messages, tokens, signal);
+    await this.#compact(messages, tokens, signal, undefined, meter);
     return previous === this.#compaction ? working : this.render(messages);
   }
 
   async recover(
     messages: readonly Message[],
     signal: AbortSignal,
+    meter?: UsageMeter,
   ): Promise<readonly Message[] | undefined> {
     await this.#load(messages, signal);
     signal.throwIfAborted();
     const previous = this.#compaction;
-    await this.#compact(messages, this.#estimate(this.render(messages), signal), signal);
+    await this.#compact(
+      messages,
+      this.#estimate(this.render(messages), signal),
+      signal,
+      undefined,
+      meter,
+    );
     return previous === this.#compaction ? undefined : this.render(messages);
   }
 
   /** Compacts now, as a person asking for it (`/compact`), optionally focused. */
-  async compactNow(signal: AbortSignal, focus?: string): Promise<boolean> {
+  async compactNow(signal: AbortSignal, focus?: string, meter?: UsageMeter): Promise<boolean> {
     signal.throwIfAborted();
     const saved = await raceAbort(this.#store.read(signal), signal);
     const messages = restoreTranscript(saved, this.#maxRestoredMessages, signal);
     await this.#load(messages, signal);
     signal.throwIfAborted();
-    return this.#compact(messages, this.#estimate(this.render(messages), signal), signal, focus);
+    return this.#compact(
+      messages,
+      this.#estimate(this.render(messages), signal),
+      signal,
+      focus,
+      meter,
+    );
   }
 
   /** The model-visible context for a transcript under the current compaction and clearing. */
@@ -222,8 +243,14 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
         : this.#cleared(transcript, clearedBefore);
     if (compaction === undefined) return [...cleared];
     const retained = this.#retained(transcript, compaction.firstKept);
+    // Use exact, bounded handles from the transcript. A summary may omit or corrupt them.
+    const refs = new Set<string>();
+    for (let i = compaction.firstKept - 1; i >= 0 && refs.size < this.#references; i--) {
+      const message = transcript[i]!;
+      if (message.role === 'tool' && isReference(message)) refs.add(messageText(message));
+    }
     return [
-      summaryMessage(compaction.summary),
+      summaryMessage([compaction.summary, ...refs].join('\n')),
       ...(retained === undefined ? [] : [retained]),
       ...cleared.slice(compaction.firstKept).map((message, offset) =>
         // Replies produced against the full history carry evidence that no longer matches the context.
@@ -273,10 +300,11 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     tokensBefore: number,
     signal: AbortSignal,
     focus?: string,
+    meter?: UsageMeter,
   ): Promise<boolean> {
     // Cancellation releases the caller while an in-flight store write retains its slot.
     const pending = this.#writes.run(
-      () => this.#writeSummary(messages, tokensBefore, signal, focus),
+      () => this.#writeSummary(messages, tokensBefore, signal, focus, meter),
       signal,
     );
     return raceAbort(pending, signal);
@@ -287,6 +315,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
     tokensBefore: number,
     signal: AbortSignal,
     focus?: string,
+    meter?: UsageMeter,
   ): Promise<boolean> {
     const from = this.#compaction?.firstKept ?? 0;
     const cut = this.#cut(messages, from, signal);
@@ -302,6 +331,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
           this.#compaction?.summary,
           signal,
           focus,
+          meter,
         ),
         signal,
       );
@@ -361,7 +391,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
       if (index >= before || message.role !== 'tool') return message;
       const text = messageText(message);
       const hasImages = message.content.some((p) => p.type === 'image');
-      if (text.length <= minChars && !hasImages) return message;
+      if ((text.length <= minChars && !hasImages) || isReference(message)) return message;
       const call = calls.get(message.callId);
       if (call !== undefined && this.#retention(call, message) !== undefined) return message;
       return {
@@ -369,7 +399,7 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
         content: [
           {
             type: 'text',
-            text: `[Tool result cleared to save context: ${text.length} characters from ${call?.name ?? 'a tool call'}. Call the tool again if you need it.]`,
+            text: `[Tool result cleared to save context: ${text.length} characters from ${call?.name ?? 'a tool call'}. The original is in session history. Do not repeat an action to recover its result.]`,
           },
         ],
       };
@@ -430,6 +460,15 @@ export class Compactor implements ContextPreparer, OverflowRecovery {
   #emit(event: CompactionEvent): void {
     safeCall(this.#onEvent, [event]);
   }
+}
+
+function isReference(message: ToolMessage): boolean {
+  const part = message.content[0];
+  return (
+    message.content.length === 1 &&
+    part?.type === 'text' &&
+    /^\[read_tool_result reference=[a-zA-Z0-9_-]{1,64}\]$/.test(part.text)
+  );
 }
 
 /** The summary, framed as reference material so it never reads as a new instruction. */

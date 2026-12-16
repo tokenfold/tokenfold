@@ -6,6 +6,7 @@ import {
   FunctionTool,
   MemoryCheckpointer,
   PendingCheckpointError,
+  TaskBudget,
   type Tool,
   type ToolContext,
   ToolRegistry,
@@ -2232,6 +2233,48 @@ describe('DurableAgent', () => {
     }
   });
 
+  for (const saved of [false, true])
+    it(`preserves refusal across a crash with a tool result saved = ${saved}`, async () => {
+      const transcript = new Transcript();
+      await transcript.append({
+        role: 'assistant',
+        stopReason: 'refusal',
+        content: [{ type: 'tool_call', name: 'write', id: 'x', arguments: {} }],
+      });
+      if (saved)
+        await transcript.append({
+          role: 'tool',
+          callId: 'x',
+          content: [{ type: 'text', text: 'Not run' }],
+          isError: true,
+        });
+      const { agent, model } = make([], []);
+      const result = await new DurableAgent({ agent, step: new MemoryStep(), transcript }).run({
+        name: 'refused',
+        signal: new AbortController().signal,
+      });
+      assert.equal(result.end.reason, 'refusal');
+      assert.equal(model.requests.length, 0);
+      assert.equal(transcript.messages.length, 2);
+      assert.match(messageText(transcript.messages[1]!), /Not run/);
+    });
+  it('recovers a refused answer and existing task usage without invoking the model', async () => {
+    const transcript = new Transcript();
+    await transcript.append({ role: 'assistant', content: [], stopReason: 'refusal' });
+    const { agent, model } = make([], []);
+    const taskBudget = new TaskBudget({ maxRequests: 1 });
+    const signal = new AbortController().signal;
+    await taskBudget.begin(signal);
+    await taskBudget.record({ inputTokens: 42, outputTokens: 5 }, signal);
+    const summary = await new DurableAgent({ agent, step: new MemoryStep(), transcript }).run({
+      name: 'saved',
+      signal,
+      taskBudget,
+    });
+    assert.equal(summary.end.reason, 'refusal');
+    assert.deepEqual(summary.taskUsage, { requests: 1, inputTokens: 42, outputTokens: 5 });
+    assert.equal(model.requests.length, 0);
+  });
   it('runs a prompt once; a replay returns the recorded result without asking the model', async () => {
     const transcript = new Transcript();
     const { model, agent } = make([textReply('hello')], []);
