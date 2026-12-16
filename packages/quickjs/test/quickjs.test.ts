@@ -392,6 +392,33 @@ describe('QuickJsEngine', () => {
     });
   }
 
+  it('rejects an oversized nested array before visiting its elements', async () => {
+    const small = new QuickJsEngine({ wasm: () => readFile(wasmPath), maxTransferBytes: 64 });
+    const h = host();
+    const options = () => ({ deadline: Date.now() + 2000, signal: new AbortController().signal });
+    await assert.rejects(
+      small.run(
+        `
+      const items = new Array(32);
+      Object.defineProperty(items, 0, { get() { print('visited'); return 0; } });
+      return { items };
+    `,
+        h,
+        options(),
+      ),
+      /64 bytes/,
+    );
+    assert.deepEqual(h.printed, []);
+    assert.equal(
+      await small.run(
+        'return Object.assign(new Array(32), { toJSON() { return 1; } });',
+        h,
+        options(),
+      ),
+      1,
+    );
+  });
+
   it('caps the size of values crossing the VM boundary', async () => {
     const small = new QuickJsEngine({ wasm: () => readFile(wasmPath), maxTransferBytes: 1024 });
     const options = () => ({ deadline: Date.now() + 2000, signal: new AbortController().signal });

@@ -1,11 +1,6 @@
 /** An attribute value: a primitive, or a list of one kind of primitive. */
 export type AttributeValue =
-  | string
-  | number
-  | boolean
-  | readonly string[]
-  | readonly number[]
-  | readonly boolean[];
+  string | number | boolean | readonly string[] | readonly number[] | readonly boolean[];
 
 /** Attributes as callers pass them. `undefined` values are skipped. */
 export type Attributes = Readonly<Record<string, AttributeValue | undefined>>;
