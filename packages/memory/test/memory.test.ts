@@ -62,3 +62,49 @@ it('cannot commit a pending write after closing or cancelling', async () => {
   store.close();
   await assert.rejects(writing, { code: 'closed' });
 });
+
+it('reports only the IDs that fit and clears the previous selection on an empty query', async () => {
+  const store = new MemoryRecordStore();
+  for (const [id, text] of [
+    ['big', 'release '.repeat(20)],
+    ['private-key', 'release guide'],
+  ] as const) {
+    await store.put('team', { id, text, kind: 'workflow' }, signal);
+  }
+  const selections: (readonly string[])[] = [];
+  const context = new MemoryContext(store, {
+    scope: 'team',
+    maxChars: 80,
+    onReferences(ids) {
+      selections.push(ids);
+      throw new Error('ignored');
+    },
+  });
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'release' }] }];
+  const visible = await context.prepare(messages, signal);
+  assert.deepEqual(selections, [['private-key']]);
+  assert.ok(!JSON.stringify(visible).includes('private-key'));
+  assert.match(visible[0]!.content[0]!.text, /release guide/);
+  await context.prepare([], signal);
+  await context.prepare([{ role: 'user', content: [] }], signal);
+  await context.prepare([{ role: 'user', content: [{ type: 'text', text: 'absent' }] }], signal);
+  assert.deepEqual(selections, [['private-key'], [], [], []]);
+});
+
+it('isolates observer mutations and rejected promises from the prepared context', async () => {
+  const store = new MemoryRecordStore();
+  await store.put('a', { id: 'release', kind: 'knowledge', text: 'Ship on Fridays.' }, signal);
+  const context = new MemoryContext(store, {
+    scope: 'a',
+    async onReferences(ids) {
+      Reflect.set(ids, 'length', 0);
+      throw new Error('observer unavailable');
+    },
+  });
+  const result = await context.prepare(
+    [{ role: 'user', content: [{ type: 'text', text: 'Ship' }] }],
+    signal,
+  );
+  assert.equal(result.length, 2);
+  assert.match(result[0]!.content[0]!.text, /Ship on Fridays/);
+});

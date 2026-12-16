@@ -222,8 +222,14 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
     { id: 'style', kind: 'workflow', text: 'Write notes with headings.' },
     signal,
   );
+  let references: readonly string[] = [];
   const harness = new Harness({
-    context: new MemoryContext(memory, { scope: 'smoke' }),
+    context: new MemoryContext(memory, {
+      scope: 'smoke',
+      onReferences(ids) {
+        references = ids;
+      },
+    }),
     agent: {
       model,
       tools: [...new WorkspaceToolkit(workspace).tools(), new SkillTool(registry), ...tracker],
@@ -236,6 +242,14 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
   });
   const result = await harness.prompt('Write notes.', signal);
   check(result.end.reason === 'complete', `run ended with ${result.end.reason}`);
+  check(
+    references.length === 1 && references[0] === 'style',
+    'the assistant missed the saved style reference',
+  );
+  check(
+    !result.messages.some((m) => messageText(m).includes('Write notes with headings.')),
+    'memory leaked into the transcript',
+  );
   check((await workspace.read('NOTES.md')).includes('## Fixed'), 'NOTES.md was not written');
   const toolText = result.added
     .filter((m) => m.role === 'tool')

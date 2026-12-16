@@ -71,6 +71,9 @@ importers:
       '@tokenfold/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@tokenfold/memory':
+        specifier: workspace:*
+        version: link:../../packages/memory
       '@tokenfold/policy':
         specifier: workspace:*
         version: link:../../packages/policy

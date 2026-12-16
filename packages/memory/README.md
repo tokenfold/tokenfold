@@ -13,15 +13,35 @@ await store.put(scope, {
   text: 'Run the packed consumer tests before publishing a release.',
 }, signal);
 
-const context = new MemoryContext(store, { scope, limit: 4 });
-const records = await store.search(scope, { text: 'release', minScore: 0.5 }, signal);
-await store.rate(scope, 'release', true, signal);
+let selected: readonly string[] = [];
+const context = new MemoryContext(store, {
+  scope,
+  limit: 4,
+  onReferences(ids) { selected = ids; },
+});
 ```
 
 Pass `context` to the agent or harness. It looks up the latest user message and inserts untrusted
 reference text immediately before that message in the model request. The transcript stays
 unchanged. The default query limit is 1,024 characters and the default reference limit is
 4,096 characters. Use `maxQueryChars` and `maxChars` to change them.
+
+## Rating retrieved records
+
+Use one observer per conversation. Each successful preparation reports the IDs that fit
+in the reference message, in display order. An empty selection reports `[]`. The callback
+runs before inference, so it cannot tell you whether the model used a reference. Rate a
+record only after verifying its usefulness. For example, after a reviewer confirms that
+the release procedure was helpful, the application can run the following check.
+
+```ts
+if (selected.includes('release')) await store.rate(scope, 'release', true, signal);
+```
+
+The observer receives IDs only. IDs stay out of the model request. Observer errors are
+ignored. With a custom retriever, use nonempty IDs of up to 256 characters.
+[The release assistant tests](../../examples/agent/test/memory.test.ts) show feedback
+changing retrieval across sessions and a correction taking effect after a restart.
 
 ## Storage and retrieval
 
