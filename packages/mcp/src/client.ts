@@ -34,7 +34,12 @@ import {
   StreamableHttpTransport,
   toMessage,
 } from './transport.ts';
-import { readIterator, readTransportValue } from './transport-iterator.ts';
+import {
+  awaitOpening,
+  readIterator,
+  readTransportValue,
+  transportIterator,
+} from './transport-iterator.ts';
 import {
   type CallToolResult,
   type ClientInfo,
@@ -863,21 +868,9 @@ async function openIterator<T>(
   signal: AbortSignal,
 ): Promise<SourceIterator<T> | undefined> {
   const opening = pending.then((source) =>
-    source === undefined
-      ? undefined
-      : readTransportValue(() =>
-          Symbol.asyncIterator in source
-            ? source[Symbol.asyncIterator]()
-            : source[Symbol.iterator](),
-        ),
+    source === undefined ? undefined : transportIterator(source),
   );
-  try {
-    return await raceAbort(opening, signal);
-  } catch (error) {
-    if (signal.aborted)
-      void opening.then((iterator) => iterator?.return?.()).catch(() => undefined);
-    throw error;
-  }
+  return awaitOpening(opening, signal, (iterator) => iterator?.return?.());
 }
 
 async function* receive(

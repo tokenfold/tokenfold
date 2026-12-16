@@ -1106,3 +1106,149 @@ it('requires a reply for the recovery ping after an aborted exchange', async () 
   }));
   await assert.rejects(probes[2]!.run(), { code: 'conformance_failed' });
 });
+
+describe('loopback peer boundaries', () => {
+  const ping = { jsonrpc: '2.0', id: 1, method: 'ping' } as const;
+
+  it('reads an event ID once and keeps the validated value', async () => {
+    let reads = 0;
+    const transport = new LoopbackTransport({
+      handle: () => [],
+      stream: async function* () {
+        yield {
+          get id() {
+            return String(++reads);
+          },
+          message: ping,
+        };
+      },
+    });
+    const stream = await transport.openStream({ signal: AbortSignal.timeout(1000) });
+    for await (const event of stream!) assert.equal(event.id, '1');
+    assert.equal(reads, 1);
+  });
+
+  it('wraps unreadable event fields without exposing peer text', async () => {
+    const cause = new Error('private peer text');
+    const transport = new LoopbackTransport({
+      handle: () => [],
+      stream: async function* () {
+        yield {
+          get message(): JsonRpcMessage {
+            throw cause;
+          },
+        };
+      },
+    });
+    const stream = await transport.openStream({ signal: AbortSignal.timeout(1000) });
+    await assert.rejects(
+      stream![Symbol.asyncIterator]().next(),
+      (e) => e instanceof McpProtocolError && e.cause === cause && !e.message.includes('private'),
+    );
+  });
+
+  it('skips peer dispatch when copying a request cancels the exchange', async () => {
+    const controller = new AbortController();
+    let dispatched = false;
+    const transport = new LoopbackTransport({
+      handle: () => {
+        dispatched = true;
+        return [];
+      },
+    });
+    await assert.rejects(
+      transport.send(
+        {
+          ...ping,
+          get params() {
+            controller.abort();
+            return {};
+          },
+        },
+        { signal: controller.signal },
+      ),
+      (e) => e === controller.signal.reason,
+    );
+    assert.equal(dispatched, false);
+  });
+
+  it('withholds a reply when copying it cancels the exchange', async () => {
+    const controller = new AbortController();
+    const transport = new LoopbackTransport({
+      handle: () => [
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          get result() {
+            controller.abort();
+            return {};
+          },
+        },
+      ],
+    });
+    const replies = await transport.send(ping, { signal: controller.signal });
+    await assert.rejects(
+      async () => {
+        for await (const _ of replies) assert.fail('cancelled reply delivered');
+      },
+      (e) => e === controller.signal.reason,
+    );
+  });
+
+  it('rejects an invalid iterator completion flag and releases the iterator', async () => {
+    let released = false;
+    const transport = new LoopbackTransport({
+      handle: () => ({
+        [Symbol.iterator]() {
+          return {
+            next: () =>
+              ({ done: 'finished', value: ping }) as unknown as IteratorResult<JsonRpcMessage>,
+            return: () => {
+              released = true;
+              return { done: true as const, value: undefined };
+            },
+          };
+        },
+      }),
+    });
+    const replies = await transport.send(ping, { signal: AbortSignal.timeout(1000) });
+    await assert.rejects(async () => {
+      for await (const _ of replies) {
+      }
+    }, McpProtocolError);
+    assert.equal(released, true);
+  });
+});
+
+for (const phase of ['reply', 'stream'] as const) {
+  it(`releases a loopback ${phase} that opens after cancellation`, async () => {
+    const controller = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    let released = 0;
+    const late = async () => {
+      await ready.promise;
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next: async () => ({ done: true as const, value: undefined }),
+            return: async () => {
+              released++;
+              return { done: true as const, value: undefined };
+            },
+          };
+        },
+      };
+    };
+    const transport = new LoopbackTransport({ handle: late, stream: late });
+    const options = { signal: controller.signal };
+    const opening =
+      phase === 'stream'
+        ? transport.openStream(options)
+        : transport.send({ jsonrpc: '2.0', method: 'ping' }, options);
+    controller.abort();
+    await assert.rejects(opening, (e) => e === controller.signal.reason);
+    ready.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(released, 1);
+  });
+}
