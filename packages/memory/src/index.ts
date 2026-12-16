@@ -1,4 +1,4 @@
-export { MemoryContext } from './memory-context.ts';
+export { MemoryContext, type MemoryContextOptions } from './memory-context.ts';
 export { type MemoryRecordOptions, MemoryRecordStore } from './memory-record-store.ts';
 export type {
   MemoryFeedback,

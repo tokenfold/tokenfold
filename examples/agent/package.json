@@ -13,6 +13,7 @@
   "dependencies": {
     "@tokenfold/ai": "workspace:*",
     "@tokenfold/agent": "workspace:*",
+    "@tokenfold/memory": "workspace:*",
     "@tokenfold/harness": "workspace:*",
     "@tokenfold/policy": "workspace:*",
     "@tokenfold/runtime": "workspace:*",

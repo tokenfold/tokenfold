@@ -2,7 +2,7 @@
 
 | Example | Shows |
 |---|---|
-| [agent](agent) | An assistant that writes release notes, built from ai, agent, harness, runtime, skills, mcp, policy and telemetry |
+| [agent](agent) | An assistant that writes release notes, built from ai, agent, harness, memory, runtime, skills, mcp, policy and telemetry |
 | [evals](evals) | An eval suite over that assistant, scoring its tool use and the file it wrote |
 | [durable](durable) | A refund assistant on `DurableAgent` that survives a crash without refunding twice |
 | [mcp](mcp) | An MCP client that reads a handbook's resources and prompts, and keeps a local copy current through change notifications |
@@ -44,6 +44,16 @@ An interactive host can pass `ask` to `createAssistant` to let the model ask a q
 The callback receives the question, optional choices and an abort signal. Return the user's
 answer and dismiss the prompt when the signal aborts. The default wait is 60 seconds,
 configurable with `askTimeoutMs`. The offline example runs without an input prompt.
+
+### Reuse reviewed information across sessions
+
+Pass `memory: { retriever, scope, limit: 1, onReferences }` to `createAssistant`.
+Use a shared [memory store](../packages/memory) for the retriever and choose the scope
+from the authenticated account. The host can rate a selected record after review. A new
+session in the same scope will see the updated ranking even with a fresh transcript.
+
+Run `node --test examples/agent/test/memory.test.ts` to see the assistant select a
+different release audience after feedback and reload corrected knowledge on resume.
 
 ### Keep a task list and working notes
 

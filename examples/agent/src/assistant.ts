@@ -26,6 +26,7 @@ import {
   toolDigest,
 } from '@tokenfold/mcp';
 import { McpServerHandler } from '@tokenfold/mcp/server';
+import { MemoryContext, type MemoryContextOptions, type MemoryRetriever } from '@tokenfold/memory';
 import {
   DecisionLog,
   type DecisionRecord,
@@ -109,6 +110,8 @@ export interface AssistantOptions {
   readonly approver?: PolicyApprover;
   readonly store?: SessionStore;
   readonly sessionWorkspace?: Workspace;
+  /** Optional shared references. The host supplies the authenticated scope. */
+  readonly memory?: MemoryContextOptions & { readonly retriever: MemoryRetriever };
   /** The person's display name, shown to the model as untrusted data. */
   readonly userName?: string;
 }
@@ -201,6 +204,9 @@ export async function createAssistant(options: AssistantOptions): Promise<Assist
 
   const store = options.store ?? new MemorySessionStore();
   const harness = new Harness({
+    ...(options.memory
+      ? { context: new MemoryContext(options.memory.retriever, options.memory) }
+      : {}),
     agent: {
       model,
       ...(options.selector && { selector: options.selector }),
