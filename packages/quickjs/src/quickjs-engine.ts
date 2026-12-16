@@ -53,8 +53,22 @@ const MAX_TOOL_NAME_CHARS = 256;
 const MAX_STARTED_AT = 8.64e15;
 
 /** Capture the built-ins before the guest runs. Copy only bounded diagnostic fields. */
-const BRIDGE = `(() => {
+const bridgeSource = (maxBytes: number): string => `(() => {
   const stringify = JSON.stringify;
+  const isArray = Array.isArray;
+  const oversized = {};
+  const json = (value) => {
+    try {
+      return stringify(value, (_key, item) => {
+        // Even single-digit elements need two brackets, one byte each, and separators.
+        if (isArray(item) && 2 * item.length + 1 > ${maxBytes}) throw oversized;
+        return item;
+      });
+    } catch (error) {
+      if (error === oversized) return null;
+      throw error;
+    }
+  };
   const slice = Function.prototype.call.bind(String.prototype.slice);
   const describe = (error) => {
     try {
@@ -66,7 +80,7 @@ const BRIDGE = `(() => {
       return '';
     }
   };
-  return { json: stringify, describe };
+  return { json, describe };
 })()`;
 const PROMISE_PENDING = 0;
 const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug'];
@@ -303,7 +317,7 @@ export class QuickJsEngine implements ScriptEngine {
     });
     broken.catch(() => undefined);
     const max = this.maxTransferBytes;
-    const bridge = vm.evalCode(BRIDGE, 'bridge.js');
+    const bridge = vm.evalCode(bridgeSource(max), 'bridge.js');
     const jsonFn = bridge.getProp('json');
     const describeFn = bridge.getProp('describe');
     bridge.dispose();
@@ -324,6 +338,7 @@ export class QuickJsEngine implements ScriptEngine {
     const transfer = (handle: JSValueHandle, what: string): Json | undefined =>
       vm.callFunction(jsonFn, vm.undefined, handle).consume((text) => {
         if (text.isUndefined) return undefined;
+        if (text.isNull) throw new ScriptError(`${what} is larger than ${max} bytes.`);
         return JSON.parse(readText(text, max, what)) as Json;
       });
     const describeThrown = (handle: JSValueHandle): string => {
