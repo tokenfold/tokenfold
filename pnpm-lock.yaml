@@ -232,6 +232,12 @@ importers:
         specifier: workspace:*
         version: link:../schema
 
+  packages/memory:
+    dependencies:
+      '@tokenfold/util':
+        specifier: workspace:*
+        version: link:../util
+
   packages/policy:
     dependencies:
       '@tokenfold/util':

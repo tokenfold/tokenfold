@@ -9,6 +9,7 @@ export {
   type ModelLike,
   unfence,
 } from './judge.ts';
+export { type PromptSnapshot, preservesPromptPrefix } from './prompt-prefix.ts';
 export { type MessageLike, type PartLike, trialFromMessages } from './recorder.ts';
 export { JsonReporter, MarkdownReporter, type Reporter } from './reporters.ts';
 export { wilsonInterval } from './stats.ts';

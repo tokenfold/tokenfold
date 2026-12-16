@@ -1177,7 +1177,11 @@ describe('GenAI', () => {
       blocked: true,
       decisionId: 'd-9',
     });
-    agent.onEvent({ type: 'usage', turn: 1, usage: { inputTokens: 10, outputTokens: 4 } });
+    agent.onEvent({
+      type: 'usage',
+      turn: 1,
+      usage: { inputTokens: 10, cachedInputTokens: 6, outputTokens: 4 },
+    });
     agent.onEvent({ type: 'turn_end', turn: 1 });
     agent.onEvent({ type: 'text' });
     agent.onEvent({ type: 'end', reason: 'complete' });
@@ -1196,6 +1200,7 @@ describe('GenAI', () => {
       'content is off by default',
     );
     assert.equal(turn.attributes[GenAI.INPUT_TOKENS], 10);
+    assert.equal(run.attributes['agent.cache_read_ratio'], 0.6);
     assert.deepEqual(
       [run.status.code, run.attributes['agent.end_reason'], run.attributes[GenAI.OUTPUT_TOKENS]],
       ['ok', 'complete', 4],

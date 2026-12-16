@@ -223,3 +223,23 @@ function checkDecision(value: PolicyDecision, fail: (message: string) => never):
   }
   fail('a decision must allow, deny, ask or rewrite');
 }
+
+export function toolResultStoreConformance(
+  create: () => import('./tool-result-store.ts').ToolResultStore,
+): ConformanceCase[] {
+  return conformanceCases([
+    {
+      name: 'isolates saved results across scopes and copies returned content',
+      async run(signal) {
+        const store = create();
+        const key = await store.put('a', { content: [{ type: 'text', text: 'saved' }] }, signal);
+        const first = await store.get('a', key, signal);
+        if (!first || (await store.get('b', key, signal)))
+          throw new TokenfoldError('conformance_failed', 'Result scope failed.');
+        Reflect.set(first, 'content', []);
+        if ((await store.get('a', key, signal))?.content.length !== 1)
+          throw new TokenfoldError('conformance_failed', 'Result isolation failed.');
+      },
+    },
+  ]);
+}

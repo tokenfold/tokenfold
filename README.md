@@ -16,6 +16,7 @@ For tools with external side effects, [recover an interrupted refund](docs/recov
 | [`@tokenfold/agent`](packages/agent) | ready | The agent loop: tools, gates, budgets, checkpoints, resume, a run-event stream for UIs |
 | [`@tokenfold/harness`](packages/harness) | ready | Sessions, compaction, system prompts, tool policy and approvals, steering and follow-ups |
 | [`@tokenfold/runtime`](packages/runtime) | ready | Workspace, shell, script engine and durable-step interfaces |
+| [`@tokenfold/memory`](packages/memory) | ready | Scoped retrieval, expiry and feedback |
 | [`@tokenfold/skills`](packages/skills) | ready | SKILL.md loading, discovery, signed bundles |
 | [`@tokenfold/evals`](packages/evals) | ready | Eval suites, checks, LLM judges, A/B comparison |
 | [`@tokenfold/policy`](packages/policy) | ready | Rule-based tool authorization, approvals, a hash-chained decision log |

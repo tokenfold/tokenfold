@@ -91,6 +91,7 @@ export class ToolExecutor {
     calls: readonly ToolCallPart[],
     active: ReadonlySet<string> | undefined,
   ): Promise<BatchOutcome> {
+    await this.#o.budget.checkTask(this.#o.signal);
     this.#begun.clear();
     this.#answered.clear();
     let allEnd = calls.length > 0;

@@ -3,8 +3,11 @@ import {
   type AgentOptions,
   awaitCheckpoint,
   type Checkpointer,
+  type ContextPreparer,
+  inspectTurn,
   PendingCheckpointError,
   type RunResult,
+  type TaskBudget,
   type ToolGate,
 } from '@tokenfold/agent';
 import { type Message, toolCalls, type UserMessage, userMessage } from '@tokenfold/ai';
@@ -61,6 +64,8 @@ export interface HarnessOptions {
   readonly steeringMode?: 'one-at-a-time' | 'all';
   /** Names the conversation in each call's `operationId`, such as a thread id. */
   readonly operationScope?: string;
+  readonly taskBudget?: TaskBudget;
+  readonly context?: ContextPreparer;
   /**
    * When a previous run was lost with calls unanswered, run the replay-safe ones again instead of
    * recording their outcome as unknown. Use only when resumes are bounded: the harness keeps no
@@ -159,6 +164,7 @@ export class Harness {
       );
     }
     if (options.agent.gate !== undefined) gates.push(options.agent.gate);
+    const { compactor, context } = options;
     this.#agent = new Agent({
       ...options.agent,
       ...(gates.length === 0
@@ -168,6 +174,18 @@ export class Harness {
       ...(options.compactor === undefined
         ? {}
         : { context: options.compactor, overflow: options.compactor }),
+      ...(context
+        ? {
+            context: compactor
+              ? {
+                  async prepare(messages, signal, meter) {
+                    const visible = await compactor.prepare(messages, signal, meter);
+                    return context.prepare(visible, signal, meter);
+                  },
+                }
+              : context,
+          }
+        : {}),
     });
   }
 
@@ -341,10 +359,14 @@ export class Harness {
     const { store } = this.#o;
     const saved = await raceAbort(store.read(signal), signal);
     const messages = restoreTranscript(saved, this.#maxRestoredMessages, signal);
-    const open = Agent.unresolvedCalls(messages);
-    let resume = false;
+    const { open, incomplete } = inspectTurn(messages);
+    const refused =
+      incomplete !== undefined &&
+      input === undefined &&
+      (open.length > 0 || messages.at(-1)?.role === 'tool');
+    let resume = refused;
     const replayInterrupted = this.#o.replayInterrupted === true && input === undefined;
-    for (const call of open) {
+    for (const call of refused ? [] : open) {
       const safe = this.#agent.tools.get(call.name)?.traits?.replaySafe === true;
       if (safe && replayInterrupted) {
         resume = true;
@@ -381,6 +403,7 @@ export class Harness {
       checkpointer,
       signal,
       resume,
+      ...(this.#o.taskBudget ? { taskBudget: this.#o.taskBudget } : {}),
       ...(this.#o.operationScope === undefined ? {} : { operationScope: this.#o.operationScope }),
     });
   }

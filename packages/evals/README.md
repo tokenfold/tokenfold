@@ -125,3 +125,11 @@ text), plus `StaticJudge`, a judge that answers from a script and records what i
 `StaticJudge.requests` returns detached request snapshots. Closing or disposing the judge releases retained requests and scripted replies. Later judgments reject with code `closed`.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000 ms default deadline per case.
+
+## Prompt cache regression checks
+
+Use `preservesPromptPrefix(previous, next)` with two recorded model requests. It checks
+the system prompt, cache routing key, ordered tools and previous messages. Appending messages
+passes. Disabling caching or changing the prefix fails. The default comparison budget is
+16 MiB of canonical JSON per request, configurable with `maxBytes`. Measure actual cache
+reads with provider usage and telemetry.

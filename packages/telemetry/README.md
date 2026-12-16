@@ -130,3 +130,7 @@ Closing or disposing a `MemorySink` clears its saved batches. Later exports reje
 `startActiveSpan(options, fn, signal?)` passes the signal to `fn(span, signal)`. Cancellation ends the span and rejects with the abort reason.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000 ms default deadline per case.
+
+`AgentTracer` sums cache reads across usage events. The run attribute `agent.cache_read_ratio`
+is cached input tokens divided by all input tokens, omitted when total input is zero.
+Providers without cache counts contribute zero reported reads.

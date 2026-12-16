@@ -70,6 +70,7 @@ const optionalCount: Check = (value) => value === undefined || count(value);
 const input: Check = (value) => plainObject(value) && jsonValue(value, new Map(), 0);
 
 const LIMITS = {
+  task: true,
   turns: true,
   toolCalls: true,
   inputTokens: true,
@@ -78,6 +79,10 @@ const LIMITS = {
 } satisfies Record<LimitKind, true>;
 const END_REASONS = {
   complete: true,
+  length: true,
+  refusal: true,
+  stalled: true,
+  needs_input: true,
   limit: true,
   stopped: true,
   ended_by_tool: true,

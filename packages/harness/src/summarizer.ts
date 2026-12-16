@@ -1,4 +1,12 @@
-import { complete, type Message, type Model, messageText, toolCalls } from '@tokenfold/ai';
+import type { UsageMeter } from '@tokenfold/agent';
+import {
+  complete,
+  type Message,
+  type Model,
+  messageText,
+  toolCalls,
+  type Usage,
+} from '@tokenfold/ai';
 import { requireInteger, TokenfoldError } from '@tokenfold/util';
 import { MAX_SUMMARY_CHARS } from './session-store.ts';
 
@@ -117,6 +125,7 @@ export class Summarizer {
     previous: string | undefined,
     signal: AbortSignal,
     focus?: string,
+    meter?: UsageMeter,
   ): Promise<string> {
     signal.throwIfAborted();
     const asked = focus?.trim();
@@ -137,13 +146,26 @@ export class Summarizer {
       ]
         .filter((line) => line !== '')
         .join('\n\n');
-      const { message } = await complete(this.#model, {
-        system: SYSTEM,
-        messages: [{ role: 'user', content: [{ type: 'text', text: request }] }],
-        signal,
-        // Asked for once; caching it would only add the write cost.
-        cache: false,
-        reasoning: 'low',
+      if (meter && !(await meter.begin(signal)))
+        throw new TokenfoldError('budget_spent', 'Summary budget exhausted.');
+      let usage: Usage | undefined;
+      const { message } = await complete(
+        this.#model,
+        {
+          system: SYSTEM,
+          messages: [{ role: 'user', content: [{ type: 'text', text: request }] }],
+          signal,
+          // Asked for once; caching it would only add the write cost.
+          cache: false,
+          reasoning: 'low',
+        },
+        meter
+          ? (event) => {
+              if (event.type === 'usage' || event.type === 'done') usage = event.usage ?? usage;
+            }
+          : undefined,
+      ).finally(async () => {
+        if (usage && meter) await meter.record(usage, signal);
       });
       if (
         (message.stopReason !== undefined && message.stopReason !== 'stop') ||

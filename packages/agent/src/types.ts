@@ -10,6 +10,7 @@ import type {
   UserMessage,
 } from '@tokenfold/ai';
 import type { Clock, Json, JsonObject } from '@tokenfold/util';
+import type { TaskBudget, TaskUsage, UsageMeter } from './task-budget.ts';
 
 // ── Tools ───────────────────────────────────────────────────────────────────
 
@@ -109,7 +110,11 @@ export interface SteeringSource {
 
 /** Derives the model-visible context before each turn (compaction, for example). */
 export interface ContextPreparer {
-  prepare(messages: readonly Message[], signal: AbortSignal): Promise<readonly Message[]>;
+  prepare(
+    messages: readonly Message[],
+    signal: AbortSignal,
+    meter?: UsageMeter,
+  ): Promise<readonly Message[]>;
 }
 
 /**
@@ -120,12 +125,28 @@ export interface OverflowRecovery {
   recover(
     messages: readonly Message[],
     signal: AbortSignal,
+    meter?: UsageMeter,
   ): Promise<readonly Message[] | undefined>;
 }
 
 /** Which tools are declared to the next turn. Others stay executable but calls to them are refused. */
 export interface ToolSelector {
-  active(messages: readonly Message[], tools: readonly Tool[]): ReadonlySet<string>;
+  active(
+    messages: readonly Message[],
+    tools: readonly Tool[],
+    signal: AbortSignal,
+  ): ReadonlySet<string> | Promise<ReadonlySet<string>>;
+}
+
+export interface ProgressDetector {
+  stalled(messages: readonly Message[]): boolean;
+}
+
+export type CompletionDecision =
+  | { readonly action: 'accept' | 'needs_input' }
+  | { readonly action: 'continue'; readonly feedback: string };
+export interface CompletionCheck {
+  check(messages: readonly Message[], signal: AbortSignal): Promise<CompletionDecision>;
 }
 
 /** Watches a run. Guarded: an observer that throws or rejects cannot change the run. */
@@ -135,8 +156,18 @@ export interface AgentObserver {
 
 // ── Events ──────────────────────────────────────────────────────────────────
 
-export type EndReason = 'complete' | 'limit' | 'stopped' | 'ended_by_tool' | 'error';
-export type LimitKind = 'turns' | 'toolCalls' | 'inputTokens' | 'outputTokens' | 'deadline';
+export type EndReason =
+  | 'length'
+  | 'refusal'
+  | 'stalled'
+  | 'needs_input'
+  | 'complete'
+  | 'limit'
+  | 'stopped'
+  | 'ended_by_tool'
+  | 'error';
+export type LimitKind =
+  'task' | 'turns' | 'toolCalls' | 'inputTokens' | 'outputTokens' | 'deadline';
 
 export type AgentEvent =
   | { readonly type: 'turn_start'; readonly turn: number }
@@ -231,6 +262,9 @@ export interface AgentOptions {
   readonly context?: ContextPreparer;
   readonly overflow?: OverflowRecovery;
   readonly selector?: ToolSelector;
+  readonly completion?: CompletionCheck;
+  readonly progress?: ProgressDetector;
+  readonly maxFeedbackChars?: number;
   readonly maxObservers?: number;
   readonly observers?: readonly AgentObserver[];
   /** Request settings passed to every turn. */
@@ -249,6 +283,8 @@ export interface AgentOptions {
   readonly observerTimeoutMs?: number;
   /** Added to the system prompt on the last allowed turn, asking for an answer instead of more calls. */
   readonly finalTurnNote?: string;
+  /** Append a temporary user message to preserve the system prefix. Default is system. */
+  readonly finalTurnNotePlacement?: 'system' | 'append';
   readonly clock?: Clock;
 }
 
@@ -260,6 +296,9 @@ export interface RunInput {
   readonly signal: AbortSignal;
   /** Run the replay-safe calls a lost run left unanswered before the first turn. */
   readonly resume?: boolean;
+  readonly taskBudget?: TaskBudget;
+  /** Re-evaluate an already checkpointed terminal answer after a crash. */
+  readonly recoverAnswer?: boolean;
   /** Names the conversation in each call's `operationId`, such as a thread id. */
   readonly operationScope?: string;
 }
@@ -270,6 +309,7 @@ export interface RunResult {
   /** The messages this run added, in order. */
   readonly added: readonly Message[];
   readonly usage: Usage;
+  readonly taskUsage?: TaskUsage;
   readonly end: Extract<AgentEvent, { type: 'end' }>;
 }
 

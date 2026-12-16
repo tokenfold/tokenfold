@@ -8,11 +8,13 @@ import {
   ProviderError,
   type ToolSpec,
   type Usage,
+  userMessage,
 } from '@tokenfold/ai';
 import type { BudgetTracker } from './budget-tracker.ts';
 import type { EventDispatcher } from './event-dispatcher.ts';
 import { PendingCheckpointError } from './pending-checkpoint-error.ts';
 import { raceSignal } from './support.ts';
+import type { UsageMeter } from './task-budget.ts';
 import type { Transcript } from './transcript.ts';
 import type { ContextPreparer, LimitKind, OverflowRecovery } from './types.ts';
 
@@ -46,13 +48,22 @@ export class TurnRunner {
     turn: number,
     system: string | undefined,
     tools: readonly ToolSpec[],
+    note?: string,
   ): Promise<{ message: AssistantMessage; usage?: Usage } | { limit: LimitKind }> {
     const { signal, transcript, events, budget } = this.#o;
-    let visible: readonly Message[] = await this.#prepare();
+    const meter: UsageMeter = {
+      begin: (s) => budget.begin(s),
+      record: async (usage, s) => {
+        await budget.record(usage, s);
+        await events.emit({ type: 'usage', turn, usage });
+      },
+    };
+    let visible: readonly Message[] = await this.#prepare(meter);
     let recovered = false;
     while (true) {
       const limit = budget.runLimit();
       if (limit !== undefined) return { limit };
+      if (!(await budget.begin(signal))) return { limit: budget.runLimit() ?? 'task' };
       let streamed = false;
       let partial = '';
       let reported: Usage | undefined;
@@ -60,7 +71,7 @@ export class TurnRunner {
         for await (const event of this.#events({
           ...this.#o.request,
           ...(system === undefined ? {} : { system }),
-          messages: visible,
+          messages: note ? [...visible, userMessage(note)] : visible,
           ...(tools.length > 0 ? { tools } : {}),
           signal,
         })) {
@@ -108,7 +119,10 @@ export class TurnRunner {
         );
       } catch (error) {
         // The provider counted this turn's input even though it never completed.
-        if (reported !== undefined) budget.add(reported);
+        if (reported !== undefined) {
+          if (signal.aborted) budget.add(reported);
+          else await meter.record(reported, signal);
+        }
         if (partial.trim() !== '') {
           const interrupted: AssistantMessage = {
             role: 'assistant',
@@ -139,12 +153,14 @@ export class TurnRunner {
         if (recoveryLimit !== undefined) return { limit: recoveryLimit };
         recovered = true;
         const smaller = await raceSignal(
-          this.#o.overflow.recover(structuredClone(transcript.messages), signal),
+          this.#o.overflow.recover(structuredClone(transcript.messages), signal, meter),
           signal,
         );
         signal.throwIfAborted();
         if (smaller !== undefined) checkMessages(smaller, 'OverflowRecovery.recover');
         await events.emit({ type: 'context_overflow', turn, recovered: smaller !== undefined });
+        const afterRecovery = budget.runLimit();
+        if (afterRecovery !== undefined) return { limit: afterRecovery };
         if (smaller === undefined) throw error;
         visible = smaller;
       }
@@ -180,12 +196,12 @@ export class TurnRunner {
     }
   }
 
-  async #prepare(): Promise<readonly Message[]> {
+  async #prepare(meter: UsageMeter): Promise<readonly Message[]> {
     const { context, transcript, signal } = this.#o;
     // A snapshot: the transcript keeps growing while a provider may still read its request.
     if (context === undefined) return [...transcript.messages];
     const prepared = await raceSignal(
-      context.prepare(structuredClone(transcript.messages), signal),
+      context.prepare(structuredClone(transcript.messages), signal, meter),
       signal,
     );
     signal.throwIfAborted();

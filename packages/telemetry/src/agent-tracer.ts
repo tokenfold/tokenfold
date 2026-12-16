@@ -41,7 +41,7 @@ export interface AgentTracerOptions {
   readonly maxOpenTools?: number;
 }
 
-const ERROR_REASONS: ReadonlySet<string> = new Set(['error', 'stopped']);
+const ERROR_REASONS: ReadonlySet<string> = new Set(['error', 'stopped', 'stalled', 'length']);
 
 /**
  * Turns an agent run's events into spans: `invoke_agent {name}` for the run, `turn {n}` below it,
@@ -56,7 +56,7 @@ export class AgentTracer {
   #run: Span | undefined;
   #turn: Span | undefined;
   #tools = new Map<string, Span>();
-  #usage = { input: 0, output: 0 };
+  #usage = { input: 0, output: 0, cached: 0 };
 
   constructor(tracer: Tracer, options: AgentTracerOptions = {}) {
     requireTracer(tracer);
@@ -90,6 +90,7 @@ export class AgentTracer {
         const { usage } = event as { usage: UsageLike };
         this.#turn?.setAttributes(usageAttributes(usage));
         this.#usage.input += usage.inputTokens;
+        this.#usage.cached += usage.cachedInputTokens ?? 0;
         this.#usage.output += usage.outputTokens;
         break;
       }
@@ -152,6 +153,10 @@ export class AgentTracer {
           'agent.end_reason': e.reason,
           'agent.limit': e.limit,
           [GenAI.INPUT_TOKENS]: this.#usage.input,
+          [GenAI.CACHE_READ_INPUT_TOKENS]: this.#usage.cached,
+          'agent.cache_read_ratio': this.#usage.input
+            ? this.#usage.cached / this.#usage.input
+            : undefined,
           [GenAI.OUTPUT_TOKENS]: this.#usage.output,
         });
         run.setStatus(
@@ -161,7 +166,7 @@ export class AgentTracer {
         this.#run = undefined;
         this.#turn = undefined;
         this.#tools = new Map();
-        this.#usage = { input: 0, output: 0 };
+        this.#usage = { input: 0, output: 0, cached: 0 };
         break;
       }
       default:

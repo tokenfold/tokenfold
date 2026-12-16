@@ -1,12 +1,25 @@
 /// <reference path="./dist-smoke/wasm.d.ts" />
-import { MemoryCheckpointer } from '../packages/agent/src/index.ts';
-import { checkpointerConformance } from '../packages/agent/src/testing.ts';
+import { MemoryCheckpointer, MemoryTaskBudgetStore } from '../packages/agent/src/index.ts';
+import {
+  checkpointerConformance,
+  taskBudgetStoreConformance,
+} from '../packages/agent/src/testing.ts';
 import { modelConformance, ScriptedModel, textReply } from '../packages/ai/src/testing.ts';
 import { CheckScorer } from '../packages/evals/src/index.ts';
 import { judgeConformance, StaticJudge, scorerConformance } from '../packages/evals/src/testing.ts';
-import { AllowAllPolicy, MemorySessionStore } from '../packages/harness/src/index.ts';
-import { sessionStoreConformance, toolPolicyConformance } from '../packages/harness/src/testing.ts';
+import {
+  AllowAllPolicy,
+  MemorySessionStore,
+  MemoryToolResultStore,
+} from '../packages/harness/src/index.ts';
+import {
+  sessionStoreConformance,
+  toolPolicyConformance,
+  toolResultStoreConformance,
+} from '../packages/harness/src/testing.ts';
 import { LoopbackTransport, mcpTransportConformance } from '../packages/mcp/src/testing.ts';
+import { MemoryRecordStore } from '../packages/memory/src/index.ts';
+import { memoryStoreConformance } from '../packages/memory/src/testing.ts';
 import {
   DecisionLog,
   DenyAllApprover,
@@ -115,6 +128,9 @@ export default {
             { agent: 'conformance' },
           ),
       ),
+      ...memoryStoreConformance(() => new MemoryRecordStore()),
+      ...taskBudgetStoreConformance(() => new MemoryTaskBudgetStore()),
+      ...toolResultStoreConformance(() => new MemoryToolResultStore()),
       ...skillSourceConformance((files) => new MemorySkillSource(files)),
       ...scorerConformance(() => new CheckScorer({ type: 'contains', text: 'a' })),
       ...judgeConformance(() => new StaticJudge('PASS')),
