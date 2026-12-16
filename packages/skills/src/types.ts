@@ -2,10 +2,7 @@ import type { Digest } from '@tokenfold/util';
 
 /** A frontmatter value: text, a flag, a list of text, or a one-level map of text (`metadata`). */
 export type FrontmatterValue =
-  | string
-  | boolean
-  | readonly string[]
-  | { readonly [key: string]: string };
+  string | boolean | readonly string[] | { readonly [key: string]: string };
 
 /** Parsed frontmatter fields by key. */
 export type Frontmatter = { readonly [key: string]: FrontmatterValue };

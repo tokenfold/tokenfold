@@ -133,12 +133,7 @@ export interface SuiteReport {
 }
 
 export type Flag =
-  | 'no-lift'
-  | 'negative'
-  | 'control-saturated'
-  | 'treatment-saturated'
-  | 'flaky'
-  | 'incomplete';
+  'no-lift' | 'negative' | 'control-saturated' | 'treatment-saturated' | 'flaky' | 'incomplete';
 
 export interface CaseComparison {
   readonly caseId: string;

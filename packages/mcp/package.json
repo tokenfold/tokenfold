@@ -51,7 +51,7 @@
     "@tokenfold/util": "workspace:*"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/server": "^2.4.0"
+    "@modelcontextprotocol/server": "catalog:peers"
   },
   "peerDependenciesMeta": {
     "@modelcontextprotocol/server": {
