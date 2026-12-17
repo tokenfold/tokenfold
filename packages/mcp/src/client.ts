@@ -202,7 +202,7 @@ export class McpClient {
     if (typeof options?.transport?.send !== 'function')
       throw new TypeError('transport must be an McpTransport.');
     this.#transport = options.transport;
-    this.#clientInfo = options.clientInfo ?? { name: 'tokenfold', version: '0.1.0' };
+    this.#clientInfo = options.clientInfo ?? { name: 'tokenfold', version: '0.2.0' };
     const limit = (
       name:
         | 'requestTimeoutMs'
