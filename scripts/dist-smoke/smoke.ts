@@ -27,7 +27,7 @@ import { MemoryTokenStore } from '@tokenfold/mcp/oauth';
 import { McpServerHandler } from '@tokenfold/mcp/server';
 import { mcpTransportConformance, tokenStoreConformance } from '@tokenfold/mcp/testing';
 import { MemoryContext, MemoryRecordStore } from '@tokenfold/memory';
-import { memoryStoreConformance } from '@tokenfold/memory/testing';
+import { memoryStoreConformance, versionedFeedbackConformance } from '@tokenfold/memory/testing';
 import {
   DecisionLog,
   DenyAllApprover,
@@ -108,6 +108,7 @@ export async function smoke(env: SmokeEnv): Promise<string[]> {
     ...shellConformance(() => new MemoryShell([{ command: 'sample', output: 'abcde' }]), 'sample'),
     ...tokenStoreConformance(() => new MemoryTokenStore()),
     ...memoryStoreConformance(() => new MemoryRecordStore()),
+    ...versionedFeedbackConformance(() => new MemoryRecordStore()),
     ...taskBudgetStoreConformance(() => new MemoryTaskBudgetStore()),
     ...toolResultStoreConformance(() => new MemoryToolResultStore()),
     ...skillSourceConformance((files) => new MemorySkillSource(files)),

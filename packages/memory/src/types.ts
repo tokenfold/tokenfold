@@ -4,7 +4,13 @@ export interface MemoryInput {
   readonly kind: MemoryKind;
   readonly text: string;
 }
+export interface MemoryReference {
+  readonly id: string;
+  readonly version: string;
+}
 export interface MemoryRecord extends MemoryInput {
+  /** Opaque identity of this write, unchanged by ratings. */
+  readonly version?: string;
   readonly expiresAt: number;
   readonly feedback: number;
 }
@@ -22,6 +28,15 @@ export interface MemoryRetriever {
 }
 export interface MemoryFeedback {
   rate(scope: string, id: string, useful: boolean, signal: AbortSignal): Promise<boolean>;
+}
+export interface VersionedMemoryFeedback {
+  /** Atomically rate only the version presented to the reviewer. */
+  rateIfCurrent(
+    scope: string,
+    reference: MemoryReference,
+    useful: boolean,
+    signal: AbortSignal,
+  ): Promise<boolean>;
 }
 export interface MemoryStore extends MemoryWriter, MemoryRetriever, MemoryFeedback {
   get(scope: string, id: string, signal: AbortSignal): Promise<MemoryRecord | undefined>;

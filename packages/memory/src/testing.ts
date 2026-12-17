@@ -1,6 +1,6 @@
 import { TokenfoldError } from '@tokenfold/util';
 import { type ConformanceCase, conformanceCases } from '@tokenfold/util/testing';
-import type { MemoryStore } from './types.ts';
+import type { MemoryStore, VersionedMemoryFeedback } from './types.ts';
 export function memoryStoreConformance(create: () => MemoryStore): ConformanceCase[] {
   return conformanceCases([
     {
@@ -26,6 +26,43 @@ export function memoryStoreConformance(create: () => MemoryStore): ConformanceCa
           (await store.get('a', '1', signal))
         )
           throw new TokenfoldError('conformance_failed', 'Memory lifecycle failed.');
+      },
+    },
+  ]);
+}
+
+/** Version checks must survive identical rewrites and remain scoped to the caller. */
+export function versionedFeedbackConformance(
+  create: () => MemoryStore & VersionedMemoryFeedback,
+): ConformanceCase[] {
+  return conformanceCases([
+    {
+      name: 'rates only the retrieved version and preserves it across ratings',
+      async run(signal) {
+        const store = create();
+        const record = { id: 'guide', text: 'Release guide', kind: 'workflow' } as const;
+        await store.put('a', record, signal);
+        await store.put('b', record, signal);
+        const [shown] = await store.search('a', { text: 'Release' }, signal);
+        if (!shown?.version)
+          throw new TokenfoldError('conformance_failed', 'Missing memory version.');
+        const reference = { id: shown.id, version: shown.version };
+        if (
+          (await store.rateIfCurrent('b', reference, true, signal)) ||
+          !(await store.rateIfCurrent('a', reference, true, signal)) ||
+          !(await store.rateIfCurrent('a', reference, true, signal)) ||
+          (await store.get('a', record.id, signal))?.feedback !== 2
+        )
+          throw new TokenfoldError(
+            'conformance_failed',
+            'Versioned feedback scope or rating failed.',
+          );
+        await store.put('a', record, signal);
+        if (
+          (await store.rateIfCurrent('a', reference, false, signal)) ||
+          (await store.get('a', record.id, signal))?.feedback !== 0
+        )
+          throw new TokenfoldError('conformance_failed', 'Stale feedback changed a replacement.');
       },
     },
   ]);
