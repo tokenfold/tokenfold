@@ -194,6 +194,17 @@ Compaction keeps the newest eight distinct references alongside the summary so a
 can still request the original results. Set `maxResultReferences` to adjust this count.
 Zero disables automatic retention. Expiry and scope checks still apply to every read.
 
-The harness accepts `context` for additional preparation after compaction and `taskBudget`
-for shared inference accounting across prompts. Reserve room for injected text with
+## Preparing context after compaction
+
+With both `compactor` and `context`, the harness calls `context.prepare` on the compacted
+messages before inference. If the provider rejects the window and compaction succeeds,
+the preparer runs again on the smaller context before the single retry. This lets the
+application recheck access and retrieve current data. A failed preparer stops the retry.
+
+The fourth argument to `prepare` is the latest user message in the original transcript,
+or `null` when there is none. Use it to look up references when the visible history
+contains only a summary and recent tool activity. Keep the original message out of
+the request if compaction already summarized it.
+
+Use `taskBudget` for shared inference accounting across prompts. Reserve room for injected text with
 `overheadTokens`. Pass a meter as the third argument to `compactNow` for manual summaries.

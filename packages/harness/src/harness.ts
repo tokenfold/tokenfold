@@ -164,28 +164,13 @@ export class Harness {
       );
     }
     if (options.agent.gate !== undefined) gates.push(options.agent.gate);
-    const { compactor, context } = options;
     this.#agent = new Agent({
       ...options.agent,
       ...(gates.length === 0
         ? {}
         : { gate: gates.length === 1 ? gates[0]! : new GateChain(gates) }),
       steering: this.#steers,
-      ...(options.compactor === undefined
-        ? {}
-        : { context: options.compactor, overflow: options.compactor }),
-      ...(context
-        ? {
-            context: compactor
-              ? {
-                  async prepare(messages, signal, meter) {
-                    const visible = await compactor.prepare(messages, signal, meter);
-                    return context.prepare(visible, signal, meter);
-                  },
-                }
-              : context,
-          }
-        : {}),
+      ...contextPorts(options),
     });
   }
 
@@ -432,4 +417,32 @@ export class Harness {
       throw new TypeError('A prompt must be text or a user message.');
     return checkPromptSize(input, this.#limits);
   }
+}
+
+/** Apply the same context policy to the initial request and its single overflow retry. */
+function contextPorts({
+  context,
+  compactor,
+}: HarnessOptions): Pick<AgentOptions, 'context' | 'overflow'> {
+  if (!compactor) return context ? { context } : {};
+  if (!context) return { context: compactor, overflow: compactor };
+  const latest = (messages: readonly Message[]) =>
+    messages.findLast((m) => m.role === 'user') ?? null;
+  return {
+    context: {
+      async prepare(messages, signal, meter) {
+        const visible = await compactor.prepare(messages, signal, meter);
+        signal.throwIfAborted();
+        return context.prepare(visible, signal, meter, latest(messages));
+      },
+    },
+    overflow: {
+      async recover(messages, signal, meter) {
+        const visible = await compactor.recover(messages, signal, meter);
+        signal.throwIfAborted();
+        if (visible === undefined) return undefined;
+        return context.prepare(visible, signal, meter, latest(messages));
+      },
+    },
+  };
 }

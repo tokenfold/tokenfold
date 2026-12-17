@@ -22,7 +22,10 @@ const context = new MemoryContext(store, {
 ```
 
 Pass `context` to the agent or harness. It looks up the latest user message and inserts untrusted
-reference text immediately before that message in the model request. The transcript stays
+reference text immediately before that message in the model request. When the harness has
+summarized the question, retrieval still uses the original question and places references
+after the summary and any retained instructions. Successful overflow recovery repeats
+retrieval and reports the selection again before the retry. The transcript stays
 unchanged. The default query limit is 1,024 characters and the default reference limit is
 4,096 characters. Use `maxQueryChars` and `maxChars` to change them.
 
