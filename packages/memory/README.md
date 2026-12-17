@@ -4,7 +4,7 @@ Keep selected facts and procedures across sessions. The application supplies an 
 scope and decides which observations to save. The package depends only on `@tokenfold/util`.
 
 ```ts
-import { MemoryContext, MemoryRecordStore } from '@tokenfold/memory';
+import { MemoryContext, MemoryRecordStore, type MemoryReference } from '@tokenfold/memory';
 
 const store = new MemoryRecordStore({ maxItems: 500, ttlMs: 86_400_000 });
 await store.put(scope, {
@@ -13,11 +13,11 @@ await store.put(scope, {
   text: 'Run the packed consumer tests before publishing a release.',
 }, signal);
 
-let selected: readonly string[] = [];
+let selected: readonly MemoryReference[] = [];
 const context = new MemoryContext(store, {
   scope,
   limit: 4,
-  onReferences(ids) { selected = ids; },
+  onReferences(_ids, references) { selected = references; },
 });
 ```
 
@@ -28,18 +28,31 @@ unchanged. The default query limit is 1,024 characters and the default reference
 
 ## Rating retrieved records
 
-Use one observer per conversation. Each successful preparation reports the IDs that fit
-in the reference message, in display order. An empty selection reports `[]`. The callback
-runs before inference, so it cannot tell you whether the model used a reference. Rate a
-record only after verifying its usefulness. For example, after a reviewer confirms that
-the release procedure was helpful, the application can run the following check.
+Use one observer per conversation. `onReferences(ids, references)` runs before inference.
+The first argument lists all included record IDs. The second contains the subset with
+versions, each represented by `{ id, version }`. Both arrays follow display order and
+are empty when nothing fits. IDs and versions stay out of the reference text. Observer
+errors are ignored.
+
+Save the references alongside the answer being reviewed. Inclusion alone cannot tell
+you whether the model used a reference. Once a reviewer confirms that the release
+procedure was helpful, apply the rating to the version they saw.
 
 ```ts
-if (selected.includes('release')) await store.rate(scope, 'release', true, signal);
+const reviewed = selected.find(ref => ref.id === 'release');
+if (reviewed) await store.rateIfCurrent(scope, reviewed, true, signal);
 ```
 
-The observer receives IDs only. IDs stay out of the model request. Observer errors are
-ignored. With a custom retriever, use nonempty IDs of up to 256 characters.
+Every `put` issues a new version, even if the text is unchanged. `rateIfCurrent` returns
+`false` when the record was replaced, forgotten or expired. Discard that stale rating.
+Ratings leave the version unchanged. Use `rate(scope, id, useful, signal)` when the
+rating intentionally applies to whichever version is current.
+
+Custom retrievers can omit versions. Use nonempty IDs and versions of up to 256 characters.
+Adapters offering `VersionedMemoryFeedback` must compare the scope, ID, version and
+expiry in the same transaction as the rating update. Test the adapter with
+`versionedFeedbackConformance` from `@tokenfold/memory/testing`.
+
 [The release assistant tests](../../examples/agent/test/memory.test.ts) show feedback
 changing retrieval across sessions and a correction taking effect after a restart.
 

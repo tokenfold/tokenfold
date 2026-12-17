@@ -49,7 +49,7 @@ configurable with `askTimeoutMs`. The offline example runs without an input prom
 
 Pass `memory: { retriever, scope, limit: 1, onReferences }` to `createAssistant`.
 Use a shared [memory store](../packages/memory) for the retriever and choose the scope
-from the authenticated account. The host can rate a selected record after review. A new
+from the authenticated account. The host uses `rateIfCurrent` so a delayed review cannot rate a replacement record. A new
 session in the same scope will see the updated ranking even with a fresh transcript.
 
 Run `node --test examples/agent/test/memory.test.ts` to see the assistant select a

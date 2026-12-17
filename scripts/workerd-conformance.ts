@@ -19,7 +19,10 @@ import {
 } from '../packages/harness/src/testing.ts';
 import { LoopbackTransport, mcpTransportConformance } from '../packages/mcp/src/testing.ts';
 import { MemoryRecordStore } from '../packages/memory/src/index.ts';
-import { memoryStoreConformance } from '../packages/memory/src/testing.ts';
+import {
+  memoryStoreConformance,
+  versionedFeedbackConformance,
+} from '../packages/memory/src/testing.ts';
 import {
   DecisionLog,
   DenyAllApprover,
@@ -129,6 +132,7 @@ export default {
           ),
       ),
       ...memoryStoreConformance(() => new MemoryRecordStore()),
+      ...versionedFeedbackConformance(() => new MemoryRecordStore()),
       ...taskBudgetStoreConformance(() => new MemoryTaskBudgetStore()),
       ...toolResultStoreConformance(() => new MemoryToolResultStore()),
       ...skillSourceConformance((files) => new MemorySkillSource(files)),

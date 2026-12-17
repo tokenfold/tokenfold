@@ -7,7 +7,9 @@ export type {
   MemoryPolicy,
   MemoryQuery,
   MemoryRecord,
+  MemoryReference,
   MemoryRetriever,
   MemoryStore,
   MemoryWriter,
+  VersionedMemoryFeedback,
 } from './types.ts';

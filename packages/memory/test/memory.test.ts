@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { ManualClock } from '@tokenfold/util';
 import { MemoryContext, MemoryRecordStore } from '../src/index.ts';
-import { memoryStoreConformance } from '../src/testing.ts';
+import { memoryStoreConformance, versionedFeedbackConformance } from '../src/testing.ts';
 
 const signal = new AbortController().signal;
 for (const c of memoryStoreConformance(() => new MemoryRecordStore())) it(c.name, () => c.run());
+for (const c of versionedFeedbackConformance(() => new MemoryRecordStore()))
+  it(c.name, () => c.run());
 it('expires scoped records, bounds storage and ranks feedback after relevance', async () => {
   const clock = new ManualClock();
   const store = new MemoryRecordStore({ clock, maxItems: 2, ttlMs: 10 });
@@ -107,4 +109,99 @@ it('isolates observer mutations and rejected promises from the prepared context'
   );
   assert.equal(result.length, 2);
   assert.match(result[0]!.content[0]!.text, /Ship on Fridays/);
+});
+
+it('rejects delayed feedback after replacement, deletion and expiration even for identical content', async () => {
+  const clock = new ManualClock();
+  const store = new MemoryRecordStore({ clock, ttlMs: 5 });
+  const record = { id: 'release', kind: 'workflow', text: 'Publish release notes' } as const;
+  for (const change of ['replace', 'forget', 'expire']) {
+    await store.put('a', record, signal);
+    const [shown] = await store.search('a', { text: 'release' }, signal);
+    assert.ok(shown?.version);
+    const reference = { id: shown.id, version: shown.version };
+    if (change === 'forget') await store.forget('a', record.id, signal);
+    if (change === 'expire') clock.advance(5);
+    await store.put('a', record, signal);
+    assert.equal(await store.rateIfCurrent('a', reference, false, signal), false);
+    assert.equal((await store.get('a', record.id, signal))?.feedback, 0);
+  }
+});
+it('snapshots feedback before authorization and checks the live version after authorization', async () => {
+  const entered = Promise.withResolvers<void>();
+  const allow = Promise.withResolvers<boolean>();
+  const store = new MemoryRecordStore({
+    policy: {
+      async allow(_, op) {
+        if (op !== 'rate') return true;
+        entered.resolve();
+        return allow.promise;
+      },
+    },
+  });
+  const record = { id: 'x', kind: 'entity', text: 'old' } as const;
+  await store.put('t', record, signal);
+  const first = await store.get('t', 'x', signal);
+  assert.ok(first?.version);
+  const reference = { id: 'x', version: first.version };
+  const pending = store.rateIfCurrent('t', reference, true, signal);
+  await entered.promise;
+  await store.put('t', { ...record, text: 'new' }, signal);
+  const current = await store.get('t', 'x', signal);
+  assert.ok(current?.version);
+  reference.version = current.version;
+  allow.resolve(true);
+  assert.equal(await pending, false);
+  assert.equal((await store.get('t', 'x', signal))?.feedback, 0);
+});
+
+it('reports versions only for included, versioned records and keeps them out of model input', async () => {
+  const shared = { kind: 'entity', feedback: 0, expiresAt: Number.MAX_SAFE_INTEGER } as const;
+  const context = new MemoryContext(
+    {
+      async search() {
+        return [
+          { ...shared, id: 'legacy', text: 'Alice' },
+          { ...shared, id: 'too-big', text: 'Alice'.repeat(100), version: 'omitted' },
+          { ...shared, id: 'current', text: 'Alice Cooper', version: 'private-version' },
+        ];
+      },
+    },
+    {
+      scope: 't',
+      maxChars: 90,
+      onReferences(ids, refs) {
+        received = { ids, refs };
+      },
+    },
+  );
+  let received: unknown;
+  const visible = await context.prepare(
+    [{ role: 'user', content: [{ type: 'text', text: 'Alice' }] }],
+    signal,
+  );
+  assert.deepEqual(received, {
+    ids: ['legacy', 'current'],
+    refs: [{ id: 'current', version: 'private-version' }],
+  });
+  assert.ok(!JSON.stringify(visible).includes('private-version'));
+});
+
+it('requires a version and applies the same rating policy and cancellation checks', async () => {
+  const store = new MemoryRecordStore({
+    policy: {
+      async allow(_, op) {
+        return op !== 'rate';
+      },
+    },
+  });
+  const reference = { id: 'release', version: 'v1' };
+  await assert.rejects(
+    store.rateIfCurrent('t', { ...reference, version: '' }, true, signal),
+    TypeError,
+  );
+  await assert.rejects(store.rateIfCurrent('t', reference, true, signal), { code: 'denied' });
+  await assert.rejects(store.rateIfCurrent('t', reference, true, AbortSignal.abort()), {
+    name: 'AbortError',
+  });
 });

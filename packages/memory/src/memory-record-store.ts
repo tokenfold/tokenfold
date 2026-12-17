@@ -1,14 +1,22 @@
 import {
   type Clock,
   raceAbort,
+  randomId,
   requireInteger,
   requireNumber,
   requireOneOf,
   requireString,
-  SystemClock,
   TokenfoldError,
 } from '@tokenfold/util';
-import type { MemoryInput, MemoryPolicy, MemoryQuery, MemoryRecord, MemoryStore } from './types.ts';
+import type {
+  MemoryInput,
+  MemoryPolicy,
+  MemoryQuery,
+  MemoryRecord,
+  MemoryReference,
+  MemoryStore,
+  VersionedMemoryFeedback,
+} from './types.ts';
 
 function terms(text: string): Set<string> {
   return new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
@@ -24,9 +32,9 @@ export interface MemoryRecordOptions {
   readonly maxResults?: number;
   readonly ttlMs?: number;
 }
-export class MemoryRecordStore implements MemoryStore {
+export class MemoryRecordStore implements MemoryStore, VersionedMemoryFeedback {
   readonly #items = new Map<string, { scope: string; record: MemoryRecord }>();
-  readonly #clock: Clock;
+  readonly #clock: Pick<Clock, 'now'>;
   readonly #policy: MemoryPolicy | undefined;
   readonly #maxItems: number;
   readonly #maxChars: number;
@@ -34,7 +42,7 @@ export class MemoryRecordStore implements MemoryStore {
   readonly #ttl: number;
   #closed = false;
   constructor(options: MemoryRecordOptions = {}) {
-    this.#clock = options.clock ?? new SystemClock();
+    this.#clock = options.clock ?? Date;
     this.#policy = options.policy;
     if (
       typeof this.#clock.now !== 'function' ||
@@ -80,7 +88,10 @@ export class MemoryRecordStore implements MemoryStore {
     const now = this.#purge(signal);
     if (!this.#items.has(k) && this.#items.size >= this.#maxItems)
       throw new TokenfoldError('store_full', 'Memory capacity reached.');
-    this.#items.set(k, { scope, record: { id, kind, text, expiresAt: now + ttl, feedback: 0 } });
+    this.#items.set(k, {
+      scope,
+      record: { id, kind, text, version: randomId(), expiresAt: now + ttl, feedback: 0 },
+    });
   }
   async get(scope: string, id: string, signal: AbortSignal): Promise<MemoryRecord | undefined> {
     await this.#access(scope, 'read', signal);
@@ -94,11 +105,37 @@ export class MemoryRecordStore implements MemoryStore {
     return this.#items.delete(key(scope, id));
   }
   async rate(scope: string, id: string, useful: boolean, signal: AbortSignal): Promise<boolean> {
+    return this.#rate(scope, id, useful, signal);
+  }
+
+  async rateIfCurrent(
+    scope: string,
+    reference: MemoryReference,
+    useful: boolean,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const { id, version } = reference;
+    return this.#rate(
+      scope,
+      id,
+      useful,
+      signal,
+      requireString(version, 'version', { maxLength: 256 }),
+    );
+  }
+
+  async #rate(
+    scope: string,
+    id: string,
+    useful: boolean,
+    signal: AbortSignal,
+    version?: string,
+  ): Promise<boolean> {
     if (typeof useful !== 'boolean') throw new TypeError('Expected a boolean rating.');
     await this.#access(scope, 'rate', signal);
     this.#purge(signal);
     const item = this.#items.get(key(scope, id));
-    if (!item) return false;
+    if (!item || (version !== undefined && version !== item.record.version)) return false;
     item.record = {
       ...item.record,
       feedback: Math.min(100, Math.max(-100, item.record.feedback + (useful ? 1 : -1))),

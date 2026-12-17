@@ -359,11 +359,17 @@ Depends only on util. `MemoryStore` combines `MemoryWriter`, `MemoryRetriever` a
 `MemoryFeedback` with lookup and deletion. `MemoryPolicy` restricts access by scope and
 operation. `MemoryRecordStore` is the bounded in-memory implementation with expiry,
 lexical retrieval and feedback. `MemoryContext` injects bounded reference material through
-the structural context port. Optional `MemoryContextOptions.onReferences(ids)` observes
+the structural context port. Optional `MemoryContextOptions.onReferences(ids, references)` observes
 the record IDs included in each prepared context after filtering and clipping. Empty
 selections report an empty array. Observer failures cannot interrupt preparation. IDs
-stay outside model input. Applications decide when to write knowledge, entity and
-workflow records. The testing entry point exports `memoryStoreConformance`.
+stay outside model input. The second argument contains only versioned `MemoryReference`
+values (`id`, `version`) for included records. `MemoryRecord.version` is optional for existing
+retrievers. `MemoryRecordStore` issues a fresh opaque version on every put. Ratings preserve
+that version. `VersionedMemoryFeedback.rateIfCurrent(scope, reference, useful, signal)`
+compares the version and records feedback atomically after authorization. Missing, expired
+or replaced records return false. Existing `rate` calls still target the current ID.
+Applications decide when to write knowledge, entity and
+workflow records. The testing entry point exports `memoryStoreConformance` and `versionedFeedbackConformance`.
 
 ### `@tokenfold/agent`
 

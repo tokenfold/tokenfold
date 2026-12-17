@@ -3,7 +3,7 @@ import { it } from 'node:test';
 import { messageText } from '@tokenfold/ai';
 import { ScriptedModel, textReply, toolCallReply } from '@tokenfold/ai/testing';
 import { MemorySessionStore } from '@tokenfold/harness';
-import { MemoryRecordStore } from '@tokenfold/memory';
+import { MemoryRecordStore, type MemoryReference } from '@tokenfold/memory';
 import { createAssistant } from '../src/index.ts';
 
 it('uses feedback in a fresh session without copying references into either transcript', async () => {
@@ -26,7 +26,7 @@ it('uses feedback in a fresh session without copying references into either tran
   ] as const) {
     const store = new MemorySessionStore();
     const model = new ScriptedModel([textReply('Ready.')]);
-    let selected: readonly string[] = [];
+    let selected: readonly MemoryReference[] = [];
     const assistant = await createAssistant({
       model,
       store,
@@ -34,8 +34,8 @@ it('uses feedback in a fresh session without copying references into either tran
         retriever,
         scope,
         limit: 1,
-        onReferences(ids) {
-          selected = ids;
+        onReferences(_ids, references) {
+          selected = references;
         },
       },
     });
@@ -45,9 +45,14 @@ it('uses feedback in a fresh session without copying references into either tran
       if (expected) {
         assert.equal(visible.length, 2);
         assert.ok(visible[0]!.includes(expected));
-        assert.deepEqual(selected, [expected === 'administrators' ? 'old' : 'new']);
+        assert.deepEqual(
+          selected.map((r) => r.id),
+          [expected === 'administrators' ? 'old' : 'new'],
+        );
         // The reviewer wants developer-facing notes. Rate the reference actually shown.
-        await retriever.rate(scope, selected[0]!, expected === 'developers', signal);
+        assert.ok(
+          await retriever.rateIfCurrent(scope, selected[0]!, expected === 'developers', signal),
+        );
       } else {
         assert.deepEqual(visible, ['Release notes']);
         assert.deepEqual(selected, []);
