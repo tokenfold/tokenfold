@@ -114,6 +114,8 @@ export interface ContextPreparer {
     messages: readonly Message[],
     signal: AbortSignal,
     meter?: UsageMeter,
+    /** When composing with compaction, supply the latest original user message or null. */
+    latestUser?: UserMessage | null,
   ): Promise<readonly Message[]>;
 }
 

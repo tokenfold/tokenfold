@@ -39,12 +39,18 @@ export class MemoryContext {
   async prepare<T extends ContextMessage>(
     messages: readonly T[],
     signal: AbortSignal,
+    _meter?: unknown,
+    latestUser?: ContextMessage | null,
   ): Promise<readonly (T | ReferenceMessage)[]> {
     signal.throwIfAborted();
-    const index = messages.findLastIndex((m) => m.role === 'user');
+    const last = messages.findLastIndex((m) => m.role === 'user');
+    const source = latestUser === undefined ? messages[last] : latestUser;
+    // Compaction can replace the question with a summary and retained instructions.
+    // Keep these first, without splitting a tool call from its results.
+    const index = source === messages[last] ? last : last + 1;
 
     let query = '';
-    for (const part of messages[index]?.content ?? []) {
+    for (const part of source?.content ?? []) {
       if (part.type === 'text' && part.text)
         query = `${query} ${part.text.slice(0, this.#maxQuery)}`.trim().slice(0, this.#maxQuery);
       if (query.length >= this.#maxQuery) break;

@@ -359,7 +359,13 @@ Depends only on util. `MemoryStore` combines `MemoryWriter`, `MemoryRetriever` a
 `MemoryFeedback` with lookup and deletion. `MemoryPolicy` restricts access by scope and
 operation. `MemoryRecordStore` is the bounded in-memory implementation with expiry,
 lexical retrieval and feedback. `MemoryContext` injects bounded reference material through
-the structural context port. Optional `MemoryContextOptions.onReferences(ids, references)` observes
+the structural context port. With a compactor, the harness runs the context preparer
+after initial compaction and after successful overflow recovery. Its optional fourth
+argument is the latest user message from the original transcript, or `null` when absent.
+When omitted, `MemoryContext` looks for a user message in the supplied context. This
+keeps summary text and retained instructions out of retrieval queries. The original
+question stays summarized if it fell outside the recent window.
+Optional `MemoryContextOptions.onReferences(ids, references)` observes
 the record IDs included in each prepared context after filtering and clipping. Empty
 selections report an empty array. Observer failures cannot interrupt preparation. IDs
 stay outside model input. The second argument contains only versioned `MemoryReference`
