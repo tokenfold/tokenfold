@@ -52,7 +52,7 @@ Each package README is the reference for that package's options, limits and test
 For contributors and anyone proposing a public API change:
 
 - [Package design](design.md): responsibilities, public API shapes, the dependency graph and
-  open questions.
+  settled questions.
 - [Original audit](archive/audit.md): the Phase 1 comparison of pi, felix and stateway that the design
   started from. Kept as a record; the design document and the code supersede it.
 - [AGENTS.md](../AGENTS.md): rules for package code and the checks to run.
