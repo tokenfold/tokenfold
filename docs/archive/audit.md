@@ -1,5 +1,8 @@
 # tokenfold audit: pi, felix, stateway
 
+> Archived. This is the Phase 1 record the design started from. For current behavior, read the
+> [package design](../design.md) and the package READMEs.
+
 Phase 1 of the tokenfold plan. This compares how three codebases implement the concerns tokenfold
 will cover, and recommends which design each tokenfold package should start from. The source
 repos were read, not modified. Sections 1–4 carry file:line references into each repo.

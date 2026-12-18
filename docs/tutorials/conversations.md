@@ -8,7 +8,7 @@ only supplies the new question.
 
 In a tokenfold checkout, run `pnpm install` at the repository root. Save the following as
 `examples/agent/conversation.ts` and run `node examples/agent/conversation.ts` from the
-root with Node 24+. In your own ESM project, configure the [package registry](../README.md#install)
+root with Node 24+. In your own ESM project, configure the [package registry](../../README.md#install)
 and install `@tokenfold/ai` and `@tokenfold/harness`.
 
 ```ts
@@ -66,5 +66,5 @@ arrives. The harness reads the saved history on each prompt. Check a store imple
 with `sessionStoreConformance` from `@tokenfold/harness/testing`.
 
 If the process can stop after an external action succeeds but before its result is saved,
-see the [refund recovery example](recover-a-refund.md).
+see the [refund recovery example](../how-to/recover-a-refund.md).
 It shows how the application checks an interrupted refund and handles a retried request.

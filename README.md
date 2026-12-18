@@ -3,10 +3,13 @@
 Small TypeScript packages for building AI agents. The packages run on Node 24+, Deno, Bun, Cloudflare Workers
 and browsers. Start with the agent loop and add sessions, policy or telemetry as your app needs them.
 
-[Run your first tool call](docs/first-agent.md) with a scripted model, then
-[carry a conversation across prompts](docs/conversations.md) and inspect the history sent to the model.
-[Run the release-notes assistant](examples/README.md), [approve or refuse its write](docs/approve-a-write.md), and [test whether it wrote the file](docs/evaluate-an-agent.md).
-For tools with external side effects, [recover an interrupted refund](docs/recover-a-refund.md).
+[Run your first tool call](docs/tutorials/first-agent.md) with a scripted model, then
+[carry a conversation across prompts](docs/tutorials/conversations.md) and inspect the history sent to the model.
+[Run the release-notes assistant](examples/README.md), [approve or refuse its write](docs/how-to/approve-a-write.md), and [test whether it wrote the file](docs/how-to/evaluate-an-agent.md).
+For tools with external side effects, [recover an interrupted refund](docs/how-to/recover-a-refund.md).
+
+[Use the packages together](docs/using-the-packages.md) shows which packages an app needs and how
+they connect. The [docs index](docs/README.md) lists every guide and package reference.
 
 | Package | Status | What it does |
 |---|---|---|
@@ -45,7 +48,7 @@ pnpm add @tokenfold/agent @tokenfold/ai
 
 The [examples guide](examples/README.md) includes four runnable projects. Follow a release-notes
 assistant through policy checks and approvals, score its work with an eval suite, recover a refund
-after a simulated crash, or [keep a local cache in sync with an MCP server](docs/watch-mcp-resources.md).
+after a simulated crash, or [keep a local cache in sync with an MCP server](docs/how-to/watch-mcp-resources.md).
 
 The design is in [docs/design.md](docs/design.md). Contributor rules are in [AGENTS.md](AGENTS.md).
 

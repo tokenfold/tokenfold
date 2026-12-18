@@ -152,3 +152,15 @@ those codes.
 Closing or disposing a `MemoryDecisionSink` releases its in-memory audit records. Further appends reject with code `closed`.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000 ms default deadline per case.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/policy` | `Policy`, `Enforcer`, `DecisionLog`, `PolicyReplayer`, `EnforcerToolPolicy` |
+| `@tokenfold/policy/testing` | `decisionSinkConformance`, `policyEngineConformance`, `policyApproverConformance` |
+
+## Related
+
+- [Approve a write before it changes the workspace](../../docs/how-to/approve-a-write.md)
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

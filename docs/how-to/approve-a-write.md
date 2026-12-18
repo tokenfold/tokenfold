@@ -55,7 +55,7 @@ File exists: false
 
 ## Where the decision takes effect
 
-The [assistant setup](../examples/agent/src/assistant.ts) passes a `PolicyApprover` to
+The [assistant setup](../../examples/agent/src/assistant.ts) passes a `PolicyApprover` to
 the `Enforcer`. Its `writes-need-approval` rule matches both `write_file` and `edit_file`.
 `EnforcerToolPolicy` connects the enforcer to the harness, which checks the call before
 the workspace tool runs. The decision record's `request.callId` identifies the matching

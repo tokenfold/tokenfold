@@ -79,6 +79,16 @@ VM uses real time and randomness.
 The VM runs on the caller's thread while a script computes. A host that must stay responsive while
 long scripts run, such as a terminal UI, should run the engine in a Worker of its own.
 
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/quickjs` | `QuickJsEngine`. There are no subpaths |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share
+
 ## Credits
 
 The VM bridge is adapted from felix's QuickJS engine, and the seeded clock and randomness from pi's

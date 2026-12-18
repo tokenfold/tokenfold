@@ -202,3 +202,15 @@ recovery, bind its store to the task ID across workers. The recorded summary inc
 `taskUsage` alongside the attempt's `usage`. Replaying a recorded step returns the saved
 totals without reserving another request. Recovery checks a saved terminal answer before
 calling the model again and preserves refusal and length stops.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/runtime` | Workspaces and `WorkspaceToolkit`, shell, web and code-mode tools, `MemoryStep`, `DurableAgent` |
+| `@tokenfold/runtime/testing` | `FakeScriptEngine` and a conformance suite for each interface: workspace, shell, script engine, durable step, durable transcript, prompt lock, web search |
+
+## Related
+
+- [Recover an interrupted refund](../../docs/how-to/recover-a-refund.md)
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

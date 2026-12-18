@@ -34,7 +34,7 @@ The tool's `context.operationId` identifies one call within that request. The re
 tool passes it to the payment service as the idempotency key. The service records that
 key with the refund and recognizes another submission with the same key. A newly issued
 tool call can have a different ID, which is why the recovery turn looks up the order
-before deciding what to do. See the [refund tool and payment service](../examples/durable/src/refunds.ts).
+before deciding what to do. See the [refund tool and payment service](../../examples/durable/src/refunds.ts).
 
 ## Use persistent storage
 
@@ -42,10 +42,10 @@ To carry this behavior across real process restarts, persist the durable step re
 the transcript. Implement `appendOnce` so the message and its operation ID commit in the
 same transaction. The transcript's `promptLock` must coordinate workers and preserve
 the reserved request name across a crash. A different request can receive
-`prompt_pending` until the original one finishes recovery. The [runtime reference](../packages/runtime/README.md#durable-steps)
+`prompt_pending` until the original one finishes recovery. The [runtime reference](../../packages/runtime/README.md#durable-steps)
 describes the storage contract.
 
-Run the [refund tests](../examples/durable/test/refunds.test.ts) to check the interruption
+Run the [refund tests](../../examples/durable/test/refunds.test.ts) to check the interruption
 point directly. They verify that the payment was recorded before recovery started, the
 transcript contains one user message after recovery, and a completed retry returns the
 same summary.

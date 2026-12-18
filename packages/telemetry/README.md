@@ -134,3 +134,16 @@ Conformance cases from `/testing` accept `run(signal?, timeoutMs?)` with a 5,000
 `AgentTracer` sums cache reads across usage events. The run attribute `agent.cache_read_ratio`
 is cached input tokens divided by all input tokens, omitted when total input is zero.
 Providers without cache counts contribute zero reported reads.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/telemetry` | `Tracer`, metrics, samplers, `Redactor`, sinks |
+| `@tokenfold/telemetry/otlp` | `OtlpSink`, `otlpSinkFromEnv` |
+| `@tokenfold/telemetry/genai` | `AgentTracer`, `TracedModel` |
+| `@tokenfold/telemetry/testing` | `TraceRenderer`, `sampleBatch`, `sinkConformance` |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share
