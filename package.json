@@ -23,12 +23,17 @@
     "format": "biome check --write .",
     "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo .dist-smoke",
     "test:dist": "node scripts/check-dist.ts",
-    "test:dist:runtimes": "docker compose run --rm dist-node24 && docker compose run --rm dist-node26 && docker compose run --rm dist-bun && docker compose run --rm dist-deno"
+    "test:dist:runtimes": "docker compose run --rm dist-node24 && docker compose run --rm dist-node26 && docker compose run --rm dist-bun && docker compose run --rm dist-deno",
+    "prepare": "lefthook install || true"
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",
+    "@commitlint/cli": "catalog:",
+    "@commitlint/config-conventional": "catalog:",
+    "@commitlint/types": "catalog:",
     "@types/node": "catalog:",
     "esbuild": "catalog:",
+    "lefthook": "catalog:",
     "playwright-core": "catalog:",
     "typescript": "catalog:",
     "workerd": "catalog:"

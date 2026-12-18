@@ -1,0 +1,5 @@
+commit-msg:
+  commands:
+    commitlint:
+      # Rules and allowed scopes live in commitlint.config.ts.
+      run: pnpm exec commitlint --edit {1}
