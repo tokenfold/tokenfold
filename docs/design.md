@@ -193,8 +193,9 @@ conformance suites check that the shapes stay compatible.
 
 ## Public APIs
 
-These are the final shapes for Phase 3. Method bodies, private members and some option fields are
-left out. The audit's longer sketches remain the reference for behavior.
+These sketches record each package's public shape. Method bodies, private members and some option
+fields are left out. Each package's README is the reference for behavior, options and limits. When
+a change alters a shape here, update this section in the same change.
 
 ### `@tokenfold/util`
 
@@ -842,27 +843,31 @@ tokenfold/
   pnpm-workspace.yaml  packages/*, examples/*; strict catalog; minimumReleaseAge 3 days; trustPolicy no-downgrade
   tsconfig.base.json   edgetime's settings + isolatedDeclarations
   biome.json           lint and format; noExplicitAny, useImportType and noParameterProperties set to error
-  docs/                audit.md, design.md
+  docs/                README.md (index), using-the-packages.md, design.md, tutorials/, how-to/, archive/
   packages/<name>/
     package.json       "type": "module", "sideEffects": false, exports point at src/*.ts during development
     src/index.ts       public surface; one class per module under src/
     src/testing.ts     conformance suites and fakes, where the package has a port
     test/*.test.ts
-    README.md          purpose, install, a minimal example that runs
+    README.md          purpose, install, a minimal example, entry points, related guides
   examples/
-    agent/main.ts      ai + agent + harness + skills + telemetry + mcp from end to end, against ScriptedModel; runs on node, deno and bun
-    evals/main.ts      an EvalSuite over the example agent
+    agent/src/main.ts    the release-notes assistant, built from every package except evals and quickjs; runs offline against ScriptedModel
+    evals/src/main.ts    an EvalSuite over the example agent
+    durable/src/main.ts  a refund assistant on DurableAgent that survives a simulated crash
+    mcp/src/main.ts      an MCP client that keeps a local copy of a server's resources current
   scripts/
-    check-portability.ts  fails on node:*, Buffer, process and similar in packages/*/src
-    check-size.ts         bundled and gzipped size of each entry point against its budget
-    build.ts              tsc emit for publishing
+    check-portability.ts     fails on node:*, Buffer, process and similar in packages/*/src
+    check-size.ts            bundled and gzipped size of each entry point against its budget
+    check-dist.ts            packs the packages, installs them in a fresh project and runs them on Node, workerd and browsers
+    test-workerd.ts          runs the conformance suites in the local Workers runtime
+    workerd-conformance.ts   the conformance suites test-workerd.ts bundles
+    dist-smoke/              consumer code check-dist.ts runs against the packed packages
 ```
 
 **TypeScript only, and publishing.** Everything in the repo is TypeScript. One detail matters for
 publishing. Node runs `.ts` files directly, but it won't strip types from files inside
 `node_modules`. So the npm tarballs must include JavaScript compiled by `tsc` plus `.d.ts` files.
-That output is generated at publish time and never committed or edited. JSR receives the `.ts`
-sources directly, so Deno users get TypeScript with no build step.
+That output is generated at publish time by `pnpm build` (`tsc -b`) and never committed or edited.
 
 | Script | Runs |
 |---|---|
@@ -875,16 +880,21 @@ sources directly, so Deno users get TypeScript with no build step.
 | `pnpm coverage` | Node coverage thresholds of 95% for lines and 90% for branches and functions |
 
 Other practices:
-- Changesets for versioning.
 - Published to GitHub Packages (`npm.pkg.github.com`) under the `tokenfold` GitHub org by
-  `.github/workflows/publish.yml` on a `v*` tag.
-- Conventional commits.
-- An API report per package, so changes to the public surface show up in review.
+  `.github/workflows/publish.yml` on a `v*` tag, after `pnpm check`, `pnpm test` and
+  `pnpm test:dist` pass.
 - Dependency settings from edgetime (minimum release age, trust policy).
+
+Planned but not in place:
+- Changesets for versioning. Releases are currently one commit that bumps every package.
+- Conventional commit messages.
+- An API report per package, so changes to the public surface show up in review.
+- Publishing the `.ts` sources to JSR, so Deno users get TypeScript with no build step.
 
 ## Build order
 
-Each step ends with passing tests on Node and Bun, plus Deno once it's available.
+All thirteen steps were complete when the packages were released at 0.2.0. Each step ended with
+passing tests on Node and Bun, plus Deno once it was available.
 
 1. Repository scaffold, AGENTS.md, scripts, and `util`.
 2. `schema`.
@@ -917,11 +927,10 @@ Steps 6 to 8 depend only on `util`, so they can be built in parallel with steps 
 | Docker sandboxes and vitest coupling in evals | App concerns |
 | Protobuf OTLP, the OpenTelemetry API bridge | Every collector accepts JSON OTLP |
 
-## Open questions
+## Settled questions
 
-1. **npm scope.** Decided: `@tokenfold/*` on GitHub Packages, owned by the `tokenfold` GitHub org.
+1. **npm scope.** `@tokenfold/*` on GitHub Packages, owned by the `tokenfold` GitHub org.
    GitHub Packages requires the scope to match the repository's owner.
-2. **Providers for the first release.** The plan is Anthropic, OpenAI (Responses and Chat
-   Completions), Google and Bedrock. Trimming to Anthropic and OpenAI-compatible would cut about
-   1,200 lines.
-3. **License.** MIT, matching edgetime and pi, unless you want something else.
+2. **Providers for the first release.** Cloudflare Workers AI and AI Gateway, Anthropic, Google,
+   Bedrock and OpenAI-compatible Chat Completions. The OpenAI Responses API is not implemented.
+3. **License.** MIT, matching edgetime and pi.
