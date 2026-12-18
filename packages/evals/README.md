@@ -45,7 +45,7 @@ A subject is any `{ run(case, signal) → Trial }`. A trial is the final `output
 `toolCalls` made. `trialFromMessages` builds one from an `@tokenfold/agent` run. Pass the call
 ids of `tool_end` events with `blocked` as `deniedCallIds` to grade `tool_denied`.
 
-See [Catch a skipped tool call with an eval](../../docs/evaluate-an-agent.md) for a runnable example that grades the transcript and the file an assistant produces.
+See [Catch a skipped tool call with an eval](../../docs/how-to/evaluate-an-agent.md) for a runnable example that grades the transcript and the file an assistant produces.
 
 ## Checks
 
@@ -133,3 +133,15 @@ the system prompt, cache routing key, ordered tools and previous messages. Appen
 passes. Disabling caching or changing the prefix fails. The default comparison budget is
 16 MiB of canonical JSON per request, configurable with `maxBytes`. Measure actual cache
 reads with provider usage and telemetry.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/evals` | `EvalSuite`, judges, `Comparator`, reporters |
+| `@tokenfold/evals/testing` | `StaticJudge`, `scorerConformance`, `judgeConformance` |
+
+## Related
+
+- [Catch a skipped tool call with an eval](../../docs/how-to/evaluate-an-agent.md)
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

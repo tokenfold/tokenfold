@@ -28,7 +28,7 @@ Stopped listening: aborted.
 
 ## Choose what to refresh
 
-The [cache implementation](../examples/mcp/src/handbook-cache.ts) registers handlers before
+The [cache implementation](../../examples/mcp/src/handbook-cache.ts) registers handlers before
 calling `client.listen`. Each handler starts a different read.
 
 | Event | How the cache responds |
@@ -48,12 +48,12 @@ one with the updated URI list. The client accepts one active listener stream at 
 
 ## Wait for an update and stop the watch
 
-The [runner](../examples/mcp/src/main.ts) keeps the promise returned by `cache.watch`
+The [runner](../../examples/mcp/src/main.ts) keeps the promise returned by `cache.watch`
 and waits until the expected page appears or its text changes. It then awaits
 `cache.settled()` to drain refreshes already in progress. Calling `settled()` immediately
 after a server edit can return before the notification has reached the client.
 
 The runner aborts the watch, awaits its `aborted` result, and closes the client and server.
 If a server returns `unsupported`, an application can explicitly call `cache.load(signal)`
-to take a snapshot. The [MCP client reference](../packages/mcp/README.md#listening-for-changes)
+to take a snapshot. The [MCP client reference](../../packages/mcp/README.md#listening-for-changes)
 covers stream endings and reconnect behavior.

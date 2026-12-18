@@ -131,6 +131,17 @@ the validation vocabulary through a custom meta-schema, which isn't supported. O
 except for the unsupported formats above and `contentEncoding`/`contentMediaType`, which are
 annotations only.
 
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/schema` | `s` builders, `SchemaCompiler`, validation and strict tool mode |
+| `@tokenfold/schema/formats` | Format checks such as `date`, `dateTime`, `email`, `uri` and `uuid` |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share
+
 ## Credits
 
 The compiler is adapted from [pi-schema](https://github.com/earendil-works/pi) (MIT). See

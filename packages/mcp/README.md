@@ -46,7 +46,7 @@ transparently, since the server didn't run the request it rejected.
 
 ## Listening for changes
 
-For a runnable example, [watch the handbook cache update after a page edit and a page addition](../../docs/watch-mcp-resources.md).
+For a runnable example, [watch the handbook cache update after a page edit and a page addition](../../docs/how-to/watch-mcp-resources.md).
 
 A server tells the client when its lists change, or when a resource it watches changes. Those
 notifications can arrive on any reply, but `listen` keeps a stream open for them:
@@ -241,3 +241,17 @@ const transport = new LoopbackTransport({
 `mcpTransportConformance(create, { maxReplyMessages?, timeoutMs? })` limits each test reply stream to 256 messages and five seconds by default.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/mcp` | `McpClient`, `StreamableHttpTransport`, `McpToolset`, `ApprovalCatalog` |
+| `@tokenfold/mcp/oauth` | OAuth for protected servers, `MemoryTokenStore` |
+| `@tokenfold/mcp/server` | `McpServerHandler`. Needs the optional peer `@modelcontextprotocol/server` |
+| `@tokenfold/mcp/testing` | `LoopbackTransport`, `mcpTransportConformance`, `tokenStoreConformance` |
+
+## Related
+
+- [Keep a local copy of MCP resources current](../../docs/how-to/watch-mcp-resources.md)
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

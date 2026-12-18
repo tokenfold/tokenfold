@@ -173,3 +173,14 @@ if (!decision.promote) console.log(decision.reasons); // every reason, with a co
 `new SkillLinter({ maxDiagnostics, maxBodyLines })` defaults to 100 warnings per skill and a long-body warning above 500 lines. It returns the first warnings in check order.
 
 Conformance cases from `/testing` accept `run(signal?, timeoutMs?)`. Each case has a 5,000 ms default deadline.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/skills` | `SkillLoader`, `SkillRegistry`, `SkillTool`, bundles and signing |
+| `@tokenfold/skills/testing` | `skillSourceConformance` |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

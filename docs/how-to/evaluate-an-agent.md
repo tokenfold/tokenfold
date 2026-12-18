@@ -54,11 +54,11 @@ name and the final answer look right.
 
 ## Adapt the suite to your agent
 
-The [release-notes suite](../examples/evals/src/suite.ts) defines the prompt, the expected
+The [release-notes suite](../../examples/evals/src/suite.ts) defines the prompt, the expected
 calls and the file check. Give each trial a fresh assistant and workspace so a file left by
 a previous trial cannot make the next one pass. Forward the trial's `signal` to the agent.
 
 For a task that changes application state, read the resulting file or record in the
 subject's `run` method, attach it to `trial.artifacts`, and grade it in a custom scorer.
 Use the built-in checks for the answer text and call sequence. The [evals package
-reference](../packages/evals/README.md) lists the checks and report formats.
+reference](../../packages/evals/README.md) lists the checks and report formats.

@@ -1,7 +1,7 @@
 # tokenfold package design
 
 Use this document when proposing a public API change. It records package responsibilities,
-dependencies and the design decisions that followed the [original audit](audit.md).
+dependencies and the design decisions that followed the [original audit](archive/audit.md).
 
 Decisions already made:
 

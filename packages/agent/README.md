@@ -201,3 +201,16 @@ or cancelled response can leave its reservation without a token count. Internal 
 inside one model stream count as one request. Separate model calls on overflow and recovery
 reserve new slots. A persistent `TaskBudgetStore` must reserve atomically and add usage
 atomically. Verify it with `taskBudgetStoreConformance` from `@tokenfold/agent/testing`.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/agent` | `Agent`, `FunctionTool`, `BaseTool`, `MemoryCheckpointer` and the loop's interfaces |
+| `@tokenfold/agent/wire` | `WireObserver`, `SseCodec`, `ReplayBuffer`, for streaming a run to a UI |
+| `@tokenfold/agent/testing` | `RecordingObserver`, `checkpointerConformance`, `taskBudgetStoreConformance` |
+
+## Related
+
+- [Run your first tool call](../../docs/tutorials/first-agent.md)
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

@@ -181,3 +181,17 @@ checks that a request without an `AbortSignal` is rejected with a `TypeError`. E
 decorator passes the suite.
 
 `ScriptedModel(replies, { maxRequests })` retains the most recent 10,000 requests by default. Its `requests` getter copies the request data and preserves each original abort signal. Reply selection and callback indices count all calls, including evicted ones. An exhausted script rejects with `script_exhausted`. Closing or disposing the model releases its request history and later calls reject with `closed`.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/ai` | Messages, `complete`, `BaseModel`, `RetryingModel`, `TimeoutModel`, `FallbackModel` |
+| `@tokenfold/ai/cloudflare` | `CloudflareAiModel` for Workers AI and AI Gateway |
+| `@tokenfold/ai/anthropic`, `/google`, `/bedrock`, `/openai` | The other providers |
+| `@tokenfold/ai/sse` | `SseDecoder`, for a provider you write yourself |
+| `@tokenfold/ai/testing` | `ScriptedModel`, `textReply`, `toolCallReply`, `modelConformance` |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

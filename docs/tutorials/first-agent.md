@@ -11,7 +11,7 @@ then save the code below as `examples/agent/first-agent.ts` and run it from that
 with `node first-agent.ts`. The example package already declares the dependencies.
 
 In your own project, use an ESM package (`"type": "module"` in `package.json`), configure
-the [GitHub Packages registry](../README.md#install), and install the three packages first.
+the [GitHub Packages registry](../../README.md#install), and install the three packages first.
 Save `first-agent.ts` in that project and run the same Node command.
 
 ```sh
@@ -60,7 +60,7 @@ End reason: complete
 
 Change `boxes: 3` to `boxes: 4` in the scripted call and run it again. The tool returns
 `8`. The final reply still says six because `textReply` supplies a fixed sentence. To have a
-model interpret the tool result, pass a [provider model](../packages/ai/README.md) to the same
+model interpret the tool result, pass a [provider model](../../packages/ai/README.md) to the same
 `Agent` constructor.
 
 The checkpointer keeps messages in memory for this run. To accept a follow-up question with the

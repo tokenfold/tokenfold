@@ -3,6 +3,10 @@
 Keep selected facts and procedures across sessions. The application supplies an authenticated
 scope and decides which observations to save. The package depends only on `@tokenfold/util`.
 
+```sh
+pnpm add @tokenfold/memory
+```
+
 ```ts
 import { MemoryContext, MemoryRecordStore, type MemoryReference } from '@tokenfold/memory';
 
@@ -75,3 +79,14 @@ changing retrieval across sessions and a correction taking effect after a restar
 Use a persistent `MemoryStore` for process restarts. Run `memoryStoreConformance` from
 `@tokenfold/memory/testing` against an empty instance. A custom `MemoryRetriever` can supply
 embedding-based search without changing context assembly.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/memory` | `MemoryRecordStore`, `MemoryContext` |
+| `@tokenfold/memory/testing` | `memoryStoreConformance`, `versionedFeedbackConformance` |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

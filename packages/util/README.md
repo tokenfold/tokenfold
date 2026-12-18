@@ -51,3 +51,14 @@ for (const check of clockConformance(() => new MyClock())) it(check.name, check.
 ```
 
 `@tokenfold/util/testing` exports `conformanceCases(probes, { timeoutMs?, maxCases? }?)` for up to 10,000 adapter probes by default. Each returned case supports `run(signal?, timeoutMs?)` and has a 5,000 ms default deadline. `clockConformance(create, { timeoutMs? })` uses the same runner.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/util` | Everything in the table above |
+| `@tokenfold/util/testing` | `clockConformance` and `conformanceCases`, for checking your own `Clock` |
+
+## Related
+
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share

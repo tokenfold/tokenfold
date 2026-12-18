@@ -28,7 +28,7 @@ const harness = new Harness({
 await harness.prompt('Rename the config loader and update its callers.');
 ```
 
-For a runnable two-prompt example, see [Carry a conversation across prompts](../../docs/conversations.md).
+For a runnable two-prompt example, see [Carry a conversation across prompts](../../docs/tutorials/conversations.md).
 
 ## One prompt at a time
 
@@ -208,3 +208,16 @@ the request if compaction already summarized it.
 
 Use `taskBudget` for shared inference accounting across prompts. Reserve room for injected text with
 `overheadTokens`. Pass a meter as the third argument to `compactNow` for manual summaries.
+
+## Entry points
+
+| Import | Contains |
+|---|---|
+| `@tokenfold/harness` | `Harness`, `MemorySessionStore`, `Compactor`, `SystemPromptBuilder`, `ToolRulesPolicy` |
+| `@tokenfold/harness/testing` | `ScriptedApprover`, `sessionStoreConformance`, `toolPolicyConformance`, `toolResultStoreConformance` |
+
+## Related
+
+- [Carry a conversation across prompts](../../docs/tutorials/conversations.md)
+- [Approve a write before it changes the workspace](../../docs/how-to/approve-a-write.md)
+- [Use the packages together](../../docs/using-the-packages.md), for how this package connects to the others and the conventions all packages share
