@@ -85,6 +85,13 @@ start there.
   run these files unchanged.
 - Shared dependency versions live in the strict catalog in `pnpm-workspace.yaml`.
 
+## Commits
+
+Commit messages and PR titles follow `type(scope): summary`. The scope is required: a package name
+without `@tokenfold/` (`agent`, `mcp`, …) or one of `repo`, `ci`, `deps`, `release`, `docs`,
+`examples`, `scripts`, `claude`. `commitlint.config.ts` holds the rules. A lefthook `commit-msg`
+hook checks each commit, and the Commits workflow checks every PR.
+
 ## Checks
 
 Run all of these before handing work back:
